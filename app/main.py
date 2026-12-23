@@ -398,7 +398,21 @@ def sessions(u=Depends(student)):
     with db() as c:
         return many(
             c,
-            "SELECT s.*, (SELECT count(*) FROM jobs WHERE session=s.id) AS rounds FROM sessions s WHERE owner=? ORDER BY updated DESC,rowid DESC",
+            """WITH activity AS (
+                 SELECT s.id, count(j.id) AS rounds, max(j.rowid) AS last_job,
+                        count(b.id) AS sent, count(nullif(b.feedback,'')) AS replies,
+                        coalesce(sum(b.opened),0) AS opened,
+                        sum(CASE WHEN j.state IN ('queued','running','audit','model') THEN 1 ELSE 0 END) AS pending
+                 FROM sessions s LEFT JOIN jobs j ON j.session=s.id
+                 LEFT JOIN submissions b ON b.job=j.id
+                 WHERE s.owner=? GROUP BY s.id
+               )
+               SELECT s.*, a.rounds,a.sent,a.replies,a.opened,a.pending,
+                      j.state AS latest, b.state AS review
+               FROM activity a JOIN sessions s ON s.id=a.id
+               LEFT JOIN jobs j ON j.rowid=a.last_job
+               LEFT JOIN submissions b ON b.job=j.id
+               ORDER BY s.updated DESC, s.rowid DESC""",
             u["id"],
         )
 
@@ -682,8 +696,15 @@ def inbox(u=Depends(teacher)):
     with db() as c:
         return many(
             c,
-            """SELECT s.id,s.ts,s.opened,s.state,j.rev,a.name,json_extract(s.report,'$.scope') AS scope
- FROM submissions s JOIN jobs j ON j.id=s.job JOIN users a ON a.id=j.owner WHERE s.teacher=? AND a.course=? ORDER BY s.ts DESC,s.rowid DESC""",
+            """SELECT s.id,s.ts,s.opened,s.state,j.rev,a.name,
+                 json_extract(s.report,'$.scope') AS scope,
+                 row_number() OVER series AS edition,
+                 first_value(s.id) OVER series AS series_id
+               FROM submissions s JOIN jobs j ON j.id=s.job
+               JOIN users a ON a.id=j.owner
+               WHERE s.teacher=? AND a.course=?
+               WINDOW series AS (PARTITION BY j.session ORDER BY s.ts,s.rowid)
+               ORDER BY s.ts DESC,s.rowid DESC""",
             u["id"],
             u["course"],
         )
@@ -703,6 +724,27 @@ def view(sid: str, u=Depends(teacher)):
         row = authorized(c, sid, u)
         c.execute("UPDATE submissions SET opened=1 WHERE id=?", (sid,))
         row["report"] = json.loads(row["report"])
+        # Comparison uses only previously opened, explicitly shared snapshots.
+        # Never expose the private session, filenames or the student's round count.
+        prior = one(
+            c,
+            """SELECT p.id, p.report, p.feedback, j.rev FROM submissions p
+               JOIN jobs j ON j.id=p.job JOIN submissions current ON current.id=?
+               JOIN jobs active ON active.id=current.job
+               WHERE p.teacher=? AND p.opened=1 AND j.session=active.session
+                 AND p.rowid < current.rowid
+               ORDER BY p.rowid DESC LIMIT 1""",
+            sid,
+            u["id"],
+        )
+        if prior:
+            previous = json.loads(prior.pop("report"))
+            prior.update(
+                scope=previous["scope"],
+                partial=previous["partial"],
+                findings=len(previous["findings"]),
+            )
+        row["previous"] = prior
         row["questions"] = many(
             c,
             "SELECT q.id,q.question,j.state,j.result FROM questions q JOIN jobs j ON j.id=q.id WHERE q.submission=? ORDER BY q.rowid",

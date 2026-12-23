@@ -164,6 +164,17 @@ def normalize(raw, cfg, files):
         }
         for f in raw["findings"]
     ]
+    for record, source in zip(findings, raw["findings"]):
+        if record["code"] == "average":
+            # Show only the two figures already quoted in the observation.
+            # Do not forward the row values or arbitrary script metadata.
+            details = source.get("details") or {}
+            if all(
+                type(details.get(k)) in (int, float) for k in ("reported", "recomputed")
+            ):
+                record["comparison"] = {
+                    k: details[k] for k in ("reported", "recomputed")
+                }
     return {
         "engine": raw["skill"],
         "version": raw["version"],

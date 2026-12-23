@@ -169,6 +169,27 @@ def test_lifecycle(env):
     )
     r = s.get(base + "/reports").json()[-1]
     assert r["feedback"] == "请提供汇总公式" and "questions" not in r
+    activity = s.get("/v1/sessions").json()[0]
+    assert activity["replies"] == 1 and activity["review"] == "需补证"
+    assert t.get("/v1/inbox").json()[0]["edition"] == 1
+    assert got["previous"] is None
+    finding = next(f for f in got["report"]["findings"] if f["code"] == "average")
+    assert finding["comparison"] == {"recomputed": 86, "reported": 87.5}
+    # A private round does not increment the teacher's submission number.
+    resp = s.post(
+        base + "/batches", files=[csv], headers={"Idempotency-Key": uuid.uuid4().hex}
+    )
+    j = resp.json()["id"]
+    wait(s, j)
+    preview = s.post("/v1/submissions/preview", json={"job_id": j}).json()
+    body = {"job_id": j, "digest": preview["digest"]}
+    second = submit()
+    latest = t.get("/v1/inbox").json()[0]
+    assert latest["edition"] == 2 and latest["series_id"] == sub
+    assert sid not in json.dumps(latest) and "PRIVATE" not in json.dumps(latest)
+    second_report = t.post("/v1/submissions/" + second + "/open").json()
+    assert second_report["previous"]["feedback"] == "请提供汇总公式"
+    assert second_report["previous"]["findings"] == len(got["report"]["findings"])
     print(
         "private -> preview -> retract -> submit -> teacher read -> question -> feedback OK"
     )

@@ -1,0 +1,26 @@
+"""Verify the public entry point and its linked assets as served by FastAPI."""
+
+import re
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_workbench_assets():
+    with TestClient(app) as client:
+        page = client.get("/")
+        assert page.status_code == 200
+        assert 'id="app"' in page.text
+        paths = set(re.findall(r'(?:href|src)="(/assets/[^"]+)"', page.text))
+        assert {"/assets/app.js", "/assets/vue.js", "/assets/style.css"} <= paths
+        for path in paths:
+            asset = client.get(path)
+            assert asset.status_code == 200
+            assert asset.content.strip()
+            assert b"<!doctype" not in asset.content.lower()
+            if path.endswith(".css"):
+                assert asset.headers["content-type"].startswith("text/css")
+                assert ".layout" in asset.text and "[v-cloak]" in asset.text
+            if path.endswith(".js"):
+                assert "javascript" in asset.headers["content-type"]
