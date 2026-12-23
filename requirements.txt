@@ -1,0 +1,7 @@
+fastapi>=0.115,<1
+uvicorn>=0.32,<1
+httpx>=0.28,<0.29
+cryptography>=43
+python-multipart>=0.0.20
+pytest>=8
+ruff>=0.9

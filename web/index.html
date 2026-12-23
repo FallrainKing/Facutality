@@ -1,0 +1,86 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>facutality · 论文与实验核查</title><link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/vue.js"></script><script defer src="/assets/app.js"></script></head>
+<body><div id="app" v-cloak>
+<header><div class="brand"><svg viewBox="0 0 36 36" fill="none"><rect width="36" height="36" rx="10" fill="#126a60"/><path d="M10 27V10h16M10 17h9M16 23l4 4 8-10" stroke="white" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>facutality</div>
+<div class="row" v-if="me"><small>{{me.course_name}}</small><span class="tag">{{me.name}} · {{teacher?'教师':'学生'}}</span><button class="link" @click="dialog='pw'">修改密码</button><button class="link" @click="logout">退出</button></div><small v-else>论文与实验核查</small></header>
+<div v-if="flash" role="status" class="flash" @click="flash=''">{{flash}}　×</div>
+<main v-if="!me" class="welcome">
+<section><span class="label">FACUTALITY　 /　RESEARCH REVIEW</span>
+<h1>从论文里的数字，<br>回到实验的证据。</h1>
+<p>上传论文、原始数据，或两者一起。系统自动复算并生成报告，是否交给教师由你决定。</p>
+<div class="sample"><div class="row between"><b>表 2 · 平均值复算</b><span class="tag amber">示例</span></div><strong>86.0<span>%</span></strong><div class="bars"><i v-for="n in [86,88,84,86]" :style="{height:(n-76)*4+'px'}"></i></div><small>四项等权平均 · 需核对原表中的 87.5%</small></div>
+</section>
+<form class="box login" @submit.prevent="login"><h2>{{joining?'加入课程':'登录工作台'}}</h2><p class="muted">{{joining?'使用教师发放的课程码创建学生账号。':'使用你的教师或学生账号继续。'}}</p>
+<label>用户名<input required autocomplete="username" v-model.trim="auth.name" maxlength="44" minlength="2"></label>
+<label>密码<input required type="password" minlength="8" maxlength="160" v-model="auth.password" :autocomplete="joining?'new-password':'current-password'"></label>
+<label v-if="joining">课程码<input v-model.trim="auth.invite" required></label>
+<button class="main wide" :disabled="busy">{{joining?'创建学生账号':'登录'}}</button>
+<button class="link wide" type="button" @click="joining=!joining">{{joining?'返回登录':'使用课程码注册学生账号'}}</button></form></main>
+<main class="layout" v-else-if="teacher">
+<aside><small>课程工作台</small><button @click="loadInbox" :class="{chosen:tab==='inbox'}">报告收件箱 <span>{{inbox.length}}</span></button><button @click="settings" :class="{chosen:tab==='settings'}">审查设置</button></aside>
+<section class="box" v-if="tab==='inbox'&&!review">
+<div class="bar"><h2>报告收件箱</h2><button class="link" @click="loadInbox">刷新</button></div>
+<div class="inside"><div v-if="!inbox.length" class="empty"><h2>尚未收到报告</h2>学生主动提交的报告会出现在这里。</div>
+<div v-for="x in inbox" :key="x.id" class="letter"><div><small>{{time(x.ts)}} · 方案 V{{x.rev}}</small><h3>{{x.name}}　/　{{x.scope}}</h3></div><div class="row"><span class="tag" :class="{amber:x.state==='待复核'}">{{x.state}}</span><button @click="openReview(x)">查看报告</button></div></div></div>
+</section>
+<section class="box" v-if="tab==='inbox'&&review"><div class="bar"><h2>{{review.name}} · 方案 V{{review.rev}}</h2><button @click="loadInbox">返回收件箱</button></div>
+<div class="inside"><report :r="review.report"></report>
+<details open><summary>教师复核助手 · 仅你可见</summary>
+<div v-for="q in review.questions" class="conversation"><div class="bubble">{{q.question}}</div><p>{{readable(q.result?.text) || (q.state==='failed'?'问答未完成，请检查模型。':'正在处理…')}}</p></div>
+<form @submit.prevent="ask"><label>结合报告追问<textarea v-model="question" placeholder="需要哪些证据才能排除口径差异？" maxlength="1200" required></textarea></label>
+<div class="row between"><small>仅将问题和检查分类统计发送给模型，请勿输入敏感信息。</small><button :disabled="busy">发送问题</button></div></form></details>
+<div v-if="review.feedback" class="notice">{{review.state}} · {{review.feedback}}</div>
+<div v-else><label>发送给学生的意见<textarea v-model="feedback" maxlength="2000" placeholder="指出复核依据与建议补充的材料"></textarea></label>
+<div class="row between"><button :disabled="!feedback.trim()||busy" @click="answer('需补证')">退回补证</button><button class="main" :disabled="!feedback.trim()||busy" @click="answer('已结案')">完成复核</button></div></div>
+</div></section>
+<section v-if="tab==='settings'&&cfg" class="box"><div class="bar"><h2>审查设置</h2><span class="tag">已发布 V{{policy.active}}</span></div>
+<div class="inside settings"><details><summary>学生注册课程码</summary><p>学生在登录页点「使用课程码注册学生账号」。重置后旧码失效。</p><div class="row between"><code>{{policy.invite}}</code><button @click="rotate">重置课程码</button></div></details>
+<form @input="dirty" @change="dirty" @submit.prevent="save">
+<h2>01　编辑审查 Skill</h2><small>ai-gengtongxue · {{policy.skill.slice(0,7)}}　/　课程副本</small>
+<div class="row checks"><label><input type="checkbox" v-model="cfg.rng" @change="cfg.deep=cfg.rng &amp;&amp; cfg.deep"> 随机模板比对</label><label><input type="checkbox" v-model="cfg.deep" :disabled="!cfg.rng"> 深度图形检查</label><label><input type="checkbox" v-model="cfg.images"> 局部图像匹配</label></div>
+<label>审查指令<textarea v-model="cfg.prompt" maxlength="5000" required></textarea></label>
+<label>报告要求<textarea v-model="cfg.format" maxlength="500" required></textarea></label><small>检查项控制实际脚本。指令和报告要求用于模型解读，不能改变原始复算结果。</small>
+<h2>02　模型与接口</h2>
+<div class="row"><button type="button" @click="preset('local')">本机 8000 · Qwen</button><button type="button" @click="preset('chat')">OpenAI 兼容</button><button type="button" @click="preset('messages')">Anthropic 兼容</button><button type="button" @click="preset('offline')">仅离线脚本</button></div>
+<template v-if="cfg.protocol!=='offline'">
+<div class="grid"><label>接口协议<select v-model="cfg.protocol"><option value="chat">Chat Completions</option><option value="messages">Anthropic Messages</option></select></label>
+<label>模型 ID<input v-model.trim="cfg.model" required></label></div>
+<label>API 根地址或完整端点<input type="url" required v-model.trim="cfg.url" placeholder="https://gateway.example/team/v1"></label><p class="endpoint">{{endpoint}}</p>
+<div class="grid" v-if="!local"><label>鉴权方式<select v-model="cfg.auth"><option value="bearer">Authorization · Bearer</option><option value="api_key">x-api-key</option></select></label>
+<label>API Key<input type="password" v-model="key" autocomplete="new-password" :placeholder="hasKey?'已加密保存，留空保持':'输入服务商密钥'"></label></div>
+<div class="grid"><label>输出上限<input type="number" min="128" max="8192" required v-model.number="cfg.limit"></label><label v-if="cfg.protocol==='chat'">上限参数<select v-model="cfg.token_field"><option>max_tokens</option><option>max_completion_tokens</option></select></label></div>
+<div class="row checks"><label><input type="checkbox" v-model="cfg.stream"> 流式输出</label><label v-if="cfg.protocol==='chat'"><input type="checkbox" v-model="cfg.no_thinking"> 关闭思考（vLLM 扩展）</label></div>
+<p class="note">更换地址、协议或鉴权后需要重新填写密钥。模型仅接收课程指令和检查分类统计。试跑使用合成材料，会调用所选模型，可能产生费用。</p></template>
+<p v-else class="notice">仅用隔离脚本复算，教师问答显示补证清单。</p>
+<div class="row actions"><button :disabled="busy">保存草稿</button><button type="button" :disabled="busy" @click="trial">保存并试跑</button><button type="button" class="main" :disabled="!tested||busy" @click="publish">发布到课程</button></div>
+</form>
+<div class="notice" v-if="diagnosis">{{diagnosis}}</div><report v-if="testResult" :r="testResult"></report>
+<details><summary>历史方案 · {{policy.history.length}} 版</summary><div class="letter" v-for="h in policy.history"><span>V{{h.rev}} · {{h.config.model||'离线'}} · {{time(h.ts)}}</span><button @click="restore(h.rev)">复制为草稿</button></div></details>
+</div></section></main>
+<main class="layout" v-else>
+<aside><button class="main" @click="newSession">＋ 新建会话</button><small>{{archive?'已归档':'我的会话'}}</small>
+<button v-for="s in visible" :class="{chosen:s.id===current?.id}" @click="choose(s)">{{s.name}} <span>{{s.rounds}} 轮</span></button>
+<button class="link" @click="archive=!archive;choose(visible[0])">{{archive?'返回会话':'已归档'}}</button></aside>
+<section class="box chat"><div class="bar"><h2>{{current?.name || (archive?'已归档':'新会话')}}</h2><div class="row" v-if="current"><button class="link" @click="edit">重命名</button><button class="link" @click="update(current.name,!archive)">{{archive?'恢复':'归档'}}</button><button class="link" @click="refresh">刷新</button></div></div>
+<div class="inside"><div v-if="!archive&&!rounds.length" class="empty">
+<svg width="62" height="62" viewBox="0 0 64 64" fill="none" stroke="#146d61" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"><rect x="5" y="4" width="54" height="56" rx="16" fill="#e7f5f1" stroke="none"/><path d="M35 15H20v34h24V24l-9-9v10h9M26 32h12M26 39h8"/></svg>
+<h1>上传论文或原始数据</h1><p>系统会自动审查，报告默认仅你可见。</p></div>
+<div v-if="archive&&!current" class="empty">没有归档的会话</div>
+<article v-for="(run,i) in rounds" :key="run.id">
+<div class="bubble"><div v-for="f in run.files">{{f.alias}}　{{f.name}}</div></div>
+<small>审查助手 · 第 {{i+1}} 轮　{{time(run.created)}} · 方案 V{{run.rev}}</small>
+<div v-if="!run.result" class="notice row between"><span>{{run.note}}</span><button v-if="!end(run.state)" @click="cancel(run)">取消审查</button></div>
+<template v-else><report :r="run.result"></report><div v-if="run.feedback" class="feedback"><b>教师反馈 · {{run.review}}</b><p>{{run.feedback}}</p></div>
+<div class="row between actions"><small>{{run.submission?'已提交 · '+run.review:'已自动保存 · 仅你可见'}}</small>
+<div class="row"><button @click="download(run)">下载报告</button><button v-if="!run.submission" class="main" @click="preview(run)">提交给教师</button><button v-else-if="!run.opened" @click="withdraw(run)">撤回提交</button></div></div></template></article>
+<div v-if="!archive" class="drop" :class="{hover:drag}" @dragover.prevent="drag=true" @dragleave="drag=false" @drop.prevent="drag=false;upload($event.dataTransfer.files)">
+<input ref="file" type="file" hidden multiple accept=".pdf,.xlsx,.csv,.tsv" @change="upload($event.target.files);$event.target.value=''">
+<button class="main" @click="$refs.file.click()" :disabled="busy">{{busy?'处理中…':rounds.length?'↑　上传新一轮材料':'↑　选择文件'}}</button>
+<p>可拖入 PDF、CSV、TSV 或 XLSX · 每轮最多 10 份，共 50 MB</p><small>仅审查本批文件，选好即开始。模型只接收分类统计。</small></div></div></section>
+</main>
+<div class="shade" v-if="dialog" @click.self="dialog=''"><section class="box modal" role="dialog" aria-modal="true"><div class="bar"><h2>{{dialog==='pw'?'修改密码':dialog==='name'?'会话名称':'确认提交给 '+share.teacher+'？'}}</h2><button class="link" @click="dialog=''">关闭</button></div><div class="inside">
+<form v-if="dialog==='pw'" @submit.prevent="changePassword"><label>当前密码<input type="password" required v-model="oldPw"></label><label>新密码（至少 12 位）<input type="password" minlength="12" required v-model="newPw"></label><button class="wide main">更新并重新登录</button></form>
+<form v-else-if="dialog==='name'" @submit.prevent="update(title,archive)"><input required maxlength="80" v-model.trim="title"><button class="wide main">保存</button></form>
+<template v-else><p>教师将收到下方完整报告，不含原始附件、会话标题和其他轮次。请核对证据中的文字与数字。</p><report :r="share.report"></report><div class="row between"><button @click="dialog=''">暂不提交</button><button class="main" :disabled="busy" @click="send">确认提交</button></div></template>
+</div></section></div>
+</div></body></html>

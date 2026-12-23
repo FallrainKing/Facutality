@@ -1,0 +1,744 @@
+"""facutality Web API. The private worker has no public listener."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import secrets
+import shutil
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Literal
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+from .db import (
+    COMMIT,
+    DATA,
+    ROOT,
+    adduser,
+    db,
+    dump,
+    event,
+    hashstr,
+    job,
+    many,
+    now,
+    one,
+    password,
+    secret,
+    uid,
+)
+from .gateway import LOCAL, GatewayError, endpoint
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
+
+
+@app.get("/")
+def home():
+    return FileResponse(ROOT / "web/index.html")
+
+
+def require(value, msg="权限不足", status=403):
+    if not value:
+        raise HTTPException(status, msg)
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(req, exc):
+    return JSONResponse({"detail": "参数无效，请检查必填项、长度和格式。"}, 422)
+
+
+@app.middleware("http")
+async def guards(req: Request, call_next):
+    if req.method not in ("GET", "HEAD"):
+        if req.headers.get("x-facutality") != "1":
+            return JSONResponse({"detail": "请求来源不符合要求"}, 403)
+        size = req.headers.get("content-length", "0" if req.method == "DELETE" else "")
+        if not size.isdigit() or int(size) > 53 * 1024 * 1024:
+            return JSONResponse({"detail": "单批最多 50 MB"}, 413)
+    resp = await call_next(req)
+    resp.headers.update(
+        {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        }
+    )
+    return resp
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class Login(Body):
+    name: str = Field(min_length=2, max_length=44)
+    password: str = Field(min_length=8, max_length=160)
+    invite: str = Field("", max_length=100)
+
+
+class Change(Body):
+    current: str = Field(max_length=160)
+    new: str = Field(min_length=12, max_length=160)
+
+
+attempts = defaultdict(deque)
+
+
+def identity(req: Request):
+    with db() as c:
+        return require(
+            one(
+                c,
+                "SELECT u.id,u.name,u.role,u.course,t.name AS course_name FROM logins l JOIN users u ON u.id=l.user JOIN courses t ON t.id=u.course WHERE l.token=? AND l.expires>?",
+                hashstr(req.cookies.get("fac", "")),
+                now(),
+            ),
+            "请登录",
+            401,
+        )
+
+
+def teacher(u=Depends(identity)):
+    require(u["role"] == "teacher")
+    return u
+
+
+def student(u=Depends(identity)):
+    require(u["role"] == "student")
+    return u
+
+
+@app.get("/v1/me")
+def me(u=Depends(identity)):
+    return u
+
+
+@app.post("/v1/login")
+def login(body: Login, req: Request, res: Response):
+    queue = attempts[req.client.host]
+    while queue and queue[0] < now() - 300:
+        queue.popleft()
+    require(len(queue) < 18, "登录尝试过多，请稍后再试", 429)
+    queue.append(now())
+    with db(True) as c:
+        if body.invite:
+            course = require(
+                one(c, "SELECT id FROM courses WHERE invite=?", body.invite),
+                "课程码无效",
+                400,
+            )
+            require(
+                not one(c, "SELECT id FROM users WHERE name=?", body.name),
+                "用户名已存在",
+                409,
+            )
+            adduser(c, body.name, body.password, "student", course["id"])
+        user = one(c, "SELECT * FROM users WHERE name=?", body.name)
+        require(
+            user
+            and hmac.compare_digest(
+                user["pw"], password(body.password, user["pw"].split(":")[0])
+            ),
+            "用户名或密码不正确",
+            401,
+        )
+        token = secrets.token_urlsafe(36)
+        c.execute("DELETE FROM logins WHERE expires<=?", (now(),))
+        c.execute(
+            "INSERT INTO logins VALUES(?,?,?)",
+            (hashstr(token), user["id"], now() + 43200),
+        )
+    res.set_cookie(
+        "fac",
+        token,
+        max_age=43200,
+        httponly=True,
+        samesite="strict",
+        secure=req.url.scheme == "https",
+    )
+    queue.clear()
+    return {"ok": True}
+
+
+@app.post("/v1/logout")
+def logout(req: Request, res: Response):
+    with db(True) as c:
+        c.execute(
+            "DELETE FROM logins WHERE token=?", (hashstr(req.cookies.get("fac", "")),)
+        )
+    res.delete_cookie("fac")
+    return {}
+
+
+@app.post("/v1/password")
+def change(body: Change, u=Depends(identity)):
+    with db(True) as c:
+        pw = one(c, "SELECT pw FROM users WHERE id=?", u["id"])["pw"]
+        require(
+            hmac.compare_digest(pw, password(body.current, pw.split(":")[0])),
+            "原密码错误",
+            400,
+        )
+        c.execute("UPDATE users SET pw=? WHERE id=?", (password(body.new), u["id"]))
+        c.execute("DELETE FROM logins WHERE user=?", (u["id"],))
+    return {}
+
+
+@app.get("/health")
+def health():
+    with db() as c:
+        beat = one(c, "SELECT ts FROM signals WHERE name='runner'")
+        ready = beat and beat["ts"] > now() - 20
+        return JSONResponse(
+            {"web": "ok", "runner": "ok" if ready else "offline", "skill": COMMIT[:7]},
+            200 if ready else 503,
+        )
+
+
+def plan(c, course):
+    row = one(
+        c,
+        "SELECT p.rev,p.config FROM courses t JOIN plans p ON t.active=p.rev AND p.course=t.id WHERE t.id=?",
+        course,
+    )
+    require(row, "课程未开放", 409)
+    return row["rev"], json.loads(row["config"])
+
+
+def masked(cfg):
+    cfg = cfg.copy()
+    cfg["has_key"] = bool(cfg.pop("key", ""))
+    return cfg
+
+
+class Config(Body):
+    protocol: Literal["offline", "chat", "messages"]
+    url: str = Field(max_length=500)
+    auth: Literal["bearer", "api_key"]
+    model: str = Field(max_length=150)
+    limit: int = Field(ge=128, le=8192)
+    token_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    stream: bool
+    no_thinking: bool = False
+    prompt: str = Field(min_length=1, max_length=5000)
+    format: str = Field(min_length=1, max_length=500)
+    rng: bool
+    deep: bool
+    images: bool
+
+
+class Draft(Body):
+    version: int
+    config: Config
+    key: str = Field("", max_length=4096)
+    clear_key: bool = False
+
+
+class Version(Body):
+    version: int
+
+
+class Publish(Version):
+    test_id: str
+
+
+@app.get("/v1/settings")
+def settings(u=Depends(teacher)):
+    with db() as c:
+        t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
+        history = many(
+            c,
+            "SELECT rev,ts,config FROM plans WHERE course=? ORDER BY rev DESC",
+            u["course"],
+        )
+        for h in history:
+            h["config"] = masked(json.loads(h["config"]))
+        return {
+            "draft": masked(json.loads(t["draft"])),
+            "version": t["version"],
+            "active": t["active"],
+            "history": history,
+            "invite": t["invite"],
+            "skill": COMMIT,
+        }
+
+
+@app.post("/v1/settings/invite")
+def reset_code(u=Depends(teacher)):
+    with db(True) as c:
+        c.execute(
+            "UPDATE courses SET invite=? WHERE id=?",
+            (secrets.token_urlsafe(14), u["course"]),
+        )
+    return {}
+
+
+@app.put("/v1/settings")
+def save(body: Draft, u=Depends(teacher)):
+    cfg = body.config.model_dump()
+    require(not cfg["deep"] or cfg["rng"], "深度图形检查需要随机模板检查", 422)
+    require(
+        not body.key or all(32 < ord(i) < 127 for i in body.key),
+        "密钥不能含空格或控制字符",
+        422,
+    )
+    with db(True) as c:
+        t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
+        require(t["version"] == body.version, "草稿已变化，请重新打开设置", 409)
+        old = json.loads(t["draft"])
+        same = all(old.get(k) == cfg[k] for k in ("protocol", "auth", "url"))
+        cfg["key"] = (
+            secret(body.key)
+            if body.key
+            else (old["key"] if same and not body.clear_key else "")
+        )
+        final = ""
+        if cfg["protocol"] != "offline":
+            try:
+                final = endpoint(cfg["protocol"], cfg["url"])
+            except GatewayError as e:
+                raise HTTPException(422, str(e))
+            require(cfg["model"], "请填写模型名称", 422)
+            if final.startswith(LOCAL + "/"):
+                cfg["key"] = ""
+            else:
+                require(cfg["key"], "更改地址或鉴权后需重新输入密钥", 422)
+        c.execute(
+            "UPDATE courses SET draft=?,version=version+1 WHERE id=?",
+            (dump(cfg), u["course"]),
+        )
+        return {
+            "version": body.version + 1,
+            "endpoint": final,
+            "has_key": bool(cfg["key"]),
+        }
+
+
+@app.post("/v1/settings/preview", status_code=202)
+def preview(b: Version, u=Depends(teacher)):
+    with db(True) as c:
+        t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
+        require(t["version"] == b.version, "方案已变化", 409)
+        return {"id": job(c, u["id"], "test", json.loads(t["draft"]), b.version)}
+
+
+@app.post("/v1/settings/publish")
+def publish(b: Publish, u=Depends(teacher)):
+    with db(True) as c:
+        t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
+        test = one(
+            c,
+            "SELECT config FROM jobs WHERE id=? AND owner=? AND kind='test' AND rev=? AND state='done'",
+            b.test_id,
+            u["id"],
+            b.version,
+        )
+        require(
+            t["version"] == b.version and test and test["config"] == t["draft"],
+            "请先试跑当前草稿",
+            409,
+        )
+        rev = t["active"] + 1
+        c.execute(
+            "INSERT INTO plans VALUES (?,?,?,?)", (u["course"], rev, t["draft"], now())
+        )
+        c.execute(
+            "UPDATE courses SET active=?,version=version+1 WHERE id=?",
+            (rev, u["course"]),
+        )
+        return {"rev": rev}
+
+
+@app.post("/v1/settings/restore/{rev}")
+def restore(rev: int, b: Version, u=Depends(teacher)):
+    with db(True) as c:
+        row = require(
+            one(
+                c, "SELECT config FROM plans WHERE course=? AND rev=?", u["course"], rev
+            ),
+            "版本不存在",
+            404,
+        )
+        require(
+            c.execute(
+                "UPDATE courses SET draft=?,version=version+1 WHERE id=? AND version=?",
+                (row["config"], u["course"], b.version),
+            ).rowcount,
+            "草稿已更新",
+            409,
+        )
+    return {}
+
+
+class Session(Body):
+    name: str = Field("新会话", min_length=1, max_length=80)
+    archived: bool = False
+
+
+@app.get("/v1/sessions")
+def sessions(u=Depends(student)):
+    with db() as c:
+        return many(
+            c,
+            "SELECT s.*, (SELECT count(*) FROM jobs WHERE session=s.id) AS rounds FROM sessions s WHERE owner=? ORDER BY updated DESC,rowid DESC",
+            u["id"],
+        )
+
+
+@app.post("/v1/sessions")
+def create(b: Session, u=Depends(student)):
+    s = uid()
+    with db(True) as c:
+        c.execute(
+            "INSERT INTO sessions VALUES(?,?,?,?,?)", (s, u["id"], b.name, 0, now())
+        )
+    return {"id": s}
+
+
+@app.patch("/v1/sessions/{sid}")
+def patch(sid: str, b: Session, u=Depends(student)):
+    with db(True) as c:
+        require(
+            c.execute(
+                "UPDATE sessions SET name=?,archived=?,updated=? WHERE id=? AND owner=?",
+                (b.name, b.archived, now(), sid, u["id"]),
+            ).rowcount
+        )
+    return {}
+
+
+def valid_session(c, sid, u):
+    return require(
+        one(c, "SELECT * FROM sessions WHERE id=? AND owner=?", sid, u["id"]),
+        "会话不可用",
+        404,
+    )
+
+
+@app.get("/v1/sessions/{sid}/reports")
+def reports(sid: str, u=Depends(student)):
+    with db() as c:
+        valid_session(c, sid, u)
+        rows = many(
+            c,
+            """SELECT j.id,j.rev,j.created,j.state,j.files,j.result,s.id AS submission,s.state AS review,s.feedback,s.opened,
+    (SELECT note FROM events WHERE job=j.id ORDER BY seq DESC LIMIT 1) AS note
+    FROM jobs j LEFT JOIN submissions s ON s.job=j.id WHERE j.session=? AND j.owner=? ORDER BY j.rowid""",
+            sid,
+            u["id"],
+        )
+        for r in rows:
+            r["files"] = json.loads(r["files"])
+            r["result"] = json.loads(r["result"]) if r["state"] == "done" else None
+        return rows
+
+
+@app.post("/v1/sessions/{sid}/batches", status_code=202)
+async def upload(
+    sid: str,
+    req: Request,
+    files: list[UploadFile] = File(...),
+    dedupe: str = Header(alias="Idempotency-Key", min_length=10, max_length=100),
+    u=Depends(student),
+):
+    require(
+        set((await req.form()).keys()) == {"files"} and not req.query_params,
+        "仅接受材料文件",
+        422,
+    )
+    require(1 <= len(files) <= 10, "每轮最多 10 个文件", 422)
+    with db() as c:
+        valid_session(c, sid, u)
+    j = uid()
+    folder = DATA / "runs" / j
+    (folder / "in").mkdir(parents=True)
+    total = 0
+    manifest = []
+    try:
+        for i, f in enumerate(files):
+            name = Path(f.filename or "").name[:200]
+            ext = Path(name).suffix.lower()
+            require(
+                ext in (".pdf", ".xlsx", ".csv", ".tsv"),
+                "支持 PDF、CSV、TSV、XLSX",
+                422,
+            )
+            alias = f"{i + 1:02d}" + ext
+            h = hashlib.sha256()
+            with (folder / "in" / alias).open("xb") as out:
+                while chunk := await f.read(1024 * 512):
+                    if out.tell() == 0:
+                        require(
+                            (ext != ".pdf" or b"%PDF-" in chunk[:1024])
+                            and (ext != ".xlsx" or chunk.startswith(b"PK")),
+                            "文件内容与格式不匹配",
+                            422,
+                        )
+                    total += len(chunk)
+                    require(total <= 50 * 1024 * 1024, "每轮最多 50 MB", 413)
+                    h.update(chunk)
+                    out.write(chunk)
+                require(out.tell(), "不能上传空文件", 422)
+            manifest.append({"name": name, "alias": alias, "sha256": h.hexdigest()})
+        with db(True) as c:
+            s = valid_session(c, sid, u)
+            prev = one(
+                c,
+                "SELECT id,session,files FROM jobs WHERE owner=? AND dedupe=?",
+                u["id"],
+                dedupe,
+            )
+            if prev:
+                require(
+                    prev["session"] == sid and prev["files"] == dump(manifest),
+                    "请求编号重复",
+                    409,
+                )
+                shutil.rmtree(folder)
+                return {"id": prev["id"]}
+            require(not s["archived"], "请先恢复会话", 409)
+            require(
+                one(
+                    c,
+                    "SELECT count(*) AS n FROM jobs WHERE owner=? AND state IN ('running','queued','audit','model')",
+                    u["id"],
+                )["n"]
+                < 4,
+                "已有四轮任务，请稍候",
+                429,
+            )
+            rev, cfg = plan(c, u["course"])
+            job(
+                c,
+                u["id"],
+                "audit",
+                cfg,
+                rev,
+                id=j,
+                session=sid,
+                files=manifest,
+                dedupe=dedupe,
+            )
+            c.execute(
+                "UPDATE sessions SET name=CASE WHEN name='新会话' THEN ? ELSE name END,updated=? WHERE id=?",
+                ((Path(manifest[0]["name"]).stem or "材料")[:60], now(), sid),
+            )
+        return {"id": j}
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def own(c, j, u):
+    return require(
+        one(
+            c,
+            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=?",
+            j,
+            u["id"],
+        ),
+        "任务不可用",
+        404,
+    )
+
+
+@app.get("/v1/runs/{j}")
+def status(j: str, u=Depends(identity)):
+    with db() as c:
+        row = own(c, j, u)
+        row["result"] = json.loads(row["result"]) if row["state"] == "done" else None
+        row["note"] = one(
+            c, "SELECT note FROM events WHERE job=? ORDER BY seq DESC LIMIT 1", j
+        )["note"]
+        return row
+
+
+@app.get("/v1/runs/{j}/events")
+async def events(j: str, req: Request, u=Depends(identity)):
+    with db() as c:
+        own(c, j, u)
+
+    async def feed():
+        cursor = req.headers.get("last-event-id", "0")
+        for i in range(1200):
+            with db() as c:
+                if i % 20 == 0 and not one(
+                    c,
+                    "SELECT 1 FROM logins WHERE token=? AND user=? AND expires>?",
+                    hashstr(req.cookies.get("fac", "")),
+                    u["id"],
+                    now(),
+                ):
+                    return
+                rows = many(
+                    c,
+                    "SELECT * FROM events WHERE job=? AND seq>? ORDER BY seq",
+                    j,
+                    cursor,
+                )
+            for r in rows:
+                cursor = r["seq"]
+                yield f"id: {cursor}\ndata: {dump(r)}\n\n"
+                if r["status"] in ("done", "failed", "cancelled"):
+                    return
+            if i % 20 == 0:
+                yield ": ping\n\n"
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(feed(), media_type="text/event-stream")
+
+
+@app.post("/v1/runs/{j}/cancel")
+def cancel(j: str, u=Depends(identity)):
+    with db(True) as c:
+        require(
+            own(c, j, u)["state"] in ("queued", "running", "audit", "model"),
+            "任务已结束",
+            409,
+        )
+        event(c, j, "cancelled", "已取消")
+    return {}
+
+
+class Share(Body):
+    job_id: str
+
+
+class Confirm(Share):
+    digest: str
+
+
+def snapshot(c, j, u):
+    r = own(c, j, u)
+    require(r["kind"] == "audit" and r["state"] == "done", "尚无完整报告", 409)
+    t = require(
+        one(
+            c,
+            "SELECT id,name FROM users WHERE course=? AND role='teacher'",
+            u["course"],
+        )
+    )
+    return {
+        "teacher": t["name"],
+        "report": json.loads(r["result"]),
+        "digest": hashstr(t["id"] + j + r["result"]),
+    }, t["id"]
+
+
+@app.post("/v1/submissions/preview")
+def pre(b: Share, u=Depends(student)):
+    with db() as c:
+        return snapshot(c, b.job_id, u)[0]
+
+
+@app.post("/v1/submissions")
+def submit(b: Confirm, u=Depends(student)):
+    with db(True) as c:
+        data, t = snapshot(c, b.job_id, u)
+        require(
+            hmac.compare_digest(data["digest"], b.digest), "报告已变更，请重新预览", 409
+        )
+        c.execute(
+            "INSERT OR IGNORE INTO submissions(id,job,teacher,report,ts) VALUES(?,?,?,?,?)",
+            (uid(), b.job_id, t, dump(data["report"]), now()),
+        )
+        return one(c, "SELECT id FROM submissions WHERE job=?", b.job_id)
+
+
+@app.delete("/v1/submissions/{sid}")
+def withdraw(sid: str, u=Depends(student)):
+    with db(True) as c:
+        require(
+            c.execute(
+                "DELETE FROM submissions WHERE id=? AND opened=0 AND job IN (SELECT id FROM jobs WHERE owner=?)",
+                (sid, u["id"]),
+            ).rowcount,
+            "教师已读或提交不可用",
+            409,
+        )
+    return {}
+
+
+@app.get("/v1/inbox")
+def inbox(u=Depends(teacher)):
+    with db() as c:
+        return many(
+            c,
+            """SELECT s.id,s.ts,s.opened,s.state,j.rev,a.name,json_extract(s.report,'$.scope') AS scope
+ FROM submissions s JOIN jobs j ON j.id=s.job JOIN users a ON a.id=j.owner WHERE s.teacher=? AND a.course=? ORDER BY s.ts DESC,s.rowid DESC""",
+            u["id"],
+            u["course"],
+        )
+
+
+def authorized(c, sid, u):
+    return require(
+        one(c, "SELECT * FROM submissions WHERE id=? AND teacher=?", sid, u["id"]),
+        "报告不可用",
+        404,
+    )
+
+
+@app.post("/v1/submissions/{sid}/open")
+def view(sid: str, u=Depends(teacher)):
+    with db(True) as c:
+        row = authorized(c, sid, u)
+        c.execute("UPDATE submissions SET opened=1 WHERE id=?", (sid,))
+        row["report"] = json.loads(row["report"])
+        row["questions"] = many(
+            c,
+            "SELECT q.id,q.question,j.state,j.result FROM questions q JOIN jobs j ON j.id=q.id WHERE q.submission=? ORDER BY q.rowid",
+            sid,
+        )
+        for q in row["questions"]:
+            q["result"] = json.loads(q["result"]) if q["result"] else None
+        return row
+
+
+class Answer(Body):
+    state: Literal["需补证", "已结案"]
+    feedback: str = Field(min_length=1, max_length=2000)
+
+
+@app.post("/v1/submissions/{sid}/reviews")
+def review(sid: str, b: Answer, u=Depends(teacher)):
+    with db(True) as c:
+        row = authorized(c, sid, u)
+        require(row["opened"] and row["state"] == "待复核", "此提交已处理或未打开", 409)
+        c.execute(
+            "UPDATE submissions SET state=?,feedback=? WHERE id=?",
+            (b.state, b.feedback, sid),
+        )
+    return {}
+
+
+class Ask(Body):
+    question: str = Field(min_length=1, max_length=1200)
+
+
+@app.post("/v1/submissions/{sid}/questions", status_code=202)
+def ask(sid: str, b: Ask, u=Depends(teacher)):
+    with db(True) as c:
+        require(authorized(c, sid, u)["opened"])
+        rev, cfg = plan(c, u["course"])
+        j = job(c, u["id"], "question", cfg, rev)
+        c.execute("INSERT INTO questions VALUES (?,?,?)", (j, sid, b.question))
+        return {"id": j}

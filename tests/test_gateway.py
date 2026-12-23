@@ -1,0 +1,125 @@
+import asyncio
+
+import httpx
+import pytest
+
+
+@pytest.mark.parametrize(
+    "proto,raw,want",
+    [
+        ("chat", "/team/v1/", "/team/v1/chat/completions"),
+        ("chat", "/team/v1/chat/completions", "/team/v1/chat/completions"),
+        ("messages", "/anthropic", "/anthropic/v1/messages"),
+        ("messages", "/v1", "/v1/messages"),
+        ("messages", "/v1/messages", "/v1/messages"),
+    ],
+)
+def test_endpoint(proto, raw, want):
+    from app.gateway import endpoint
+
+    assert (
+        endpoint(proto, "https://gateway.example" + raw)
+        == "https://gateway.example" + want
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000/other",
+        "https://a/v1/v1/messages",
+        "https://a/chat/completions",
+        "https://k:p@a.com/",
+        "https://a/v1?key=x",
+    ],
+)
+def test_reject(url):
+    from app.gateway import GatewayError, endpoint
+
+    with pytest.raises(GatewayError):
+        endpoint("messages", url)
+
+
+@pytest.mark.parametrize(
+    "protocol,data,expected",
+    [
+        (
+            "chat",
+            'data: {"choices":[{"delta":{"content":"好"}}]}\n\ndata: [DONE]',
+            "好",
+        ),
+        ("chat", 'data: {"choices":[{"delta":{"content":"好"}}]}', "incomplete"),
+        (
+            "chat",
+            'data: {"choices":[{"delta":{"reasoning_content":"private"},"finish_reason":"stop"}]}',
+            "empty",
+        ),
+        (
+            "chat",
+            'data: {"choices":[{"delta":{"content":"part"},"finish_reason":"length"}]}',
+            "truncated",
+        ),
+        (
+            "messages",
+            'data: {"type":"content_block_start","content_block":{"type":"text","text":"首"}}\r\n\r\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"末"}}\ndata: {"type":"message_stop"}',
+            "首末",
+        ),
+        (
+            "messages",
+            'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}\ndata: {"type":"message_stop"}',
+            "empty",
+        ),
+        (
+            "messages",
+            'data: {"type":"error","error":{"message":"private"}}',
+            "stream_error",
+        ),
+        ("messages", '{"content":[{"type":"text","text":"消息"}]}', "消息"),
+        ("chat", '{"choices":[{"message":{"content":"正文"}}]}', "正文"),
+    ],
+)
+def test_parser(protocol, data, expected):
+    from app.gateway import GatewayError, parse
+
+    async def chunks():
+        for b in data.encode():
+            yield bytes([b])
+
+    async def run():
+        try:
+            return (await parse(httpx.Response(200, content=chunks()), protocol))[0]
+        except GatewayError as exc:
+            return exc.code
+
+    assert asyncio.run(run()) == expected
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 429, 500])
+def test_errors(code):
+    import app.gateway as g
+
+    def fn(req):
+        assert req.url.path == "/team/v1/chat/completions"
+        return httpx.Response(code, text="secret-provider-body")
+
+    with pytest.raises(g.GatewayError) as exc:
+        from unittest.mock import patch
+
+        with patch.object(g, "secret", return_value="testkey"):
+            asyncio.run(
+                g.complete(
+                    dict(
+                        url="https://gateway.example/team/v1",
+                        protocol="chat",
+                        auth="bearer",
+                        key="test",
+                        limit=200,
+                        model="model",
+                        stream=True,
+                    ),
+                    "probe",
+                    transport=httpx.MockTransport(fn),
+                )
+            )
+    assert exc.value.code == "http_" + str(code)
+    assert "secret" not in str(exc.value)
