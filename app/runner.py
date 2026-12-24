@@ -715,7 +715,8 @@ async def process(j):
             + notes[:3500]
         )
     if a and a.get("depth"):
-        done = await depth.run(j, cfg, a, report, agent.pages(j["id"]))
+        idx=await agent.index(j["id"],args_for(DATA / "runs" / j["id"],cfg))
+        done = await depth.run(j, cfg, a, report,idx)
         if done:
             return await runtime.finalize(j["id"], cfg, done, True)
         return

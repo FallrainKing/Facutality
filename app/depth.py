@@ -4,7 +4,8 @@ import asyncio
 import json
 import re
 from collections import Counter, defaultdict
-from . import investigate as agent
+from . import investigate as agent, whole
+from .whole import norm
 from .db import db, one, many, DATA, hashstr, dump, event
 from .gateway import GatewayError
 from .inventory import inventory, numeric_evidence
@@ -20,8 +21,8 @@ RULES = {
     "数据": "审查所有行的缺失、重复、异常、计算口径和可复算性，标注工作表、行号。",
     "复核": "独立复核指定脚本线索，寻找反证与合理解释。注意跨行 DOI、重复标志或布局，不得臆测像素。给出支持、排除或待核及理由。",
     "交叉": "对照各项记录，独立复查疑点和反例。保留关键数据、编号、页码和证据不足之处。禁止补写不存在的结果。",
-    "回查": "你是独立复核者。前序分析可能含误报，唯一证据是标有页码的原文。只输出本组原文能支持的结论和具体反证，标明页码、原词或数字，最多300字。不同模型和人群不能相加后与主组比较。分项增分不能直接加到均分。总体比率应按分母加权。未见图像不能断言星号错位、缺列、图像重复。对不在本组的内容跳过，禁止把片段缺失当作论文缺失。",
-    "汇总": "只使用最终回查支持的事实与独立复算。保持1800字以内。列出澄清的误报，并区分脚本线索与论文错误。禁止将不同模型、对照组的数字相加后和实验组比较；不得把分项增量当作总均分增量；总体比率按各组分母加权；图形星号或表格抽取错位不能据以断言原文错误。无同一口径的原文证据不得标为差异。不能从材料片段推断整篇论文缺少某信息。形成面向研究者的完整审查报告。分总体结论、跨章节一致性、图表与实验数据、文献、逐条线索复核和补证建议。给出具体数值与证据页码、风险优先级和合理解释。区分可复算差异和未验证项。禁止断定造假或编造覆盖率。",
+    "回查": "你是独立复核者。前序分析可能含误报，唯一证据是标有页码的原文。给出原文摘录及跨章节、跨文件核查分析，标明页码、原词或数字。不同模型和人群不能相加后与主组比较。分项增分不能直接加到均分。总体比率应按分母加权。未见图像不能断言星号错位、缺列、图像重复。对不在本组的内容跳过，禁止把片段缺失当作论文缺失。",
+    "汇总": "合并所有材料，逐对核对不同章节和附件中的同一主张、样本和指标，给出双方的文件、位置、原值、单位、口径、冲突或解释。识别可能的选择性报告、数据泄漏和重复使用，明确区分疑点、已排除和未核验。只使用最终回查支持的事实与独立复算。保持1800字以内。列出澄清的误报，并区分脚本线索与论文错误。禁止将不同模型、对照组的数字相加后和实验组比较；不得把分项增量当作总均分增量；总体比率按各组分母加权；图形星号或表格抽取错位不能据以断言原文错误。无同一口径的原文证据不得标为差异。不能从材料片段推断整篇论文缺少某信息。形成面向研究者的完整审查报告。分总体结论、跨章节一致性、图表与实验数据、文献、逐条线索复核和补证建议。给出具体数值与证据页码、风险优先级和合理解释。区分可复算差异和未验证项。禁止断定造假或编造覆盖率。",
 }
 
 
@@ -59,22 +60,12 @@ def bundles(idx, limit):
             yield file, ns, body
 
 
-def norm(s):
-    return re.sub(r"\s+", "", s).casefold()
-
-
 def quote(text, source):
     m = re.search(r"摘录[：:][ \t]*(.*?)(?:\n|审查[：:])", text.replace("**", ""), re.S)
     if not m:
         return ""
-    value = m[1].strip(' “”。"「」`')
-    if (
-        len(norm(value)) >= min(8, len(norm(source)))
-        and norm(value) in norm(source)
-        and len(text) - len(value) > 24
-    ):
-        return value
-    return ""
+    value = whole.match(m[1],source)
+    return value if len(text)-len(value)>24 else ""
 
 
 def progress(c, j):
@@ -111,13 +102,16 @@ def coverage(idx, rows):
                     chars=len(text),
                     read=pos,
                     ok=bool(text.strip()) and pos == len(text),
+                    blank=bool(p.get("blank")),
                 )
             )
     return dict(
         pages=pages,
         read=sum(p["ok"] for p in pages),
         total=len(pages),
-        chars=sum(p["chars"] for p in pages),
+        blank=sum(p["blank"] for p in pages),
+        pending=sum(not p["ok"] and not p["blank"] for p in pages),
+        chars=sum(p["chars"] for p in pages if not p["blank"]),
         verified=sum(p["read"] for p in pages),
     )
 
@@ -161,7 +155,7 @@ async def run(job, cfg, a, report, idx):
         + a["goal"]
         + "\n使用中文。仅据所给材料，未联网核验文献、未接收图像像素。"
     )
-    if not any(not f.endswith(".pdf") for f in idx):
+    if not any(f.endswith((".xlsx",".xls",".csv",".tsv")) for f in idx):
         root += "未提供独立原始数据。"
     budget = min(
         cfg.get("chunk_bytes", 21000),
@@ -172,7 +166,7 @@ async def run(job, cfg, a, report, idx):
     with db(True) as c:
         if one(c, "select state from jobs where id=?", j)["state"] == "cancelled":
             return
-        event(c, j, "deep", "正在逐页核读，已完成项自动保存")
+        event(c, j, "deep", "正在核对章节和全篇证据，已完成项自动保存")
         cache = {r["unit"]: r for r in many(c, "select * from reads where job=?", j)}
     items, gaps = inventory(idx)
     report["warnings"].extend(gaps)
@@ -181,8 +175,8 @@ async def run(job, cfg, a, report, idx):
     tasks = []
     serial = Counter()
 
-    def add(kind, title, file, pages, body, local=False):
-        parts = [(0, len(body), body)] if local else list(split(body, budget))
+    def add(kind, title, file, pages, body, local=False, packed=False):
+        parts = [(0, len(body), body)] if local or packed else list(split(body, budget))
         for k, (lo, hi, part) in enumerate(parts, 1):
             serial[kind] += 1
             unit = kind + str(serial[kind])
@@ -206,20 +200,29 @@ async def run(job, cfg, a, report, idx):
 
     for file, ps in idx.items():
         for p in ps:
-            if p["text"].strip():
+            if p["text"].strip() or p.get("blank"):
                 add(
                     "原文",
                     f"第 {p['page']} " + ("页" if file.endswith(".pdf") else "块"),
                     file,
                     [p["page"]],
                     p["text"],
+                    local=not bool(p["text"].strip()),
                 )
+                if p.get("blank"):
+                    row = tasks[-1][0]
+                    row.update(answer="空白页（无正文），本地识别，不请求模型。",receipt={"local":True,"blank":True})
     for x in items + list(extra(j, report, idx)):
         if not x.get("local") and x["kind"] != "数据":
             x["body"] += "\n" + "\n".join(
                 f"【第 {n} 页】\n" + idx[x["file"]][n - 1]["text"] for n in x["pages"]
             )
         add(**x)
+
+    def save_read(row,ans,receipt):
+        with db(True) as c:
+            c.execute("update reads set answer=?,receipt=? where job=? and unit=?",(ans,dump(receipt),j,row["unit"]))
+        row.update(answer=ans,receipt=receipt)
 
     def pause(msg):
         with db(True) as c:
@@ -242,50 +245,21 @@ async def run(job, cfg, a, report, idx):
                 + "。不要臆测所给文件之外存在额外页面或附录，不要引用越界页码、猜测日期或标题。"
                 + "即便输入出现已证实差异也只能当作未经验证的旧稿。仅程序复算直接标记待核且与同一口径的报告值确实不符时，才可列为复算差异。"
             )
-        if kind == "原文" and not row["file"].endswith(".pdf"):
-            prompt += (
-                "\n这是逐行编号的表格。严格输出两行。第一行以 摘录： 开头，"
-                "从下方选择一条数据行，逐字复制行号、竖线、方括号、英文双引号、逗号和单元格值，"
-                "禁止重新排版、翻译或改成自然语言。若该行超过120字，只复制开头连续80个字符。"
-                "第二行以 审查： 开头，对照列名和数值给出100至180字的具体分析。"
-            )
-        elif kind == "原文":
-            prompt += "\n严格两行。第一行写 摘录：并原样复制本页正文中连续15至45个字符，不改写、不省略、不选页眉。第二行写 审查：并给出100至180字具体分析。"
-        elif kind != "汇总":
+        if kind not in ("汇总","回查","全局"):
             prompt += "\n控制在350字以内。"
         prompt += "\n待核材料如下\n" + body
-        for attempt in range(3):
-            try:
-                res = await agent.call(
-                    j,
-                    cfg,
-                    label,
-                    prompt,
-                    None if kind == "汇总" else cfg.get("unit_limit"),
-                )
-            except GatewayError as e:
-                return e.code
-            ans = res["text"].strip()
-            anchor = quote(ans, body) if kind == "原文" else ""
-            if len(ans) < 25 or (kind == "原文" and not anchor):
-                agent.trace(j, label + " · 证据未通过", error="anchor")
-                prompt = "请严格按格式作答，直接从材料复制连续原文。\n" + prompt
-                continue
-            receipt = dict(
-                **res.get("meta", {}),
-                stream=res["stream"],
-                quote=anchor,
-                prompt=hashstr(prompt),
-                output=hashstr(ans),
-            )
-            with db(True) as c:
-                c.execute(
-                    "update reads set answer=?,receipt=? where job=? and unit=?",
-                    (ans, dump(receipt), j, row["unit"]),
-                )
-            row.update(answer=ans, receipt=receipt)
-            return None
-        return "anchor"
+        try:
+            res = await agent.call(j,cfg,label,prompt,None if kind in ("汇总","回查","全局") else cfg.get("unit_limit"))
+        except GatewayError as e:
+            return e.code
+        ans = res["text"].strip()
+        receipt = dict(**res.get("meta",{}),stream=res["stream"],prompt=hashstr(prompt),output=hashstr(ans))
+        if len(ans)<25:
+            receipt["pending"]=True
+            ans="待复核，回复过短，未自动重复调用。"
+            agent.trace(j,label+" · 回复过短",error="short")
+        save_read(row,ans,receipt)
+        return None
 
     async def execute(batch):
         with db(True) as c:
@@ -308,7 +282,7 @@ async def run(job, cfg, a, report, idx):
                     for r, _ in batch
                 ],
             )
-        todo = [x for x in batch if not x[0]["answer"]]
+        todo = [x for x in batch if not x[0]["answer"] and x[0]["kind"] != "原文"]
         parallel = cfg.get("parallel", 4)
         for i in range(0, len(todo), parallel):
             with db() as c:
@@ -337,71 +311,70 @@ async def run(job, cfg, a, report, idx):
     if not await execute(tasks):
         return
     rows = [r for r, _ in tasks]
-    cov = coverage(idx, rows)
-    if cov["read"] != cov["total"] or not cov["total"]:
-        report["partial"] = True
-        report["warnings"].append("未完成全部原文核读，以下为部分审查。")
     if not rows:
         report.update(review_mode="仅脚本检查", partial=True)
         return report
-    notes = join(rows)
-    for level in range(8):
-        start = len(tasks)
-        add("交叉", f"第 {level + 1} 轮证据对照", "", [], notes)
-        if not await execute(tasks[start:]):
-            return
-        notes = join([r for r, _ in tasks[start:]])
-        if len(notes.encode()) <= budget:
-            break
-    else:
-        raise GatewayError("context", "证据过长无法合并，请增加上下文。")
+    # Do not buy another per-page review. Completed legacy receipts remain intact.
     start = len(tasks)
-    # Route untrusted claims back to primary sources before writing a verdict.
-    claims = re.split(r"[\n；。]", notes)
-    for file, ps in idx.items():
+    for file,ps in idx.items():
         for page in ps:
-            values = numeric_evidence(page["text"])
+            values=numeric_evidence(page["text"])
             if values:
-                add("核算", "分组比例或矩阵", file, [page["page"]], values, True)
-    numeric = [r for r, _ in tasks[start:]]
-    for file, ns, source in bundles(idx, max(1000, int(budget * 0.67))):
-        wanted = set(ns)
-        comment = []
-        extra_notes = join(
-            [
-                r
-                for r in numeric
-                if r["file"] == file and wanted.intersection(r["pages"])
-            ]
-        )
-        if extra_notes and len((source + extra_notes).encode()) < budget - 400:
-            source += (
-                "\n以下为程序核算的分组和行列，优先于前序模型推测。不得将独立比较组之和与单组对比，也不能假设未标星的数值显著。\n"
-                + extra_notes
-            )
-        room = budget - len(source.encode()) - 180
-        for claim in claims:
-            ids = {
-                int(n) for n in re.findall(r"(?:[Pp]\.?|第|页/块\[)\s*(\d{1,5})", claim)
-            }
-            if wanted.intersection(ids) and len(claim.encode()) + 1 <= room:
-                comment.append(claim)
-                room -= len(claim.encode()) + 1
-        add(
-            "回查",
-            f"第 {ns[0]}–{ns[-1]} 页或块",
-            file,
-            ns,
-            "待证或待排除的初步推测：\n"
-            + "\n".join(comment)
-            + "\n唯一原文证据：\n"
-            + source,
-        )
+                add("核算","分组比例或矩阵",file,[page["page"]],values,True)
+    numeric=[r for r,_ in tasks[start:]]
+    rows.extend(numeric)
+    # The configured chunk size limits individual extractions. Pool them for reasoning.
+    room = cfg.get("context",32768)-len(root.encode())-min(cfg["limit"],8192)-2400
+    capacity = max(budget, min(256000, int(room*0.80)))
+    overview = join([r for r in rows if r["kind"] in ("章节","复核","实验","复算","指标","核算","数据") and r["answer"]])
+    context_bytes=max(0,min(26000,room-capacity))
+    if len(overview.encode()) > context_bytes:
+        # Spread context across the document instead of retaining only the introduction.
+        lines=overview.splitlines()
+        overview="\n".join(x[:max(12,context_bytes//(3*max(len(lines),1)))] for x in lines)
+    overview=overview.encode()[:context_bytes].decode(errors="ignore")
+    packets=list(whole.group(tasks,idx,capacity,cfg["limit"]))
+    checks=[]
+    for i,packet in enumerate(packets,1):
+        files=list(dict.fromkeys(x[1]["file"] for x in packet))
+        ns=list(dict.fromkeys(x[1]["pages"][0] for x in packet))
+        add("回查", f"全篇联读 {i}/{len(packets)}", "、".join(files),ns,
+            whole.packet_body(packet,overview),packed=True)
+        checks.append(tasks[-1])
     if not await execute(tasks[start:]):
         return
-    verified = [r for r, _ in tasks[start:]]
+    verified=[]
+    for packet,(check,_) in zip(packets,checks):
+        pairs,analysis=whole.citations(check["answer"])
+        verified.append(check | {"answer":analysis or "未提供整体分析，需人工复核。"})
+        for key,r,part,_ in packet:
+            if not whole.needs_anchor(r):
+                continue
+            anchor=whole.match(pairs.get(key,""),part)
+            receipt={k:v for k,v in check["receipt"].items() if k!="pending"}
+            receipt.update(parent=check["unit"],quote=anchor)
+            if not anchor:
+                receipt["pending"]=True
+            save_read(r,("摘录："+anchor if anchor else "待复核，未取得匹配摘录。")+ " · 见"+check["title"],receipt)
     rows.extend(verified)
-    notes = join(verified + [r for r in rows if r["kind"] in ("复算", "复核")])
+    cov=coverage(idx, rows)
+    for page in cov["pages"]:
+        loc=f"{page['file']} 第 {page['page']} 页或块"
+        if page["blank"]:
+            report["warnings"].append(loc+" 为空白或仅有页码，已排除。")
+        elif not page["ok"]:
+            report["warnings"].append(loc+" 缺少有效原文摘录，需人工复核。")
+    if cov["pending"] or not cov["read"] or any(r["receipt"].get("pending") for r in rows):
+        report["partial"]=True
+        report["warnings"].append("缺少有效证据的项目单列待复核，未自动重试。")
+    if not packets:
+        report.update(coverage=cov|dict(items=rows,groups=[],calls=0),review_mode="无可核读正文",partial=True)
+        return report
+    notes=join(verified+[r for r in rows if r["kind"] in ("复算","核算","复核")])
+    # Multiple windows share a final comparison, including separated attachments.
+    if len(packets)>1:
+        notes+="\n跨窗口证据（仅引用已在源文件匹配的摘录）\n"+join([r for r in rows if r["kind"]=="原文" and r["receipt"].get("quote")])
+    budget=max(budget,capacity)
     notes += (
         "\n本地检查范围与限制："
         + dump(report["warnings"])
@@ -429,7 +402,10 @@ async def run(job, cfg, a, report, idx):
     final = tasks[-1][0]
     with db() as c:
         cov["groups"] = progress(c, j)
-    cov["calls"] = sum(bool(r["receipt"].get("prompt")) for r, _ in tasks)
+    cov["calls"] = sum(bool(r["receipt"].get("prompt")) and not r["receipt"].get("parent") for r, _ in tasks)
+    cov["windows"]=len(packets)
+    if final["receipt"].get("pending"):
+        report["partial"]=True
     cov["items"] = rows
     factual = "## 程序复算与候选布局\n" + critical + "\n\n" if critical else ""
     report.update(

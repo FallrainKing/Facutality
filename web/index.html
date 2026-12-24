@@ -163,6 +163,7 @@
                     <p v-else-if="run.state==='planned'">
                       {{plan.advice||'已根据材料类型整理检查步骤。'}}
                     </p>
+                    <p v-else-if="run.state==='paused'&&run.note?.includes('anchor')">部分摘录未匹配。继续后将保留已核读记录，未核实的内容单列待复核。</p>
                     <p v-else aria-live="polite">{{working&&run.traces?.length?run.traces.at(-1).stage:run.note}}</p>
                     <p v-if="run.traces?.some(x=>x.error==='truncated')" class="notice sm">模型输出触及上限。请检查运行记录，调高输出预算或关闭额外推理后重审。</p>
                     <button v-if="run.traces?.length" class="mini outline" @click="tab=2;show=true">模型响应 {{usage(run.traces).good}} 次 · 查看运行记录</button>
@@ -209,10 +210,8 @@
                       </div></template
                     >
                     <div class="btns" v-if="!ended">
-                      <button class="outline" v-if="run.state==='paused'" @click="action('resume')">
-                        继续审查</button
-                      ><button
-                        v-else-if="working&&run.state!=='model'&&!plan?.pause"
+                      <button
+                        v-if="working&&run.state!=='model'&&!plan?.pause"
                         @click="action('pause')"
                       >
                         暂停</button
@@ -297,6 +296,7 @@
                     accept=".pdf,.csv,.tsv,.xlsx"
                     @change="add($event.target.files);$event.target.value=''"
                   />
+                  <div v-if="run?.state==='paused'" class="row wrap"><button class="main mini" :disabled="busy" @click="action('resume')">继续审查</button><small>保留已有记录，只执行剩余检查</small></div>
                   <div class="composerBar">
                     <button class="attach" title="添加材料" aria-label="添加材料" @click="$refs.file.click()" :disabled="!ended"><ic n="Paperclip"></ic></button>
                     <span class="grow"></span>
@@ -876,12 +876,13 @@
 </section>
 <section class="coverage" v-if="r.coverage">
 <div class="between"><h3>核读 {{r.coverage.read}} / {{r.coverage.total}} 页或数据块</h3><button class="outline mini" @click="$root.writeReport(r)">导出完整报告</button></div>
+<p v-if="r.coverage.windows" class="sm">全篇联读 {{r.coverage.windows}} 组 · 空白 {{r.coverage.blank}} · 待复核 {{r.coverage.pending}}</p>
 <small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份阅读任务回执</small>
 <p class="sm">文献仅本地核对。图片检查图注、可读文字和位图特征，未做像素语义判读。</p>
 <details open class="item"><summary>综合结论</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
 <h3>逐项记录</h3><p class="sm muted">各阶段记录保留初步推测。请优先查看回查与综合结论。</p>
 <details class="item" v-for="g in r.coverage.groups.filter(x=>!['汇总','交叉'].includes(x.kind)).sort((a,b)=>Number(b.kind==='回查')-Number(a.kind==='回查'))">
-<summary>{{g.kind}} · {{g.done}} / {{g.total}} {{['复算','核算','位图','文献'].includes(g.kind)?'本地检查':'模型核读'}}</summary>
+<summary>{{g.kind}} · {{g.done}} / {{g.total}} {{g.kind==='原文'?'原文定位':(['复算','核算','位图','文献'].includes(g.kind)?'本地检查':'模型核读')}}</summary>
 <article v-for="x in r.coverage.items.filter(x=>x.kind===g.kind)" class="record">
 <b>{{x.title}}</b>
 <div class="row wrap"><small>{{x.file}}</small><button class="mini outline" v-for="n in x.pages" v-if="$root.modal!=='确认提交'&&$root.pdfs.some(f=>f.alias===x.file)" @click="$root.point({file:x.file,page:n,rects:[]})">第 {{n}} 页</button><small v-else>页/块 {{x.pages.join('、')}}</small></div>

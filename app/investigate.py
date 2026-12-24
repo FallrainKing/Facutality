@@ -30,10 +30,13 @@ def pages(j):
 
 async def index(j, args):
     folder = DATA / "runs" / j
-    if (folder / "index/pages.json").exists():
-        return pages(j)
+    original = pages(j)
+    if original and all("blank" in p for f,ps in original.items() if f.endswith(".pdf") for p in ps):
+        return original
     (folder / "index").mkdir(exist_ok=True)
-    args[args.index(str(folder / "out"))] = str(folder / "index")
+    target=folder / ("verify-index" if original else "index")
+    target.mkdir(exist_ok=True)
+    args[args.index(str(folder / "out"))] = str(target)
     args = args[: args.index("scripts/audit.py")] + ["/extract.py"]
     args[1:1] = ["--ro-bind", str(ROOT / "app/extract.py"), "/extract.py"]
     proc = await asyncio.create_subprocess_exec(
@@ -47,6 +50,16 @@ async def index(j, args):
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+    if original:
+        # Existing jobs keep their exact character ranges and hashes.
+        path=target / "pages.json"
+        if path.is_file() and not path.is_symlink() and path.stat().st_size<48000000:
+            fresh=json.loads(path.read_text())
+            for f,ps in original.items():
+                for old,new in zip(ps,fresh.get(f,[])):
+                    if f.endswith(".pdf") and old["page"]==new["page"] and old["text"]==new["text"]:
+                        old["blank"]=new.get("blank",False)
+        return original
     info = pages(j)
     trace(
         j,

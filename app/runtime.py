@@ -689,7 +689,7 @@ async def assess(j, cfg, files, report):
     evidence = {
         r["unit"]: r
         for r in report["coverage"]["items"]
-        if r["answer"]
+        if r["answer"] and not r["receipt"].get("pending") and not r["receipt"].get("blank")
         and r["kind"]
         in (
             "原文",
@@ -734,7 +734,7 @@ async def assess(j, cfg, files, report):
                 + "\n只核对下列编号。每条一行，严格使用四列管道符分隔纯文本，不要表头、Markdown 或 JSON。"
                 "格式为 编号|状态|证据编号|具体动作及依据与缺口（80字内）。状态只能是已核验、部分核验、未执行、不适用。"
                 "前两者必须从清单复制一个实际 K 加四位数字编号作为第三列，其他可填无。"
-                "无外查、无像素语义判读、无独立实验数据。不可把初筛候选直接记为已核验。"
+                "无外查、无像素语义判读。只按实收附件判断是否有独立实验数据。不可把初筛候选直接记为已核验。"
                 "以实际记录为准，不推断当前稿件之外的材料。未执行也要说明具体原因。\n"
                 + dump([r[:6] for r in batch])
                 + "\n综合意见："
@@ -840,6 +840,7 @@ async def finalize(j, cfg, report, full):
             + dump(agent.outline(index))[:1200]
             + "\n最终复核意见（优先）："
             + report["interpretation"][-4000:]
+            + "\n已知覆盖限制："+dump(report["warnings"])[:1400]
             + "\n规则登记："
             + table
         )

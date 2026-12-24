@@ -250,6 +250,8 @@ def inventory(idx):
         for p in pages:
             n = p["page"]
             body = p["text"]
+            if p.get("blank"):
+                continue
             if not body.strip():
                 warnings.append(f"{file} 第 {n} 页无文本，需 OCR 或人工阅读。")
             for k, img in enumerate(p.get("assets", []), 1):
@@ -309,11 +311,11 @@ def plan(idx):
     counts = Counter(i["kind"] for i in items)
     return dict(
         origin="全文审查",
-        advice="按原文目录与页码逐项执行，暂停后可继续。",
+        advice="先按章节和实验取证，再合并所有材料核对。",
         steps=[
-            f"逐页核读 {sum(len(ps) for ps in idx.values())} 页或数据块，校验摘录和字符范围",
+            f"整合 {len(idx)} 份材料，共 {sum(len(ps) for ps in idx.values())} 页或数据块，保留定位与原文摘录",
             " · ".join(k + " " + str(v) for k, v in counts.items()) or "核对材料可读性",
-            "按 Skill 复核线索、对照章节和数据，生成含逐项记录的报告",
+            "对照摘要、方法、图表、结论与附件，核实前后矛盾和异常数据",
             "文献仅本地核对，图片按图注、页面文本及位图特征检查",
         ],
         inventory=counts,

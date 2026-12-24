@@ -180,7 +180,11 @@ const app = createApp({
     dialog() {
       return this.run?.kind === "dialog";
     },
+    resumeCommand() {
+      return this.run?.state === "paused" && /^(?:请)?(?:继续|恢复)(?:审查|审核|运行|执行|核读|跑)?[！。!]*$/.test(this.draft.trim());
+    },
     sendLabel() {
+      if (this.resumeCommand) return "继续审查";
       if (!this.files.length) return "发送";
       return this.fullMode && !this.draft.trim() ? "开始全文审查" : "生成计划";
     },
@@ -263,6 +267,7 @@ const app = createApp({
       return this.run?.messages.some((m) => !terminal(m.state));
     },
     placeholder() {
+      if (this.run?.state === "paused") return "审查已暂停，输入「继续」恢复本轮";
       return this.files.length
         ? "填写本轮审查要求（可选）"
         : this.run?.state === "planned"
@@ -286,6 +291,7 @@ const app = createApp({
     },
     canSend() {
       if (this.waiting || this.session?.archived) return false;
+      if (this.resumeCommand) return true;
       if (this.files.length) return this.ended;
       return !!this.draft.trim() && (this.ended || this.run?.state === "planned");
     },
@@ -760,7 +766,7 @@ const app = createApp({
     summary(r) {
       if (r.coverage)
         return (
-          "已核读 " +
+          (r.coverage.blank ? "空白 "+r.coverage.blank+" 页，" : "") + (r.coverage.pending ? "待复核 "+r.coverage.pending+" 页或块，" : "") + "已核读 " +
           r.coverage.read +
           " / " +
           r.coverage.total +
@@ -768,7 +774,7 @@ const app = createApp({
           r.coverage.verified.toLocaleString() +
           " 个字符。" +
           r.findings.length +
-          " 条脚本线索已单独复核。"
+          " 条脚本线索。"
         );
       const f = r.findings[0];
       const avg = r.findings.find((x) => x.comparison)?.comparison,
@@ -955,7 +961,8 @@ const app = createApp({
       this.uploadKey = "";
     },
     async send() {
-      if (!this.canSend) return;
+      if (this.busy || !this.canSend) return;
+      if (this.resumeCommand) return this.action("resume");
       this.picker = "";
       if (!this.files.length && this.run?.state === "planned")
         return this.action("revise", { goal: this.draft });
@@ -1118,6 +1125,7 @@ const app = createApp({
         lines.push(
           "",
           "## 覆盖范围",
+          "空白 " + (c.blank||0) + " · 待复核 " + (c.pending??(c.total-c.read)),
           c.read +
             "/" +
             c.total +

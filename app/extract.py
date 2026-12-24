@@ -19,6 +19,28 @@ def rect(r, p):
     ]
 
 
+def empty_page(p, text, assets):
+    """Only skip pages whose render has no ink outside a possible folio."""
+    import re
+    if assets or not re.fullmatch(r"\s*(?:[-–—]?\s*\d{1,5}\s*[-–—]?)?\s*",text):
+        return False
+    if p.rect.width < 1 or p.rect.height < 1:
+        return False
+    scale=min(2,1400/max(p.rect.width,p.rect.height))
+    pix=p.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csGRAY,alpha=False)
+    if text.strip():
+        words=p.get_text("words")
+        if not words:
+            return False
+        for word in words:
+            box=fitz.Rect(word[:4])*p.rotation_matrix
+            if box.y0 < p.rect.height*.85 and box.y1 > p.rect.height*.15:
+                return False
+            box=box*fitz.Matrix(scale,scale)
+            pix.set_rect((box+(-2,-2,2,2)).irect,(255,))
+    return min(pix.samples,default=0)>=249
+
+
 def pdf(path):
     out = []
     with fitz.open(path) as doc:
@@ -49,6 +71,7 @@ def pdf(path):
                 dict(
                     page=page + 1,
                     text=text,
+                    blank=empty_page(p,text,assets),
                     assets=assets,
                     toc=doc.get_toc() if page == 0 else [],
                     images=images,
