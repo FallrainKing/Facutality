@@ -14,6 +14,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     Header,
     HTTPException,
     Request,
@@ -40,9 +41,10 @@ from .db import (
     one,
     password,
     secret,
+    profile,
     uid,
 )
-from .gateway import LOCAL, GatewayError, endpoint
+from .gateway import GatewayError, endpoint, local
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
@@ -116,13 +118,8 @@ def identity(req: Request):
         )
 
 
-def teacher(u=Depends(identity)):
-    require(u["role"] == "teacher")
-    return u
-
-
-def student(u=Depends(identity)):
-    require(u["role"] == "student")
+def admin(u=Depends(identity)):
+    require(u["role"] == "admin")
     return u
 
 
@@ -142,7 +139,7 @@ def login(body: Login, req: Request, res: Response):
         if body.invite:
             course = require(
                 one(c, "SELECT id FROM courses WHERE invite=?", body.invite),
-                "课程码无效",
+                "邀请码无效",
                 400,
             )
             require(
@@ -150,10 +147,11 @@ def login(body: Login, req: Request, res: Response):
                 "用户名已存在",
                 409,
             )
-            adduser(c, body.name, body.password, "student", course["id"])
+            adduser(c, body.name, body.password, "user", course["id"])
         user = one(c, "SELECT * FROM users WHERE name=?", body.name)
         require(
             user
+            and not one(c, "SELECT 1 FROM disabled WHERE user=?", user["id"])
             and hmac.compare_digest(
                 user["pw"], password(body.password, user["pw"].split(":")[0])
             ),
@@ -219,7 +217,7 @@ def plan(c, course):
         "SELECT p.rev,p.config FROM courses t JOIN plans p ON t.active=p.rev AND p.course=t.id WHERE t.id=?",
         course,
     )
-    require(row, "课程未开放", 409)
+    require(row, "尚未启用配置", 409)
     return row["rev"], json.loads(row["config"])
 
 
@@ -229,20 +227,29 @@ def masked(cfg):
     return cfg
 
 
-class Config(Body):
+class ModelSpec(Body):
     protocol: Literal["offline", "chat", "messages"]
     url: str = Field(max_length=500)
     auth: Literal["bearer", "api_key"]
     model: str = Field(max_length=150)
-    limit: int = Field(ge=128, le=8192)
+    limit: int = Field(ge=128, le=131072)
+    context: int = Field(32768, ge=2048, le=4000000)
     token_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     stream: bool
     no_thinking: bool = False
-    prompt: str = Field(min_length=1, max_length=5000)
-    format: str = Field(min_length=1, max_length=500)
+
+
+class SkillSpec(Body):
+    scope: Literal["all", "average", "statistic"] = "all"
+    prompt: str = Field(min_length=1, max_length=24000)
+    format: str = Field(min_length=1, max_length=4000)
     rng: bool
     deep: bool
     images: bool
+
+
+class Config(ModelSpec, SkillSpec):
+    pass
 
 
 class Draft(Body):
@@ -261,7 +268,7 @@ class Publish(Version):
 
 
 @app.get("/v1/settings")
-def settings(u=Depends(teacher)):
+def settings(u=Depends(admin)):
     with db() as c:
         t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
         history = many(
@@ -282,7 +289,7 @@ def settings(u=Depends(teacher)):
 
 
 @app.post("/v1/settings/invite")
-def reset_code(u=Depends(teacher)):
+def reset_code(u=Depends(admin)):
     with db(True) as c:
         c.execute(
             "UPDATE courses SET invite=? WHERE id=?",
@@ -292,8 +299,9 @@ def reset_code(u=Depends(teacher)):
 
 
 @app.put("/v1/settings")
-def save(body: Draft, u=Depends(teacher)):
+def save(body: Draft, u=Depends(admin)):
     cfg = body.config.model_dump()
+    require(cfg["context"] > cfg["limit"], "输出上限应低于上下文长度", 422)
     require(not cfg["deep"] or cfg["rng"], "深度图形检查需要随机模板检查", 422)
     require(
         not body.key or all(32 < ord(i) < 127 for i in body.key),
@@ -317,7 +325,7 @@ def save(body: Draft, u=Depends(teacher)):
             except GatewayError as e:
                 raise HTTPException(422, str(e))
             require(cfg["model"], "请填写模型名称", 422)
-            if final.startswith(LOCAL + "/"):
+            if local(final):
                 cfg["key"] = ""
             else:
                 require(cfg["key"], "更改地址或鉴权后需重新输入密钥", 422)
@@ -333,7 +341,7 @@ def save(body: Draft, u=Depends(teacher)):
 
 
 @app.post("/v1/settings/preview", status_code=202)
-def preview(b: Version, u=Depends(teacher)):
+def preview(b: Version, u=Depends(admin)):
     with db(True) as c:
         t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
         require(t["version"] == b.version, "方案已变化", 409)
@@ -341,7 +349,7 @@ def preview(b: Version, u=Depends(teacher)):
 
 
 @app.post("/v1/settings/publish")
-def publish(b: Publish, u=Depends(teacher)):
+def publish(b: Publish, u=Depends(admin)):
     with db(True) as c:
         t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
         test = one(
@@ -368,7 +376,7 @@ def publish(b: Publish, u=Depends(teacher)):
 
 
 @app.post("/v1/settings/restore/{rev}")
-def restore(rev: int, b: Version, u=Depends(teacher)):
+def restore(rev: int, b: Version, u=Depends(admin)):
     with db(True) as c:
         row = require(
             one(
@@ -394,12 +402,12 @@ class Session(Body):
 
 
 @app.get("/v1/sessions")
-def sessions(u=Depends(student)):
+def sessions(u=Depends(identity)):
     with db() as c:
         return many(
             c,
             """WITH activity AS (
-                 SELECT s.id, count(j.id) AS rounds, max(j.rowid) AS last_job,
+                 SELECT s.id, count(j.id) AS rounds,sum(CASE WHEN j.state='done' THEN 1 ELSE 0 END) AS completed, max(j.rowid) AS last_job,
                         count(b.id) AS sent, count(nullif(b.feedback,'')) AS replies,
                         coalesce(sum(b.opened),0) AS opened,
                         sum(CASE WHEN j.state IN ('queued','running','audit','model') THEN 1 ELSE 0 END) AS pending
@@ -407,7 +415,7 @@ def sessions(u=Depends(student)):
                  LEFT JOIN submissions b ON b.job=j.id
                  WHERE s.owner=? GROUP BY s.id
                )
-               SELECT s.*, a.rounds,a.sent,a.replies,a.opened,a.pending,
+               SELECT s.*, a.rounds,a.completed,a.sent,a.replies,a.opened,a.pending,
                       j.state AS latest, b.state AS review
                FROM activity a JOIN sessions s ON s.id=a.id
                LEFT JOIN jobs j ON j.rowid=a.last_job
@@ -418,7 +426,7 @@ def sessions(u=Depends(student)):
 
 
 @app.post("/v1/sessions")
-def create(b: Session, u=Depends(student)):
+def create(b: Session, u=Depends(identity)):
     s = uid()
     with db(True) as c:
         c.execute(
@@ -428,7 +436,7 @@ def create(b: Session, u=Depends(student)):
 
 
 @app.patch("/v1/sessions/{sid}")
-def patch(sid: str, b: Session, u=Depends(student)):
+def patch(sid: str, b: Session, u=Depends(identity)):
     with db(True) as c:
         require(
             c.execute(
@@ -448,7 +456,7 @@ def valid_session(c, sid, u):
 
 
 @app.get("/v1/sessions/{sid}/reports")
-def reports(sid: str, u=Depends(student)):
+def reports(sid: str, u=Depends(identity)):
     with db() as c:
         valid_session(c, sid, u)
         rows = many(
@@ -461,6 +469,7 @@ def reports(sid: str, u=Depends(student)):
         )
         for r in rows:
             r["files"] = json.loads(r["files"])
+            r.update(details(c, r["id"]))
             r["result"] = json.loads(r["result"]) if r["state"] == "done" else None
         return rows
 
@@ -470,12 +479,15 @@ async def upload(
     sid: str,
     req: Request,
     files: list[UploadFile] = File(...),
+    goal: str = Form("", max_length=1200),
+    revision: int | None = Form(None),
     dedupe: str = Header(alias="Idempotency-Key", min_length=10, max_length=100),
-    u=Depends(student),
+    u=Depends(identity),
 ):
     require(
-        set((await req.form()).keys()) == {"files"} and not req.query_params,
-        "仅接受材料文件",
+        set((await req.form()).keys()) <= {"files", "goal", "revision"}
+        and not req.query_params,
+        "仅接受审查要求和文件",
         422,
     )
     require(1 <= len(files) <= 10, "每轮最多 10 个文件", 422)
@@ -526,6 +538,12 @@ async def upload(
                     "请求编号重复",
                     409,
                 )
+                old = one(c, "SELECT plan FROM agents WHERE job=?", prev["id"])
+                require(
+                    not old or json.loads(old["plan"])["initial"] == goal.strip(),
+                    "审查要求不同",
+                    409,
+                )
                 shutil.rmtree(folder)
                 return {"id": prev["id"]}
             require(not s["archived"], "请先恢复会话", 409)
@@ -540,6 +558,11 @@ async def upload(
                 429,
             )
             rev, cfg = plan(c, u["course"])
+            require(
+                revision is None or revision == rev,
+                "模型或 Skill 已切换，请确认配置后重新发送",
+                409,
+            )
             job(
                 c,
                 u["id"],
@@ -551,6 +574,17 @@ async def upload(
                 files=manifest,
                 dedupe=dedupe,
             )
+            data = dict(
+                initial=goal.strip(),
+                goal=goal.strip(),
+                history=[],
+                focus=cfg.get("scope", "all"),
+                basis="",
+                weights=[],
+                stage="plan",
+            )
+            c.execute("INSERT INTO agents VALUES(?,?,NULL)", (j, dump(data)))
+            event(c, j, "queued", "正在根据材料和 Skill 制定计划")
             c.execute(
                 "UPDATE sessions SET name=CASE WHEN name='新会话' THEN ? ELSE name END,updated=? WHERE id=?",
                 ((Path(manifest[0]["name"]).stem or "材料")[:60], now(), sid),
@@ -565,9 +599,10 @@ def own(c, j, u):
     return require(
         one(
             c,
-            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=?",
+            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (kind NOT IN ('question','test') OR ?='admin')",
             j,
             u["id"],
+            u["role"],
         ),
         "任务不可用",
         404,
@@ -578,6 +613,8 @@ def own(c, j, u):
 def status(j: str, u=Depends(identity)):
     with db() as c:
         row = own(c, j, u)
+        if row["kind"] == "audit":
+            row.update(details(c, j))
         row["result"] = json.loads(row["result"]) if row["state"] == "done" else None
         row["note"] = one(
             c, "SELECT note FROM events WHERE job=? ORDER BY seq DESC LIMIT 1", j
@@ -624,7 +661,17 @@ async def events(j: str, req: Request, u=Depends(identity)):
 def cancel(j: str, u=Depends(identity)):
     with db(True) as c:
         require(
-            own(c, j, u)["state"] in ("queued", "running", "audit", "model"),
+            own(c, j, u)["state"]
+            in (
+                "queued",
+                "running",
+                "audit",
+                "model",
+                "planned",
+                "clarify",
+                "paused",
+                "planning",
+            ),
             "任务已结束",
             409,
         )
@@ -634,39 +681,46 @@ def cancel(j: str, u=Depends(identity)):
 
 class Share(Body):
     job_id: str
+    recipient: str = ""
 
 
 class Confirm(Share):
     digest: str
 
 
-def snapshot(c, j, u):
+def snapshot(c, j, u, recipient):
     r = own(c, j, u)
     require(r["kind"] == "audit" and r["state"] == "done", "尚无完整报告", 409)
+    choices = recipients(c, u)
     t = require(
-        one(
-            c,
-            "SELECT id,name FROM users WHERE course=? AND role='teacher'",
-            u["course"],
-        )
+        next(
+            (
+                x
+                for x in choices
+                if x["id"] == recipient or not recipient and len(choices) == 1
+            ),
+            None,
+        ),
+        "请选择接收管理员",
+        422,
     )
     return {
-        "teacher": t["name"],
+        "recipient": t["name"],
         "report": json.loads(r["result"]),
         "digest": hashstr(t["id"] + j + r["result"]),
     }, t["id"]
 
 
 @app.post("/v1/submissions/preview")
-def pre(b: Share, u=Depends(student)):
+def pre(b: Share, u=Depends(identity)):
     with db() as c:
-        return snapshot(c, b.job_id, u)[0]
+        return snapshot(c, b.job_id, u, b.recipient)[0]
 
 
 @app.post("/v1/submissions")
-def submit(b: Confirm, u=Depends(student)):
+def submit(b: Confirm, u=Depends(identity)):
     with db(True) as c:
-        data, t = snapshot(c, b.job_id, u)
+        data, t = snapshot(c, b.job_id, u, b.recipient)
         require(
             hmac.compare_digest(data["digest"], b.digest), "报告已变更，请重新预览", 409
         )
@@ -674,11 +728,15 @@ def submit(b: Confirm, u=Depends(student)):
             "INSERT OR IGNORE INTO submissions(id,job,teacher,report,ts) VALUES(?,?,?,?,?)",
             (uid(), b.job_id, t, dump(data["report"]), now()),
         )
-        return one(c, "SELECT id FROM submissions WHERE job=?", b.job_id)
+        return require(
+            one(c, "SELECT id FROM submissions WHERE job=? and teacher=?", b.job_id, t),
+            "本轮已提交给其他管理员",
+            409,
+        )
 
 
 @app.delete("/v1/submissions/{sid}")
-def withdraw(sid: str, u=Depends(student)):
+def withdraw(sid: str, u=Depends(identity)):
     with db(True) as c:
         require(
             c.execute(
@@ -692,7 +750,7 @@ def withdraw(sid: str, u=Depends(student)):
 
 
 @app.get("/v1/inbox")
-def inbox(u=Depends(teacher)):
+def inbox(u=Depends(admin)):
     with db() as c:
         return many(
             c,
@@ -719,7 +777,7 @@ def authorized(c, sid, u):
 
 
 @app.post("/v1/submissions/{sid}/open")
-def view(sid: str, u=Depends(teacher)):
+def view(sid: str, u=Depends(admin)):
     with db(True) as c:
         row = authorized(c, sid, u)
         c.execute("UPDATE submissions SET opened=1 WHERE id=?", (sid,))
@@ -761,7 +819,7 @@ class Answer(Body):
 
 
 @app.post("/v1/submissions/{sid}/reviews")
-def review(sid: str, b: Answer, u=Depends(teacher)):
+def review(sid: str, b: Answer, u=Depends(admin)):
     with db(True) as c:
         row = authorized(c, sid, u)
         require(row["opened"] and row["state"] == "待复核", "此提交已处理或未打开", 409)
@@ -777,10 +835,347 @@ class Ask(Body):
 
 
 @app.post("/v1/submissions/{sid}/questions", status_code=202)
-def ask(sid: str, b: Ask, u=Depends(teacher)):
+def ask(sid: str, b: Ask, u=Depends(admin)):
     with db(True) as c:
-        require(authorized(c, sid, u)["opened"])
-        rev, cfg = plan(c, u["course"])
+        source = authorized(c, sid, u)
+        require(source["opened"])
+        rev, cfg = frozen(c, source["job"])
         j = job(c, u["id"], "question", cfg, rev)
         c.execute("INSERT INTO questions VALUES (?,?,?)", (j, sid, b.question))
         return {"id": j}
+
+
+def recipients(c, u):
+    return many(
+        c,
+        "SELECT id,name FROM users WHERE course=? AND role='admin' AND id<>? AND id NOT IN (SELECT user FROM disabled) ORDER BY name",
+        u["course"],
+        u["id"],
+    )
+
+
+@app.get("/v1/workspace")
+def workspace(u=Depends(identity)):
+    with db() as c:
+        rev, cfg = plan(c, u["course"])
+        return dict(rev=rev, recipients=recipients(c, u), **labels(cfg))
+
+
+def labels(cfg):
+    return dict(
+        model=cfg.get("model_name") or cfg.get("model") or "离线复算",
+        skill=cfg.get("skill_name", "综合审查"),
+        mode=cfg["protocol"],
+        external=cfg["protocol"] != "offline"
+        and not local(endpoint(cfg["protocol"], cfg["url"])),
+        scope=cfg.get("scope", "all"),
+    )
+
+
+class Member(Body):
+    role: Literal["user", "admin"]
+    disabled: bool
+
+
+@app.patch("/v1/members/{mid}")
+def member(mid: str, b: Member, u=Depends(admin)):
+    with db(True) as c:
+        require(mid != u["id"], "不能修改自己的权限", 409)
+        require(
+            one(c, "SELECT id FROM users WHERE course=? AND id=?", u["course"], mid)
+        )
+        if b.disabled or b.role != "admin":
+            require(
+                not one(
+                    c,
+                    "SELECT id FROM submissions WHERE teacher=? AND state='待复核'",
+                    mid,
+                ),
+                "该管理员有待复核的报告",
+                409,
+            )
+        c.execute("UPDATE users SET role=? WHERE id=?", (b.role, mid))
+        c.execute(
+            "INSERT OR IGNORE INTO disabled VALUES(?)"
+            if b.disabled
+            else "DELETE FROM disabled WHERE user=?",
+            (mid,),
+        )
+        c.execute("DELETE FROM logins WHERE user=?", (mid,))
+    return {}
+
+
+class Profile(Body):
+    name: str = Field(min_length=1, max_length=64)
+    source: str = ""
+    key: str = Field("", max_length=4096)
+    spec: ModelSpec | SkillSpec
+
+
+def getprofile(c, u, i, kind):
+    return require(
+        one(
+            c,
+            "SELECT * FROM profiles WHERE course=? AND id=? AND kind=?",
+            u["course"],
+            i,
+            kind,
+        ),
+        "配置不存在",
+        404,
+    )
+
+
+@app.get("/v1/library")
+def library(u=Depends(admin)):
+    with db() as c:
+        t = one(c, "SELECT active,version,invite FROM courses WHERE id=?", u["course"])
+        t["profiles"] = many(
+            c, "SELECT * FROM profiles WHERE course=? ORDER BY rowid", u["course"]
+        )
+        for row in t["profiles"]:
+            cfg = json.loads(row.pop("payload"))
+            row["has_key"] = bool(cfg.pop("key", ""))
+            row["spec"] = cfg
+        t["members"] = many(
+            c,
+            "SELECT id,name,role, id IN (SELECT user FROM disabled) AS disabled FROM users WHERE course=? ORDER BY name",
+            u["course"],
+        )
+        t["history"] = many(
+            c,
+            "SELECT rev,ts,config FROM plans WHERE course=? ORDER BY rev DESC",
+            u["course"],
+        )
+        for h in t["history"]:
+            x = json.loads(h.pop("config"))
+            h.update(
+                labels(x),
+                model_id=x.get("model_id"),
+                skill_id=x.get("skill_id"),
+                limit=x["limit"],
+            )
+        t["verified"] = [
+            r["pair"]
+            for r in many(
+                c,
+                """SELECT DISTINCT json_extract(config,'$.model_id')||':'||json_extract(config,'$.skill_id') AS pair
+            FROM jobs j JOIN users u ON j.owner=u.id WHERE u.course=? AND j.kind='test' AND j.state='done' AND json_extract(config,'$.engine_rev')=?""",
+                u["course"],
+                COMMIT,
+            )
+        ]
+        t["commit"] = COMMIT
+        return t
+
+
+@app.post("/v1/library")
+def create_profile(b: Profile, u=Depends(admin)):
+    cfg = b.spec.model_dump()
+    with db(True) as c:
+        if isinstance(b.spec, ModelSpec):
+            kind = "model"
+            require(cfg["limit"] < cfg["context"], "输出上限应低于上下文长度", 422)
+            old = (
+                json.loads(getprofile(c, u, b.source, kind)["payload"])
+                if b.source
+                else {}
+            )
+            require(
+                all(32 < ord(i) < 127 for i in b.key), "密钥不能含空格或控制字符", 422
+            )
+            cfg["key"] = ""
+            if cfg["protocol"] != "offline":
+                require(cfg["model"], "请填写模型 ID", 422)
+                try:
+                    final = endpoint(cfg["protocol"], cfg["url"])
+                except GatewayError as exc:
+                    raise HTTPException(422, str(exc))
+                if not local(final):
+                    if b.key:
+                        cfg["key"] = secret(b.key)
+                    elif all(old.get(k) == cfg[k] for k in ("protocol", "url", "auth")):
+                        cfg["key"] = old.get("key", "")
+                    require(cfg["key"], "请填写密钥，修改接口或鉴权后需要重新输入", 422)
+        else:
+            kind = "skill"
+            require(not cfg["deep"] or cfg["rng"], "深度图形检查需要随机模板检查", 422)
+        return {"id": profile(c, u["course"], kind, b.name, cfg)}
+
+
+class Pair(Version):
+    model_id: str
+    skill_id: str
+
+
+def combine(c, u, b):
+    t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
+    require(t["version"] == b.version, "配置已更新，请重新打开设置", 409)
+    model = getprofile(c, u, b.model_id, "model")
+    skill = getprofile(c, u, b.skill_id, "skill")
+    cfg = (
+        json.loads(model["payload"])
+        | json.loads(skill["payload"])
+        | dict(
+            model_name=model["name"],
+            model_id=model["id"],
+            skill_name=skill["name"],
+            skill_id=skill["id"],
+            engine_rev=COMMIT,
+        )
+    )
+    return t, cfg
+
+
+@app.post("/v1/library/test", status_code=202)
+def test_pair(b: Pair, u=Depends(admin)):
+    with db(True) as c:
+        _, cfg = combine(c, u, b)
+        return {"id": job(c, u["id"], "test", cfg, b.version)}
+
+
+@app.post("/v1/library/activate")
+def activate(b: Pair, u=Depends(admin)):
+    with db(True) as c:
+        t, cfg = combine(c, u, b)
+        require(
+            one(
+                c,
+                "SELECT 1 FROM jobs j JOIN users a ON j.owner=a.id WHERE a.course=? AND j.kind='test' AND j.config=? AND j.state='done'",
+                u["course"],
+                dump(cfg),
+            ),
+            "请先试跑该组合",
+            409,
+        )
+        rev = t["active"] + 1
+        c.execute(
+            "INSERT INTO plans VALUES(?,?,?,?)", (u["course"], rev, dump(cfg), now())
+        )
+        c.execute(
+            "UPDATE courses SET active=?,version=version+1,draft=? WHERE id=?",
+            (rev, dump(cfg), u["course"]),
+        )
+        return {"rev": rev}
+
+
+def frozen(c, j):
+    row = one(c, "SELECT rev,config FROM jobs WHERE id=?", j)
+    return row["rev"], json.loads(row["config"])
+
+
+def details(c, j):
+    a = one(c, "SELECT plan FROM agents WHERE job=?", j)
+    turns = many(
+        c,
+        "SELECT q.id,q.question,w.state,w.result,(SELECT note FROM events WHERE job=q.id ORDER BY seq DESC LIMIT 1) AS note FROM chats q JOIN jobs w ON q.id=w.id WHERE q.run=? ORDER BY q.rowid",
+        j,
+    )
+    for m in turns:
+        m["result"] = json.loads(m["result"]) if m["state"] == "done" else None
+    return dict(
+        plan=json.loads(a["plan"]) if a else None,
+        messages=turns,
+        events=many(c, "SELECT status,note,ts FROM events WHERE job=? ORDER BY seq", j),
+        **labels(frozen(c, j)[1]),
+    )
+
+
+class Action(Body):
+    action: Literal["confirm", "revise", "answer", "pause", "resume"]
+    goal: str = Field("", max_length=1200)
+    focus: Literal["all", "average", "statistic"] | None = None
+    basis: Literal["", "equal", "weighted", "unknown"] = ""
+    weights: list[float] = Field(default_factory=list, max_length=256)
+
+
+@app.post("/v1/runs/{j}/action")
+def action(j: str, b: Action, u=Depends(identity)):
+    import math
+
+    with db(True) as c:
+        r = own(c, j, u)
+        row = require(
+            one(c, "SELECT plan FROM agents WHERE job=?", j), "旧版报告仅支持追问", 409
+        )
+        a = json.loads(row["plan"])
+        state = r["state"]
+        if b.action == "pause":
+            require(
+                state
+                in ("queued", "planned", "clarify", "audit", "running", "planning"),
+                "当前阶段无法暂停",
+                409,
+            )
+            if state in ("audit", "running", "planning"):
+                a["pause"] = True
+                note = "将在本步骤结束后暂停"
+            else:
+                a["resume"] = state
+                state, note = "paused", "已暂停"
+        elif b.action == "resume":
+            require(state == "paused", "当前未暂停", 409)
+            state, note = a.pop("resume", "queued"), "已继续"
+        elif b.action == "answer":
+            require(state == "clarify" and b.basis, "请确认计算口径", 409)
+            if b.basis == "weighted":
+                require(
+                    len(b.weights) == a.get("n", 0) > 0
+                    and all(math.isfinite(x) and 0 <= x < 1e12 for x in b.weights)
+                    and sum(b.weights) > 0,
+                    "请按列填写非负权重，合计需大于零",
+                    422,
+                )
+            a.update(
+                basis=b.basis,
+                weights=b.weights if b.basis == "weighted" else [],
+                stage="explain",
+            )
+            state, note = "queued", "已记录口径，继续核对证据"
+        else:
+            require(state == "planned", "计划已变化，请刷新", 409)
+            if b.action == "revise":
+                scope = frozen(c, j)[1].get("scope", "all")
+                require(
+                    not b.focus or scope == "all" or b.focus == scope,
+                    "超出当前 Skill 的范围",
+                    422,
+                )
+                a["history"].append(dict(goal=a["goal"], steps=a["steps"]))
+                a.update(
+                    goal=b.goal or a["goal"],
+                    focus=b.focus or scope,
+                    explicit=bool(b.focus),
+                    stage="plan",
+                )
+                state, note = "queued", "正在调整计划"
+            else:
+                a["stage"] = "execute"
+                state, note = "queued", "计划已确认"
+        c.execute("UPDATE agents SET plan=? WHERE job=?", (dump(a), j))
+        event(c, j, state, note)
+    return {}
+
+
+@app.post("/v1/runs/{j}/questions", status_code=202)
+def follow(j: str, b: Ask, u=Depends(identity)):
+    with db(True) as c:
+        r = own(c, j, u)
+        require(r["kind"] == "audit" and r["state"] == "done", "请等待报告完成", 409)
+        require(
+            not one(
+                c,
+                "SELECT 1 FROM chats q JOIN jobs w ON w.id=q.id WHERE q.run=? AND w.state NOT IN ('done','failed','cancelled')",
+                j,
+            ),
+            "上一条仍在回答",
+            409,
+        )
+        rev, cfg = frozen(c, j)
+        i = job(c, u["id"], "follow", cfg, rev)
+        c.execute("INSERT INTO chats VALUES(?,?,?)", (i, j, b.question))
+        c.execute(
+            "UPDATE sessions SET updated=? WHERE id=(SELECT session FROM jobs WHERE id=?)",
+            (now(), j),
+        )
+        return {"id": i}

@@ -24,3 +24,14 @@ def test_workbench_assets():
                 assert ".layout" in asset.text and "[v-cloak]" in asset.text
             if path.endswith(".js"):
                 assert "javascript" in asset.headers["content-type"]
+
+
+def test_inline_vue_expressions():
+    """A formatter must not insert a literal line break inside a JS string."""
+    with TestClient(app) as client:
+        page = client.get("/").text
+    expressions = re.findall(r"{{(.*?)}}", page, re.S)
+    assert expressions
+    assert not [e for e in expressions if "\n" in e]
+    assert 'id="report"' in page
+    assert "交给老师" not in page

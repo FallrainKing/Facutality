@@ -111,6 +111,71 @@ def job(c, user, kind, config, rev, **kw):
     return j
 
 
+SKILL_KEYS = {"prompt", "format", "rng", "images", "deep", "scope"}
+
+
+def profile(c, course, kind, name, payload):
+    i = uid()
+    c.execute(
+        "INSERT INTO profiles VALUES(?,?,?,?,?,?)",
+        (i, course, kind, name, dump(payload), now()),
+    )
+    return i
+
+
+def migrate(c):
+    c.execute("UPDATE users SET role='admin' WHERE role='teacher'")
+    c.execute("UPDATE users SET role='user' WHERE role='student'")
+    for t in many(c, "SELECT * FROM courses"):
+        course = t["id"]
+        if one(c, "SELECT 1 FROM profiles WHERE course=?", course):
+            continue
+        cfg = json.loads(
+            one(
+                c,
+                "SELECT config FROM plans WHERE course=? AND rev=?",
+                course,
+                t["active"],
+            )["config"]
+        )
+        model = {k: v for k, v in cfg.items() if k not in SKILL_KEYS}
+        model.setdefault("context", 32768)
+        model["limit"] = max(model["limit"], 8192)
+        skill = {k: v for k, v in cfg.items() if k in SKILL_KEYS}
+        skill.setdefault("scope", "all")
+        profile(c, course, "model", model.get("model") or "默认模型", model)
+        profile(
+            c,
+            course,
+            "model",
+            "离线复算",
+            model
+            | dict(
+                protocol="offline",
+                key="",
+                url="",
+                model="",
+                stream=False,
+                no_thinking=False,
+            ),
+        )
+        profile(c, course, "skill", "论文与数据综合审查", skill)
+        profile(
+            c,
+            course,
+            "skill",
+            "均值复核",
+            skill
+            | dict(
+                scope="average",
+                images=False,
+                deep=False,
+                rng=False,
+                prompt="复核分项和平均值，明确等权、加权与舍入差异。",
+            ),
+        )
+
+
 def init():
     with db() as c:
         c.executescript("""
@@ -127,6 +192,11 @@ def init():
   CREATE INDEX IF NOT EXISTS cursors ON events(job,seq);
   CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,job TEXT UNIQUE REFERENCES jobs(id),teacher TEXT REFERENCES users(id),report TEXT,ts INTEGER,opened INTEGER DEFAULT 0,state TEXT DEFAULT '待复核',feedback TEXT DEFAULT '');
   CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY REFERENCES jobs(id),submission TEXT REFERENCES submissions(id),question TEXT);
+  CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,course TEXT REFERENCES courses(id),kind TEXT,name TEXT,payload TEXT,ts INTEGER);
+  CREATE TABLE IF NOT EXISTS agents(job TEXT PRIMARY KEY REFERENCES jobs(id),plan TEXT,checkpoint TEXT);
+  CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY REFERENCES jobs(id),run TEXT REFERENCES jobs(id),question TEXT);
+  CREATE INDEX IF NOT EXISTS dialog ON chats(run);
+  CREATE TABLE IF NOT EXISTS disabled(user TEXT PRIMARY KEY REFERENCES users(id));
   CREATE TABLE IF NOT EXISTS signals(name TEXT PRIMARY KEY,ts INTEGER);
   """)
         if not (DATA / "seal.key").exists():
@@ -135,6 +205,7 @@ def init():
             with (DATA / "seal.key").open("xb") as f:
                 f.write(Fernet.generate_key())
         if one(c, "SELECT 1 FROM courses"):
+            migrate(c)
             return
         config = dict(
             protocol="chat",
@@ -144,7 +215,8 @@ def init():
             stream=True,
             no_thinking=True,
             token_field="max_tokens",
-            limit=1024,
+            limit=8192,
+            context=32768,
             key="",
             prompt="请区分可复算差异、待核线索和材料不足。给出核对步骤，不推断作者动机。",
             format="逐条列明证据位置、影响和建议补充的材料。",
@@ -161,8 +233,9 @@ def init():
         with (DATA / "initial.txt").open("x") as f:
             for role in ("teacher", "student"):
                 pw = secrets.token_urlsafe(18)
-                adduser(c, role, pw, role, course)
+                adduser(c, role, pw, "admin" if role == "teacher" else "user", course)
                 print(role, pw, file=f)
+        migrate(c)
         (DATA / "initial.txt").chmod(0o600)
         (DATA / "seal.key").chmod(0o600)
 

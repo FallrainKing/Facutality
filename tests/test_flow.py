@@ -25,7 +25,7 @@ def env():
     )
     with db(True) as c:
         course = one(c, "select id from courses")["id"]
-        adduser(c, "other", "another-student", "student", course)
+        adduser(c, "other", "another-student", "user", course)
     worker = subprocess.Popen([sys.executable, "-m", "app.runner"])
 
     def login(name, pw):
@@ -50,6 +50,13 @@ def env():
 def wait(c, j):
     for _ in range(400):
         x = c.get("/v1/runs/" + j).json()
+        if x["state"] in ("planned", "clarify"):
+            payload = (
+                {"action": "confirm"}
+                if x["state"] == "planned"
+                else {"action": "answer", "basis": "equal"}
+            )
+            assert c.post("/v1/runs/" + j + "/action", json=payload).status_code == 200
         if x["state"] == "failed":
             pytest.fail(x["note"])
         if x["state"] == "done":
@@ -62,10 +69,16 @@ def test_course(env):
     t, s, o = env
     assert s.get("/v1/settings").status_code == 403
     assert s.get("/v1/inbox").status_code == 403
-    assert t.get("/v1/sessions").status_code == 403
+    assert t.get("/v1/sessions").status_code == 200
     assert s.post("/v1/settings/preview", json={"version": 1}).status_code == 403
     cfg = t.get("/v1/settings").json()["draft"]
     cfg.pop("has_key")
+    cfg.update(
+        url="http://127.0.0.1:18611/v1",
+        model="Qwen2.5-1.5B-Instruct",
+        no_thinking=False,
+        context=24576,
+    )
     cfg["prompt"] = "请给出复核建议，不作动机判断。"
     saved = t.put("/v1/settings", json={"config": cfg, "version": 1})
     assert saved.status_code == 200, saved.text
@@ -99,7 +112,7 @@ def test_lifecycle(env):
     sid = s.post("/v1/sessions", json={"name": "PRIVATE-SESSION"}).json()["id"]
     base = "/v1/sessions/" + sid
     assert o.get(base + "/reports").status_code == 404
-    assert t.get(base + "/reports").status_code == 403
+    assert t.get(base + "/reports").status_code == 404
     doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text(
@@ -230,3 +243,106 @@ def test_offline_and_fallback(env, monkeypatch):
 
     asyncio.run(check("chat"))
     asyncio.run(check("offline"))
+
+
+def test_profiles_and_permissions(env):
+    t, s, o = env
+    assert s.get("/v1/library").status_code == 403
+    library = t.get("/v1/library").json()
+    l = library["profiles"]
+    assert all("key" not in p["spec"] for p in l)
+    model = next(x for x in l if x["kind"] == "model")
+    skill = next(x for x in l if x["kind"] == "skill")
+    extra = dict(
+        name="Long context", spec=model["spec"] | dict(limit=32768, context=65536)
+    )
+    assert s.post("/v1/library", json=extra).status_code == 403
+    m = t.post("/v1/library", json=extra).json()["id"]
+    pair = dict(version=library["version"], model_id=m, skill_id=skill["id"])
+    assert t.post("/v1/library/activate", json=pair).status_code == 409
+    third = dict(
+        name="API",
+        spec=model["spec"] | dict(url="https://example.com/v1"),
+        key="example-key",
+    )
+    mid = t.post("/v1/library", json=third).json()["id"]
+    assert "example-key" not in t.get("/v1/library").text
+    third.update(source=mid, key="")
+    third["spec"]["url"] = "https://other.example.com/v1"
+    assert t.post("/v1/library", json=third).status_code == 422
+    member = o.get("/v1/me").json()
+    assert (
+        t.patch(
+            "/v1/members/" + t.get("/v1/me").json()["id"],
+            json=dict(role="user", disabled=False),
+        ).status_code
+        == 409
+    )
+    assert (
+        t.patch(
+            "/v1/members/" + member["id"], json=dict(role="user", disabled=True)
+        ).status_code
+        == 200
+    )
+    assert o.get("/v1/me").status_code == 401
+
+
+def test_agent(env):
+    from app.runner import FIXTURE
+
+    t, s, o = env
+
+    def until(path, expected):
+        for _ in range(350):
+            r = t.get(path).json()
+            if r["state"] == expected:
+                return r
+            assert r["state"] != "failed", r["note"]
+            time.sleep(0.2)
+        pytest.fail("timeout")
+
+    sid = t.post("/v1/sessions", json={}).json()["id"]
+    p = "/v1/sessions/" + sid
+    f = {"files": ("private.csv", FIXTURE.encode(), "text/csv")}
+    h = {"Idempotency-Key": uuid.uuid4().hex}
+    assert (
+        t.post(p + "/batches", headers=h, files=f, data={"revision": -1}).status_code
+        == 409
+    )
+    run = t.post(
+        p + "/batches", headers=h, files=f, data={"goal": "仅核查均值"}
+    ).json()["id"]
+    path = "/v1/runs/" + run
+
+    def act(action, **kw):
+        return t.post(path + "/action", json=dict(action=action, **kw))
+
+    assert until(path, "planned")["plan"]["focus"] == "average"
+    assert s.post(path + "/action", json={"action": "confirm"}).status_code == 404
+    assert act("pause").status_code == 200
+    assert act("confirm").status_code == 409
+    assert act("resume").status_code == 200
+    assert act("revise", goal="请核对加权均值", focus="average").status_code == 200
+    assert until(path, "planned")["plan"]["history"]
+    assert act("confirm").status_code == 200
+    assert until(path, "clarify")["plan"]["n"] == 4
+    assert act("answer", basis="weighted", weights=[1, 1]).status_code == 422
+    assert act("answer", basis="weighted", weights=[1, 5, 1, 1]).status_code == 200
+    result = until(path, "done")["result"]
+    assert result["findings"][0]["weighted"] == 87
+    assert "private.csv" not in str(result)
+    assert t.post("/v1/submissions/preview", json={"job_id": run}).status_code == 422
+    lib = t.get("/v1/library").json()
+    pair = dict(
+        model_id=lib["profiles"][1]["id"],
+        skill_id=lib["profiles"][2]["id"],
+        version=lib["version"],
+    )
+    wait(t, t.post("/v1/library/test", json=pair).json()["id"])
+    assert t.post("/v1/library/activate", json=pair).status_code == 200
+    assert t.post("/v1/library/activate", json=pair).status_code == 409
+    assert t.get("/v1/workspace").json()["mode"] == "offline"
+    q = t.post(path + "/questions", json={"question": "均值如何复算？"}).json()["id"]
+    answer = wait(t, q)
+    assert "÷" in answer["text"] and answer["advice"]
+    assert t.get(p + "/reports").json()[0]["messages"][0]["result"] == answer

@@ -1,0 +1,11 @@
+[Unit]
+Description=Optional local model server
+[Service]
+EnvironmentFile=%h/.config/facutality/model.env
+ExecStart=/usr/local/bin/llama-server --host 127.0.0.1 --port 18611 -m ${MODEL_FILE} -a ${MODEL_ALIAS} --log-disable
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+[Install]
+WantedBy=default.target

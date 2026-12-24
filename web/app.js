@@ -1,310 +1,598 @@
-const {createApp}=Vue
-const done=s=>['failed','cancelled','done'].includes(s)
-const watches=new Map()
-const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
-async function api(path,body,method,extra={}){
- const files=body instanceof FormData
- const res=await fetch('/v1/'+path,{method:method||(body===undefined?'GET':'POST'),headers:{'X-Facutality':'1',...(files?{}:{'Content-Type':'application/json'}),...extra},body:body===undefined?undefined:files?body:JSON.stringify(body)})
- if(res.status===401&&path!=='login'&&path!=='me')location.reload()
- const result=await res.json().catch(()=>({detail:'服务响应异常'}))
- if(!res.ok)throw Error(result.detail||'请求未完成')
- return result
-}
-const readable=s=>String(s||'').replace(/^#{1,6} +/gm,'').replaceAll('**','').replaceAll('`','').replace(/^> /gm,'').trim()
-const icons={
-  inbox:"M4 4h16l2 11v5H2v-5z M3 14h5l2 3h4l2-3h5",
-  sliders:"M4 6h9m4 0h3M4 12h3m4 0h9M4 18h10m4 0h2 M13 4h4v4h-4z M7 10h4v4H7z M14 16h4v4h-4z",
-  file:"M5 3h9l5 5v13H5z M14 3v6h5M9 13h6m-6 4h4",
-  up:"M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6",
-  down:"M12 3v12m-5-5 5 5 5-5M4 15v6h16v-6",
-  shield:"M12 2 4 5v6c0 6 8 11 8 11s8-5 8-11V5z M8 11l3 3 5-5",
-  chat:"M4 4h16v13H9l-5 4z M8 9h8M8 13h5",
-  search:"M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0 M16 16l5 5",
-  plus:"M5 12h14M12 5v14",check:"M4 12l5 5L20 6",back:"M21 12H4m7-7-7 7 7 7",
-  archive:"M3 4h18v4H3z M5 8v12h14V8M10 12h4",
-  arrow:"M4 12h16M14 6l6 6-6 6",close:"M6 6l12 12M18 6 6 18",
-  edit:"M4 20l1-5L17 3l4 4L9 19zM14 6l4 4",
-  refresh:"M19 9a8 8 0 1 0 0 7M20 4v6h-6",
-}
-const Icon={props:['name'],data:()=>({icons}),template:`<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" class="icon" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path :d="icons[name]"/></svg>`}
-const report={props:['r'],methods:{readable,number:n=>Number(n.toFixed(6)).toLocaleString('zh-CN',{maximumFractionDigits:6})},
- computed:{diff(){return this.r.findings.filter(f=>f.level==='可复算差异').length}},
- template:`<div class="report">
-<div class="report-head">
- <div><small>{{r.scope}} · {{r.files.length}} 份材料</small>
- <h2>{{r.findings.length?'有 '+r.findings.length+' 项需要复核':r.partial?'检查未完整执行':'已检查的项目未发现差异'}}</h2></div>
- <div class="row"><span v-if="r.partial" class="tag amber">部分完成</span><span class="tag amber" v-if="diff">可复算差异 {{diff}}</span><span class="tag blue" v-if="r.findings.length-diff">待核线索 {{r.findings.length-diff}}</span></div>
-</div>
-<p class="muted">仅反映本次检查范围，不能单独用于认定造假。</p>
-<section v-for="f in r.findings" :key="f.id" class="finding">
- <div class="finding-title"><span class="fid">{{f.id}}</span><h3>{{f.title}}</h3><span class="tag" :class="f.level==='可复算差异'?'amber':'blue'">{{f.level}}</span></div>
- <p class="location"><icon name="file"/>{{f.where}}</p>
- <div v-if="f.comparison" class="compare"><span>原表 <b>{{number(f.comparison.reported)}}</b></span><icon name="arrow"/><span>复算 <b>{{number(f.comparison.recomputed)}}</b></span></div>
- <p>{{f.observation}}</p><p class="follow" v-if="f.followup"><b>建议核对</b>　{{f.followup}}</p>
-</section>
-<details v-if="r.warnings.length" :open="r.partial||!r.findings.length" class="limits"><summary>检查范围与缺口 · {{r.warnings.length}} 条</summary><ul><li v-for="w in r.warnings">{{w}}</li></ul></details>
-<details v-if="r.interpretation" class="interpret"><summary>模型复核建议</summary><p>{{readable(r.interpretation)}}</p></details>
-<details><summary>检查详情</summary>
- <small>{{r.engine}} · {{r.commit.slice(0,7)}} · {{r.response_mode||'仅脚本'}} · {{r.created}}</small>
- <p>识别表格及数据区域 {{r.counts.tables||0}} 个，复算均值 {{r.counts.averages_checked||0}} 项。</p>
- <div class="row"><span class="tag neutral" v-for="(v,k) in r.checks">{{k}} {{v?'已启用':'未启用'}}</span></div>
- <p v-if="r.failed.length">未完成：{{r.failed.join('、')}}</p><p>报告要求　{{r.format}}</p>
-</details>
-</div>`}
-function uploadBatch(path,body,nonce,progress){
- return new Promise((resolve,reject)=>{
-  const x=new XMLHttpRequest()
-  x.open('POST','/v1/'+path)
-  x.setRequestHeader('X-Facutality','1');x.setRequestHeader('Idempotency-Key',nonce)
-  x.upload.onprogress=e=>{if(e.lengthComputable)progress(Math.round(e.loaded*100/e.total))}
-  x.responseType='json';x.timeout=240000
-  x.onload=()=>{
-   if(x.status===401){location.reload();return}
-   if(x.status===202)return resolve(x.response)
-   reject(Error(x.response?.detail||'上传未完成，请检查文件格式和大小。'))
-  }
-  x.onerror=x.ontimeout=()=>reject(Error('上传连接中断，请刷新会话确认是否已收到材料。'))
-  x.send(body)
- })
-}
-const app=createApp({
- components:{report,Icon},
- data:()=>({
- ready:false,me:null,auth:{name:'',password:'',invite:''},joining:false,busy:false,flash:'',dialog:'',oldPw:'',newPw:'',
- tab:'inbox',inbox:[],review:null,question:'',feedback:'',decision:'',filter:'全部',query:'',asking:false,
- cfg:null,policy:null,hasKey:false,key:'',tested:'',diagnosis:'',testResult:null,unsaved:false,section:'skill',
- sessions:[],current:null,archive:false,title:'',rounds:[],activeId:null,drag:false,share:null,
- percent:null,disconnected:false,loaded:false,request:0,changing:false,sessionSearch:'',reconnect:false
- }),
- computed:{
- teacher(){return this.me?.role==='teacher'},
- visible(){return this.sessions.filter(s=>Boolean(s.archived)===this.archive)},
- filteredSessions(){return this.visible.filter(s=>s.name.toLowerCase().includes(this.sessionSearch.trim().toLowerCase()))},
- active(){return this.rounds.find(r=>r.id===this.activeId)||this.rounds.at(-1)},
- activeIndex(){return this.rounds.indexOf(this.active)},
- previous(){return this.rounds.slice(0,this.activeIndex).reverse().find(r=>r.result)},
- needsUpdate(){return !this.archive&&this.active?.review==='需补证'&&this.activeIndex===this.rounds.length-1},
- letters(){
-  const newest=new Map()
-  for(const x of this.inbox)if(!newest.has(x.series_id))newest.set(x.series_id,x.id)
-  return this.inbox.map(x=>x.state==='需补证'&&newest.get(x.series_id)!==x.id?{...x,state:'已有新提交'}:x)
- },
- reviewState(){return this.letters.find(x=>x.id===this.review?.id)?.state||this.review?.state},
- counts(){const c={'全部':this.inbox.length,'待复核':0,'需补证':0,'已结案':0};for(const item of this.letters)c[item.state]=(c[item.state]||0)+1;return c},
- shown(){let q=this.query.toLowerCase().trim().replace(/^#/,'');return this.letters.filter(x=>(this.filter==='全部'||x.state===this.filter)&&[x.name,x.scope,this.refNo(x)].join(' ').toLowerCase().includes(q))},
- siblings(){return this.letters.filter(i=>i.series_id===this.review?.series_id).reverse()},
- currentKey(){return this.me?.id+':'+this.review?.id},
- local(){return /^http:\/\/127\.0\.0\.1:8000(\/v1(\/chat\/completions)?)?\/?$/.test(this.cfg.url)},
- endpoint(){let path=this.cfg.url.replace(/\/+$/,''),suffix=this.cfg.protocol==='chat'?'/chat/completions':'/messages'
- if(/\/(messages|responses|chat\/completions)$/.test(path)&&!path.endsWith(suffix))return '地址与协议不匹配'
- return 'POST  '+path+(path.endsWith(suffix)?'':(path.endsWith('/v1')?'':'/v1')+suffix)}
- },
- watch:{
-  dialog(open){
-   if(open){
-    this.opener=document.activeElement
-    this.$nextTick(()=>this.$refs.dialogBox?.focus())
-   }else this.$nextTick(()=>this.opener?.focus())
+"use strict";
+const { createApp, nextTick } = Vue;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const terminal = (s) => ["done", "failed", "cancelled"].includes(s);
+const app = createApp({
+  data: () => ({
+    me: null,
+    username: "",
+    password: "",
+    register: false,
+    invite: "",
+    busy: false,
+    toast: "",
+    modal: "",
+    current: "",
+    newpw: "",
+    nav: false,
+    page: "工作台",
+    ws: {},
+    sessions: [],
+    sid: "",
+    rid: "",
+    runs: [],
+    rename: "",
+    tab: 0,
+    show: false,
+    files: [],
+    draft: "",
+    weights: "",
+    focus: "all",
+    recipient: "",
+    snap: null,
+    filter: "",
+    inbox: [],
+    opened: null,
+    question: "",
+    feedback: "",
+    inFilter: "全部",
+    lib: null,
+    modelId: "",
+    skillId: "",
+    section: "模型库",
+    testing: false,
+    testNote: "",
+    edit: {},
+    tick: 0,
+    serial: 0,
+    uploadKey: "",
+  }),
+  computed: {
+    admin() {
+      return this.me?.role === "admin";
+    },
+    work() {
+      return this.page === "工作台";
+    },
+    session() {
+      return this.sessions.find((s) => s.id === this.sid);
+    },
+    run() {
+      return this.runs.find((x) => x.id === this.rid);
+    },
+    plan() {
+      return this.run?.plan;
+    },
+    report() {
+      return this.run?.result;
+    },
+    previous() {
+      return this.runs
+        .slice(0, this.runs.indexOf(this.run))
+        .reverse()
+        .find((r) => r.result)?.result;
+    },
+    delta() {
+      const old = this.previous.findings.map((x) => x.code),
+        now = this.report.findings.map((x) => x.code);
+      return [...new Set(old.filter((x) => !now.includes(x)))]
+        .map((k) => this.previous.findings.find((f) => f.code === k).title + "，本轮未检出。")
+        .join("");
+    },
+    ended() {
+      return !this.run || terminal(this.run.state);
+    },
+    working() {
+      return !this.ended && !["planned", "paused", "clarify"].includes(this.run.state);
+    },
+    progress() {
+      const n = this.plan?.steps?.length || 3;
+      return this.report
+        ? n
+        : ["model", "clarify"].includes(this.run.state)
+          ? n - 1
+          : this.run.state === "audit"
+            ? 1
+            : 0;
+    },
+    waiting() {
+      return this.run?.messages.some((m) => !terminal(m.state));
+    },
+    placeholder() {
+      return this.files.length
+        ? "填写本轮审查要求（可选）"
+        : this.run?.state === "planned"
+          ? "输入修改意见，或确认计划…"
+          : this.run?.state === "clarify"
+            ? "请先选择上方的计算口径"
+            : this.report
+              ? "追问证据，或添加新一轮材料…"
+              : this.ended
+                ? "添加论文或数据，描述审查目标…"
+                : "审查中…";
+    },
+    canSend() {
+      return this.files.length
+        ? this.ended
+        : !!this.draft.trim() && !this.waiting && (this.ended || this.run?.state === "planned");
+    },
+    pending() {
+      return this.inbox.filter((x) => x.state === "待复核").length;
+    },
+    incoming() {
+      return this.inbox.filter((x) => this.inFilter === "全部" || x.state === this.inFilter);
+    },
+    filtered() {
+      return this.sessions.filter(
+        (s) =>
+          s.name.toLowerCase().includes(this.filter.toLowerCase()) &&
+          (this.page !== "我的报告" || s.completed),
+      );
+    },
+    models() {
+      return this.lib?.profiles.filter((x) => x.kind === "model") || [];
+    },
+    skills() {
+      return this.lib?.profiles.filter((x) => x.kind === "skill") || [];
+    },
+    isModel() {
+      return this.section === "模型库";
+    },
+    spec() {
+      return this.edit.spec;
+    },
+    verified() {
+      return this.lib?.verified.includes(this.modelId + ":" + this.skillId);
+    },
+    activePair() {
+      const a = this.lib?.history[0];
+      return a?.model_id === this.modelId && a?.skill_id === this.skillId;
+    },
   },
-  active(){this.revealVersion()},
-  review(){this.revealVersion()}
- },
- async mounted(){
- try{this.me=await api('me')}catch(e){if(e.message!=='请登录')this.notify(e.message);return}finally{this.ready=true}
- try{await this.boot()}catch{this.disconnected=true}
- this.poll=setInterval(()=>this.sync(),5500)
- document.addEventListener('visibilitychange',()=>this.sync())
- window.addEventListener('keydown',e=>{if(e.key==='Escape')this.close()})
- window.addEventListener('beforeunload',e=>{if(this.unsaved||this.percent!==null){e.preventDefault();e.returnValue=''}})
- },
- methods:{
- end:done,readable,
- revealVersion(){this.$nextTick(()=>{
-  const el=document.querySelector('.versions button[aria-pressed=true]')
-  if(el){const row=el.parentElement;row.scrollLeft=el.offsetLeft-(row.clientWidth-el.offsetWidth)/2}
- })},
- time:ts=>new Date(ts*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}),
- notify(msg){this.flash=msg;clearTimeout(this.timer);this.timer=setTimeout(()=>this.flash='',5500)},
- close(){if(this.dialog==='pw'){this.oldPw='';this.newPw=''}this.dialog='';this.share=null},
- async guard(f){if(this.busy)return;this.busy=true;try{await f()}finally{this.busy=false}},
- login(){return this.guard(async()=>{await api('login',{...this.auth,invite:this.joining?this.auth.invite:''});location.reload()})},
- async logout(){if(!this.allowExit())return;await api('logout',{});this.clearDrafts();location.reload()},
- async changePassword(){await api('password',{current:this.oldPw,new:this.newPw});this.unsaved=false;this.clearDrafts();location.reload()},
- clearDrafts(){for(const k of Object.keys(sessionStorage))if(k.startsWith('feedback:'+this.me.id+':'))sessionStorage.removeItem(k)},
- allowExit(){if(this.busy)return false;if(this.unsaved&&!confirm('设置尚未保存，确定放弃本次更改？'))return false;this.unsaved=false;return true},
- refNo(x){return (x.series_id||x.id).slice(0,6).toUpperCase()},
- roundLabel(r,i){
-  if(r.review==='需补证'&&this.rounds.slice(i+1).some(x=>x.submission))return '已有新提交'
-  return r.review
- },
- status(s){if(s.pending)return '审查中';if(s.review)return s.review;return ({failed:'审查失败',cancelled:'已取消',done:'仅自己可见'})[s.latest]||'待上传'},
- stage(state){return ['queued','running'].includes(state)?0:state==='audit'?1:state==='model'?2:3},
- async boot(){
- if(this.teacher)await this.loadInbox()
- else{await this.list();const id=sessionStorage.getItem('active:'+this.me.id);await this.choose(this.visible.find(s=>s.id===id)||this.visible[0])}
- this.loaded=true
- },
- async sync(){
- if(this.changing||this.busy||document.hidden||this.syncing||!this.me)return
- this.syncing=true
- try{
-  if(!this.loaded){await this.boot();this.disconnected=false;return}
-  if(this.teacher){
-   const next=await api('inbox')
-   if(next.some(x=>!this.inbox.some(old=>old.id===x.id)))this.notify('收到新报告，请到收件箱查看。')
-   this.inbox=next
-  }else{
-   const prior=this.current, next=await api('sessions')
-   const changed=next.find(s=>s.replies>(this.sessions.find(o=>o.id===s.id)?.replies||0))
-   if(changed)this.notify('教师已反馈 · '+changed.name)
-   this.sessions=next
-   if(!this.busy&&!this.changing&&this.current===prior&&prior){
-    const latest=next.find(x=>x.id===prior.id)
-    if(!latest||Boolean(latest.archived)!==this.archive)await this.choose(this.visible[0])
-    else if(this.reconnect||JSON.stringify(latest)!==JSON.stringify(prior)){
-     await this.refresh();if(this.current===prior)this.current=latest
-    }
-   }
-  }
-  this.disconnected=false
- }catch{this.disconnected=true}finally{this.syncing=false}
- },
- async list(){this.sessions=await api('sessions')},
- async newSession(){
- if(this.busy||this.changing||!this.loaded)return
- this.archive=false;this.sessionSearch=''
- await this.choose(this.visible.find(s=>s.rounds===0&&s.name==='新会话'))
- },
- async choose(s,focusId){
- this.flash=''
- this.current=s;this.rounds=[];this.activeId=focusId||null
- watches.forEach(es=>es.close());watches.clear()
- if(s)sessionStorage.setItem('active:'+this.me.id,s.id);else sessionStorage.removeItem('active:'+this.me.id)
- this.changing=true
- try{await this.refresh()}finally{this.changing=false}
- window.scrollTo(0,0)
- },
- async refresh(){
- const s=this.current;if(!s)return
- const request=++this.request
- const rows=await api('sessions/'+s.id+'/reports')
- if(s.id!==this.current?.id||this.request!==request)return
- this.rounds=rows
- this.reconnect=false
- rows.filter(x=>!done(x.state)).forEach(x=>this.watch(x))
- },
- watch(run){
- if(watches.has(run.id))return
- const es=new EventSource('/v1/runs/'+run.id+'/events');watches.set(run.id,es)
- es.onmessage=e=>{const {note,status}=JSON.parse(e.data);const r=this.rounds.find(x=>x.id===run.id)
- if(r){r.note=note;r.state=status}
- if(done(status)){es.close();watches.delete(run.id);this.refresh().then(()=>this.list()).catch(()=>{this.reconnect=true;this.disconnected=true})}}
- es.onerror=()=>{es.close();watches.delete(run.id);this.reconnect=true;this.disconnected=true}
- },
- edit(){this.title=this.current.name;this.dialog='name'},
- update(name,archived){
-  if(this.changing||!this.current)return
-  return this.guard(async()=>{
-   const id=this.current.id
-   await api('sessions/'+id,{name,archived},'PATCH')
-   await this.list()
-   await this.choose(this.visible.find(s=>s.id===id)||this.visible[0])
-   this.close()
-  })
- },
- async upload(files){
- const batch=[...files]
- if(!batch.length||this.busy||this.archive||this.changing)return
- if(batch.length>10||batch.reduce((s,f)=>s+f.size,0)>52428800)return this.notify('每轮最多上传 10 个文件，合计不能超过 50 MB。')
- const bad=batch.find(f=>!f.size||!/\.(csv|tsv|xlsx|pdf)$/i.test(f.name))
- if(bad)return this.notify(bad.name+(bad.size?' 格式不支持。请选择 PDF、CSV、TSV 或 XLSX。':' 是空文件。'))
- return this.guard(async()=>{
- this.flash='';this.percent=0
- try{
- const sid=this.current?.id||(await api('sessions',{})).id
- const form=new FormData();batch.forEach(f=>form.append('files',f))
- const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')
- const j=await uploadBatch('sessions/'+sid+'/batches',form,nonce,x=>this.percent=x)
- await this.list();this.archive=false;this.sessionSearch='';await this.choose(this.sessions.find(x=>x.id===sid),j.id)
- }finally{this.percent=null}
- })
- },
- async cancel(run){if(confirm('停止本轮审查？已上传的材料将留在本会话。')){await api('runs/'+run.id+'/cancel',{});await this.refresh()}},
- async preview(r){this.share={...await api('submissions/preview',{job_id:r.id}),id:r.id,round:this.rounds.indexOf(r)+1};this.dialog='share'},
- send(){return this.guard(async()=>{const {id,digest,teacher}=this.share;await api('submissions',{job_id:id,digest});this.close();await this.refresh();await this.list();this.notify('已提交给 '+teacher+'，教师打开前可以撤回。')})},
- async withdraw(r){if(!confirm('从教师收件箱撤回这份报告？你仍可在会话中查看并重新提交。'))return;try{await api('submissions/'+r.submission,undefined,'DELETE')}finally{await this.refresh();await this.list()}},
-
- download(run){let r=run.result
- const text=['facutality · '+r.scope+'审查报告',r.created+' · 方案 V'+run.rev+' · '+r.engine+' '+r.commit,'检查状态：'+(r.partial?'部分完成':'完成'),'本报告不能单独用于认定造假。',...run.files.map(f=>f.alias+'  '+f.name+'  '+f.sha256),...r.findings.map(f=>[f.id+' '+f.level+' '+f.title,f.where,f.observation,f.followup].join('\n')),'覆盖范围与缺口',...r.warnings,'模型复核建议',r.interpretation||'无','统计',JSON.stringify(r.counts)].join('\n\n')
- const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([text],{type:'text/plain;charset=utf-8'}));link.download='审查报告-'+run.id.slice(0,8)+'.txt';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),5000)
- },
- async loadInbox(){
- if(!this.allowExit())return
- this.tab='inbox';this.review=null;this.key='';this.inbox=await api('inbox');window.scrollTo(0,0)
- },
- remember(){if(this.review)sessionStorage.setItem('feedback:'+this.currentKey,this.feedback)},
- async openReview(x){
- if(this.busy)return
- const data=await api('submissions/'+x.id+'/open',{})
- this.review={...x,...data,opened:1};const entry=this.inbox.find(i=>i.id===x.id);if(entry)entry.opened=1
- this.feedback=data.feedback?'':sessionStorage.getItem('feedback:'+this.currentKey)||''
- this.question=''
- window.scrollTo(0,0)
- const last=data.questions.at(-1)
- if(last&&!done(last.state))await this.followQuestion(this.review,last.id)
- },
- async followQuestion(r,id){
- this.asking=true
- try{await this.wait(id)}finally{
-  try{if(this.review===r)r.questions=(await api('submissions/'+r.id+'/open',{})).questions}
-  finally{this.asking=false}
- }
- },
- async ask(){
- if(this.asking||!this.question.trim())return
- const r=this.review,question=this.question.trim()
- this.asking=true
- try{
-  const j=await api('submissions/'+r.id+'/questions',{question})
-  if(r!==this.review)return
-  r.questions.push({question,id:j.id,state:'queued'});this.question=''
-  await this.followQuestion(r,j.id)
- }finally{this.asking=false}
- },
- decide(state){if(this.feedback.trim()){this.decision=state;this.dialog='review'}},
- async answer(){
- const r=this.review
- if(!r||this.busy)return
- await this.guard(async()=>{
-  await api('submissions/'+r.id+'/reviews',{state:this.decision,feedback:this.feedback.trim()})
-  sessionStorage.removeItem('feedback:'+this.currentKey);this.close()
- })
- await this.loadInbox();this.notify('反馈已送达学生会话')
- },
- async settings(){
- if(!this.allowExit())return
- this.policy=await api('settings');this.tab='settings';this.review=null
- const {has_key,...rest}=this.policy.draft
- this.cfg=rest;this.key='';this.hasKey=has_key;this.dirty();this.unsaved=false;window.scrollTo(0,0)
- },
- dirty(){this.tested='';this.diagnosis='';this.testResult=null;this.unsaved=true},
-
- async rotate(){if(confirm('确定重置？已有学生不受影响。')){await api('settings/invite',{});this.policy.invite=(await api('settings')).invite}},
- preset(type){this.dirty();this.key='';this.hasKey=false;let local=type==='local';Object.assign(this.cfg,{protocol:local?'chat':type,url:local?'http://127.0.0.1:8000/v1':type==='messages'?'https://api.anthropic.com':type==='chat'?'https://api.openai.com/v1':'',auth:type==='messages'?'api_key':'bearer',no_thinking:local,model:local?'Qwen4-35B-A3B':'',token_field:'max_tokens'})},
- async save(){this.dirty();let res=await api('settings',{version:this.policy.version,config:this.cfg,key:this.key},'PUT');this.policy.version=res.version;this.unsaved=false;this.hasKey=res.has_key;this.key='';this.diagnosis='草稿已保存。'+(res.endpoint?' 请求端点：'+res.endpoint:'')},
- async wait(id,cb){for(let i=0;i<600;i++){const r=await api('runs/'+id);if(cb)cb(r.note);if(r.state==='done')return r.result;if(done(r.state))throw Error(r.note);await pause(750)}throw Error('等待超时，可稍后查看结果。')},
- trial(){return this.guard(async()=>{try{
- const before=JSON.stringify(this.cfg);await this.save()
- const test=await api('settings/preview',{version:this.policy.version})
- const r=await this.wait(test.id,n=>this.diagnosis=n)
- if(before!==JSON.stringify(this.cfg)||this.key)return this.notify('草稿已改变，请重新试跑')
- this.tested=test.id;this.testResult=r;this.diagnosis='试跑通过 · '+(r.response_mode||'仅脚本')+' · 可以发布此方案'
- }catch(e){this.diagnosis=e.message;throw e}})},
- async publish(){if(!confirm('发布后，仅新的审查任务使用这套方案。确认发布？'))return;await api('settings/publish',{version:this.policy.version,test_id:this.tested});await this.settings();this.notify('已发布，新审查将使用 V'+this.policy.active)},
- async restore(rev){if(!confirm('用此历史方案替换当前草稿？已发布的方案不受影响。'))return;this.unsaved=false;await api('settings/restore/'+rev,{version:this.policy.version});await this.settings();this.notify('已复制，请重新试跑后发布')}
- }
-})
-app.config.errorHandler=(e,vm)=>{if(vm?.notify)vm.notify(e instanceof TypeError?'连接未完成，请检查网络后重试。':e.message);else console.error(e.message)}
-app.component('icon',Icon)
-app.mount('#app')
-
+  methods: {
+    async api(path, body, method, headers = {}) {
+      const options = {
+        method: method || (body ? "POST" : "GET"),
+        headers: { "X-Facutality": "1", ...headers },
+      };
+      if (body instanceof FormData) options.body = body;
+      else if (body) {
+        options.body = JSON.stringify(body);
+        options.headers["Content-Type"] = "application/json";
+      }
+      const res = await fetch("/v1/" + path, options);
+      if (res.status === 401 && this.me) {
+        location.reload();
+        throw Error("登录已过期");
+      }
+      const obj = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(obj.detail || "请求失败 · " + res.status);
+      return obj;
+    },
+    hint(s) {
+      clearTimeout(this.timer);
+      this.toast = s;
+      this.timer = setTimeout(() => (this.toast = ""), 4200);
+    },
+    async lock(fn) {
+      if (this.busy) return;
+      this.busy = true;
+      try {
+        await fn();
+      } finally {
+        this.busy = false;
+      }
+    },
+    time: (t) =>
+      new Date(t * 1000).toLocaleString("zh-CN", {
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+    state: (s) =>
+      ({
+        planned: "待确认",
+        planning: "规划中",
+        queued: "排队中",
+        running: "准备中",
+        audit: "复算中",
+        model: "解读中",
+        clarify: "待确认口径",
+        paused: "已暂停",
+        done: "已完成",
+        failed: "失败",
+        cancelled: "已取消",
+      })[s],
+    scopeName: (s) => ({ all: "综合审查", average: "均值复算", statistic: "统计检验" })[s],
+    summary(r) {
+      const f = r.findings[0];
+      const avg = r.findings.find((x) => x.comparison)?.comparison,
+        stat = r.findings.some((x) => x.code === "statistic");
+      if (avg && r.findings.length === 2 && stat && !r.partial && r.basis === "用户确认等权")
+        return (
+          "等权均值为 " +
+          avg.recomputed +
+          "，与原表 " +
+          avg.reported +
+          " 相差 " +
+          +Math.abs(avg.reported - avg.recomputed).toFixed(8) +
+          "。论文中的 p 值也需核对。"
+        );
+      return (
+        (f
+          ? f.observation +
+            (r.findings.length > 1 ? " 另有 " + (r.findings.length - 1) + " 项线索。" : "")
+          : "本轮未发现可复算的差异，请查看检查范围。") +
+        (r.partial ? " 部分检查或模型解读未完成。" : "")
+      );
+    },
+    async login() {
+      await this.lock(async () => {
+        await this.api("login", {
+          name: this.username,
+          password: this.password,
+          invite: this.register ? this.invite : "",
+        });
+        this.password = "";
+        this.invite = "";
+        await this.init();
+      });
+    },
+    async logout() {
+      await this.api("logout", {});
+      location.reload();
+    },
+    async change() {
+      await this.api("password", { current: this.current, new: this.newpw });
+      location.reload();
+    },
+    async init() {
+      this.me = await this.api("me");
+      await this.refresh();
+      clearInterval(this.loop);
+      this.loop = setInterval(() => this.poll().catch(() => {}), 1600);
+    },
+    async refresh() {
+      const [s, w, i] = await Promise.all([
+        this.api("sessions"),
+        this.api("workspace"),
+        this.admin ? this.api("inbox") : [],
+      ]);
+      this.sessions = s;
+      this.ws = w;
+      this.inbox = i;
+    },
+    async poll() {
+      if (this.busy || this.polling || document.hidden) return;
+      this.polling = true;
+      try {
+        const periodic = ++this.tick % 6 === 0;
+        if (periodic) await this.refresh();
+        if (this.work && this.sid && (periodic || this.working || this.waiting)) {
+          const active = this.working || this.waiting;
+          const old = this.run?.feedback;
+          await this.loadRuns();
+          if (this.run?.feedback && this.run.feedback !== old) this.bottom();
+          if (active && !this.working && !this.waiting) {
+            this.bottom();
+            await this.refresh();
+          }
+        }
+        if (this.opened?.questions.some((x) => !terminal(x.state)))
+          await this.openSub(this.opened, true);
+      } finally {
+        this.polling = false;
+      }
+    },
+    async go(page) {
+      if (page === "复核收件箱") this.inbox = [];
+      this.nav = false;
+      this.show = false;
+      this.page = page;
+      this.opened = null;
+      this.filter = "";
+      this.modal = "";
+      await this.refresh();
+      if (["审查配置", "成员管理"].includes(page)) await this.library(true);
+    },
+    async enter(id = "", latestReport = false) {
+      this.serial++;
+      this.sid = id;
+      this.rid = "";
+      this.runs = [];
+      this.page = "工作台";
+      this.opened = null;
+      this.modal = "";
+      this.nav = false;
+      this.resetRound();
+      if (id) await this.loadRuns(true);
+      if (latestReport) {
+        this.rid = [...this.runs].reverse().find((r) => r.result)?.id || this.rid;
+        this.show = true;
+      }
+      this.bottom();
+    },
+    async loadRuns(latest = false) {
+      const sid = this.sid,
+        n = ++this.serial;
+      const data = await this.api("sessions/" + sid + "/reports");
+      if (n !== this.serial || this.sid !== sid) return;
+      this.runs = data;
+      if (latest || !this.rid) this.rid = data.at(-1)?.id || "";
+    },
+    resetRound() {
+      this.show = false;
+      this.tab = 0;
+      this.draft = "";
+      this.files = [];
+      this.weights = "";
+      this.uploadKey = "";
+      this.bottom();
+    },
+    bottom() {
+      nextTick(() => {
+        const e = this.$refs.feed;
+        if (e) e.scrollTop = e.scrollHeight;
+      });
+    },
+    async saveSession(archived) {
+      await this.api(
+        "sessions/" + this.sid,
+        { archived, name: this.modal ? this.rename : this.session.name },
+        "PATCH",
+      );
+      this.modal = "";
+      await this.refresh();
+      if (archived) await this.enter();
+    },
+    add(list) {
+      if (!this.ended) return this.hint("请先结束当前审查");
+      const all = [...this.files, ...list];
+      if (all.length > 10 || all.reduce((n, f) => n + f.size, 0) > 52428800)
+        return this.hint("最多 10 份，共 50 MB");
+      if (all.some((f) => !f.size || !/\.(csv|pdf|xlsx|tsv)$/i.test(f.name)))
+        return this.hint("请添加非空的 PDF、CSV、TSV 或 XLSX 文件");
+      this.files = all;
+      this.uploadKey = "";
+    },
+    async send() {
+      if (!this.canSend) return;
+      if (!this.files.length && this.run?.state === "planned")
+        return this.action("revise", { goal: this.draft });
+      if (!this.files.length && !this.report) return this.$refs.file.click();
+      await this.lock(async () => {
+        if (this.files.length) {
+          if (!this.sid) {
+            const s = await this.api("sessions", {});
+            this.sid = s.id;
+          }
+          const fd = new FormData();
+          this.files.forEach((f) => fd.append("files", f));
+          fd.append("goal", this.draft);
+          fd.append("revision", this.ws.rev);
+          this.uploadKey ||= Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+          const r = await this.api("sessions/" + this.sid + "/batches", fd, "POST", {
+            "Idempotency-Key": this.uploadKey,
+          });
+          this.rid = r.id;
+          this.resetRound();
+        } else {
+          await this.api("runs/" + this.rid + "/questions", { question: this.draft });
+          this.draft = "";
+        }
+        await this.loadRuns();
+        this.bottom();
+        await this.refresh();
+      });
+    },
+    async action(action, data = {}) {
+      await this.lock(async () => {
+        await this.api("runs/" + this.rid + "/action", { action, ...data });
+        this.modal = "";
+        this.draft = "";
+        await this.loadRuns();
+        this.bottom();
+      });
+    },
+    weighted() {
+      let weights = this.weights
+        .trim()
+        .split(/[,，\s]+/)
+        .map(Number);
+      if (
+        weights.length !== this.plan.n ||
+        weights.some((n) => !Number.isFinite(n) || n < 0) ||
+        !weights.some((n) => n > 0)
+      )
+        return this.hint("请按分项顺序填写有效权重");
+      return this.action("answer", { basis: "weighted", weights });
+    },
+    async cancelRun() {
+      if (!confirm("取消本轮审查？")) return;
+      await this.api("runs/" + this.rid + "/cancel", {});
+      await this.loadRuns();
+    },
+    async preview(id) {
+      this.recipient = id || this.ws.recipients[0].id;
+      this.snap = null;
+      const body = { job_id: this.rid, recipient: this.recipient },
+        snap = await this.api("submissions/preview", body);
+      if (this.rid === body.job_id && this.recipient === body.recipient) {
+        this.snap = snap;
+        this.modal = "确认提交";
+      }
+    },
+    async submit() {
+      await this.lock(async () => {
+        await this.api("submissions", {
+          job_id: this.rid,
+          recipient: this.recipient,
+          digest: this.snap.digest,
+        });
+        this.modal = "";
+        await this.loadRuns();
+        await this.refresh();
+        this.hint("报告已提交");
+      });
+    },
+    async withdraw() {
+      await this.api("submissions/" + this.run.submission, null, "DELETE");
+      await this.loadRuns();
+      await this.refresh();
+    },
+    download(r) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], { type: "application/json" }));
+      a.download = "facutality-审查报告.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    },
+    async openSub(s, reload = false) {
+      const row = await this.api("submissions/" + s.id + "/open", {});
+      if (this.page !== "复核收件箱" || (reload && this.opened?.id !== s.id)) return;
+      this.opened = { ...row, name: s.name };
+      if (!reload) {
+        this.question = "";
+        this.feedback = "";
+        document.querySelector(".page")?.scrollTo(0, 0);
+      }
+    },
+    async review(state) {
+      await this.lock(async () => {
+        const s = this.opened;
+        await this.api("submissions/" + s.id + "/reviews", { state, feedback: this.feedback });
+        await this.openSub(s);
+        await this.refresh();
+        this.hint("已发送复核意见");
+      });
+    },
+    async ask() {
+      await this.lock(async () => {
+        const s = this.opened;
+        await this.api("submissions/" + s.id + "/questions", { question: this.question });
+        this.question = "";
+        await this.openSub(s, true);
+      });
+    },
+    async library(reset = false) {
+      this.lib = await this.api("library");
+      if (reset) this.choose(this.lib.history[0]);
+    },
+    choose(h) {
+      this.modelId = h.model_id || this.models[0].id;
+      this.skillId = h.skill_id || this.skills[0].id;
+      this.testNote = "";
+      document.querySelector(".page")?.scrollTo(0, 0);
+    },
+    pair() {
+      return { model_id: this.modelId, skill_id: this.skillId, version: this.lib.version };
+    },
+    async testPair() {
+      this.testing = true;
+      this.testNote = "正在核对合成样例和模型响应…";
+      const pair = this.pair();
+      try {
+        const { id } = await this.api("library/test", pair);
+        for (let i = 0; i < 330; i++) {
+          await sleep(1300);
+          const r = await this.api("runs/" + id);
+          if (!terminal(r.state)) continue;
+          await this.library();
+          this.testNote =
+            pair.model_id !== this.modelId || pair.skill_id !== this.skillId
+              ? "已完成上一组合的试跑"
+              : r.result
+                ? "试跑通过 · 检出均值差异 · " +
+                  (r.result.response_mode || "离线") +
+                  "\n" +
+                  r.result.interpretation.slice(0, 280)
+                : r.note;
+          return;
+        }
+        this.testNote = "试跑仍在进行，请稍后刷新";
+      } catch (e) {
+        this.testNote = e.message;
+      } finally {
+        this.testing = false;
+      }
+    },
+    async activate() {
+      await this.lock(async () => {
+        await this.api("library/activate", this.pair());
+        await this.library(true);
+        await this.refresh();
+        this.hint("已对新审查生效");
+      });
+    },
+    editProfile(p) {
+      this.edit = {
+        source: p?.id || "",
+        key: "",
+        name: p ? p.name + " 副本" : "",
+        spec: JSON.parse(JSON.stringify((p || (this.isModel ? this.models[0] : this.skills[0])).spec)),
+      };
+      if (!p && this.isModel)
+        Object.assign(this.edit.spec, {
+          model: "",
+          url: "",
+          protocol: "chat",
+          no_thinking: false,
+          limit: 8192,
+        });
+      this.modal = this.isModel ? "模型配置" : "Skill 配置";
+    },
+    protocol() {
+      this.spec.auth = this.spec.protocol === "messages" ? "api_key" : "bearer";
+      this.spec.no_thinking = false;
+      this.spec.token_field = "max_tokens";
+    },
+    async saveProfile() {
+      await this.lock(async () => {
+        const r = await this.api("library", this.edit);
+        this.edit = {};
+        this.modal = "";
+        await this.library();
+        if (this.isModel) this.modelId = r.id;
+        else this.skillId = r.id;
+        this.testNote = "";
+        document.querySelector(".page")?.scrollTo(0, 0);
+        this.hint("已保存，请试跑新组合");
+      });
+    },
+    async member(m, role, disabled) {
+      try {
+        if (confirm("确认更改 " + m.name + " 的权限？该账号需重新登录。"))
+          await this.api("members/" + m.id, { role, disabled: !!disabled }, "PATCH");
+      } finally {
+        await this.library();
+      }
+    },
+    async resetInvite() {
+      if (confirm("更换后原邀请码立即失效，继续吗？")) {
+        await this.api("settings/invite", {});
+        await this.library();
+      }
+    },
+  },
+  mounted() {
+    this.init().catch((e) => {
+      if (e.message !== "请登录") this.hint(e.message);
+    });
+  },
+});
+app.component("ic", {
+  props: ["n"],
+  computed: {
+    svg() {
+      return icons[this.n] || "";
+    },
+  },
+  template: '<span aria-hidden="true" class="iconbox" v-html="svg"></span>',
+});
+app.component("audit-report", { props: ["r"], template: "#report" });
+app.config.errorHandler = (err, vm) => {
+  vm?.$root?.hint?.(err.message || "操作失败");
+  console.error(err.message);
+};
+app.mount("#root");

@@ -8,7 +8,7 @@ import re
 import time
 from collections import Counter
 
-from .db import COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
+from .db import many, COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
 from .gateway import GatewayError, complete
 
 FIXTURE = "method,A↑,B↑,C↑,D↑,avg\nBase,83.0,85.0,82.0,86.0,84.0\nTest,86.0,88.0,84.0,86.0,87.5\n"
@@ -259,7 +259,7 @@ def model_input(cfg, r, question=""):
     summary = {labels.get(code, code): n for code, n in codes.items()}
     return "\n".join(
         [
-            "你是论文核查助手。依据下面实际命中的检查类别与数量，给出简短的中文复核建议。只写命中的类别，不推断具体数值、实验事实或作者动机。没有命中时说明范围有限。不要复述内部字段，不使用 Markdown 标记，不超过 180 字。",
+            "你是论文核查助手。依据下面实际命中的检查类别与数量，给出简短的中文复核建议。只写命中的类别，不推断具体数值、实验事实或作者动机。没有命中时说明范围有限。不要复述内部字段，使用中文纯文本，避免重复。先列优先核查项，再给出可操作的核验步骤。",
             cfg["prompt"],
             cfg["format"],
             "检查项目和条数：" + dump(summary),
@@ -271,31 +271,266 @@ def model_input(cfg, r, question=""):
     )
 
 
-async def process(j):
-    cfg = json.loads(j["config"])
-    if j["kind"] == "question":
-        with db() as c:
+SCOPE = {"all": "综合审查", "average": "均值复算", "statistic": "统计检验"}
+
+
+async def infer(cfg, prompt, kind):
+    # Conservative upper bound for byte-level tokenizers including template overhead.
+    room = cfg.get("context", 32768) - len(prompt.encode()) - 256
+    budget = min(
+        room, cfg["limit"], {"plan": 2048, "answer": 4096}.get(kind, cfg["limit"])
+    )
+    if budget < 128:
+        raise GatewayError("context", "上下文不足，请增大上下文或缩短 Skill 与提问。")
+    return await complete(cfg | dict(limit=budget), prompt)
+
+
+def checkpoint(j, a, state, note, report=None):
+    with db(True) as c:
+        current = one(c, "SELECT state FROM jobs WHERE id=?", j["id"])["state"]
+        if current == "cancelled":
+            return True
+        latest = json.loads(
+            one(c, "SELECT plan FROM agents WHERE job=?", j["id"])["plan"]
+        )
+        if latest.get("pause"):
+            a["resume"] = state or "queued"
+            state, note = "paused", "已保存进度"
+        c.execute(
+            "UPDATE agents SET plan=?, checkpoint=coalesce(?,checkpoint) WHERE job=?",
+            (dump(a), dump(report) if report else None, j["id"]),
+        )
+        if state:
+            event(c, j["id"], state, note)
+        return bool(state)
+
+
+async def planning(j, cfg, a):
+    step(j["id"], "planning", "分析材料类型与审查要求")
+    types = Counter(f["alias"].split(".")[-1].upper() for f in json.loads(j["files"]))
+    material = "、".join(f"{n} 份 {typ}" for typ, n in types.items())
+    scopes = {"average": "均值|平均|加权", "statistic": "统计|显著|[pP] ?值|[tT] ?检验"}
+    if (
+        a["focus"] == "all"
+        and not a.get("explicit")
+        and re.search("仅|只|专门", a["goal"])
+    ):
+        matches = [k for k, v in scopes.items() if re.search(v, a["goal"])]
+        if len(matches) == 1:
+            a["focus"] = matches[0]
+    focus = a["focus"]
+    options = [
+        title
+        for k, title in (
+            ("rng", "随机模板"),
+            ("deep", "深度图形"),
+            ("images", "局部图像"),
+        )
+        if cfg[k] and (k == "rng" or "PDF" in types)
+    ]
+    a["steps"] = [
+        "提取" + material + "中的可读字段",
+        {
+            "average": "逐行复算均值，核对舍入与加权口径",
+            "statistic": "核对可识别的检验统计量、自由度与 p 值",
+            "all": "检查可复算指标及统计陈述"
+            + ("，启用" + "、".join(options) if options else ""),
+        }[focus],
+        "标注证据位置、材料缺口和核验建议",
+    ]
+    a.update(advice="", origin="规则计划")
+    if focus == "all":
+        a["steps"][1:2] = ["复算表格均值及汇总指标", "核查可识别的统计量及 p 值"] + (
+            ["核对" + "、".join(options)] if options else []
+        )
+    a["priority"] = ""
+    if cfg["protocol"] != "offline":
+        prompt = (
+            "你是论文审查计划助手，尚未读取材料。从计划中选出优先核对项。首行只写“均值”“统计”或“综合”，第二行写一句中文核查重点，不添加任务、结果或数字，不猜测造假。用纯文本。"
+            + cfg["prompt"]
+            + "\n计划："
+            + dump(a["steps"])
+            + "\n用户要求："
+            + a["goal"]
+        )
+        try:
+            reply = (await infer(cfg, prompt, "plan"))["text"].strip()
+            label, _, detail = reply.partition("\n")
+            if label.strip() in ("均值", "统计", "综合") and detail.strip():
+                a["advice"] = detail.strip()
+                if focus == "all" and label.strip() in ("均值", "统计"):
+                    a["priority"] = (
+                        "statistic" if label.strip() == "统计" else "average"
+                    )
+                    if a["priority"] == "statistic":
+                        a["steps"][1], a["steps"][2] = a["steps"][2], a["steps"][1]
+            else:
+                a["advice"] = reply
+            a.update(origin="模型计划")
+        except GatewayError:
+            a["origin"] = "模型不可用，已按 Skill 生成计划"
+    checkpoint(j, a, "planned", "请确认审查计划")
+
+
+def averages(i):
+    raw = json.loads((DATA / "runs" / i / "out/report/audit.json").read_text())
+    return [
+        f.get("details", {}).get("values", [])
+        for f in raw["findings"]
+        if f["code"] == "average"
+    ]
+
+
+def apply_basis(i, a, report):
+    basis = a["basis"]
+    report["basis"] = {
+        "equal": "用户确认等权",
+        "unknown": "口径未确认，等权差异待核实",
+        "weighted": "用户指定加权，仅验证给定权重",
+    }[basis]
+    if basis == "weighted":
+        values = averages(i)[0]
+        w = a["weights"]
+        calc = sum(x * y for x, y in zip(values, w, strict=True)) / sum(w)
+        f = next(f for f in report["findings"] if f["code"] == "average")
+        f["weighted"] = round(calc, 8)
+        f["followup"] = (
+            "按提供的权重复算为 "
+            + format(calc, ".8g")
+            + "。请核实权重来源及舍入精度。原线索为等权对照。"
+        )
+    if basis != "equal":
+        for f in report["findings"]:
+            if f["code"] == "average":
+                f["level"] = "等权对照 · 待核口径"
+
+
+async def chat(j, cfg):
+    private = j["kind"] == "follow"
+    with db() as c:
+        if private:
             q = one(
                 c,
-                "SELECT q.question,s.report FROM questions q JOIN submissions s ON s.id=q.submission WHERE q.id=?",
+                "SELECT q.question,q.run AS parent,s.result AS report FROM chats q JOIN jobs s ON s.id=q.run WHERE q.id=?",
                 j["id"],
             )
-        report = json.loads(q["report"])
-        if cfg["protocol"] == "offline":
-            advice = list(
-                dict.fromkeys(
-                    f["followup"] for f in report["findings"] if f["followup"]
-                )
+            table, key = "chats", "run"
+        else:
+            q = one(
+                c,
+                "SELECT q.question,q.submission AS parent,s.report FROM questions q JOIN submissions s ON s.id=q.submission WHERE q.id=?",
+                j["id"],
             )
-            return {
-                "text": "离线复核清单（未接入问答模型）\n"
-                + "\n".join(
-                    advice[:8] or report["warnings"][:4] or ["请结合原始材料人工复核。"]
+            table, key = "questions", "submission"
+        previous = many(
+            c,
+            f"SELECT q.question,s.result FROM {table} q JOIN jobs s ON s.id=q.id WHERE q.{key}=? AND s.state='done' ORDER BY q.rowid DESC LIMIT 4",
+            q["parent"],
+        )
+    report = json.loads(q["report"])
+    history = "\n".join(
+        "前问："
+        + p["question"]
+        + "\n前答："
+        + json.loads(p["result"]).get("advice", "")[:500]
+        for p in reversed(previous)
+    )
+    target = re.search(r"F\d{3,}", q["question"].upper())
+    findings = report["findings"]
+    if target:
+        findings = [f for f in findings if f["id"] == target.group()]
+    elif re.search("平均|均值|加权", q["question"]):
+        findings = [f for f in findings if f["code"] == "average"]
+    facts = []
+    for f in findings[:4]:
+        detail = f["observation"]
+        if private and f.get("comparison") and f["code"] == "average":
+            pos = [x["id"] for x in report["findings"] if x["code"] == "average"].index(
+                f["id"]
+            )
+            try:
+                values = averages(q["parent"])[pos]
+            except (OSError, IndexError):
+                values = []
+            if values and len(values) <= 20:
+                detail += (
+                    "\n等权复算为（"
+                    + " + ".join(map(str, values))
+                    + "）÷ "
+                    + str(len(values))
+                    + " = "
+                    + str(f["comparison"]["recomputed"])
                 )
-            }
-        step(j["id"], "model", "正在生成教师复核建议")
-        return await complete(cfg, model_input(cfg, report, q["question"]))
-    report = await audit(j, cfg)
+        facts.append(f["id"] + " · " + detail + "\n" + f["followup"])
+    evidence = "\n\n".join(facts) or "本轮没有匹配的可复算线索。"
+    if cfg["protocol"] == "offline":
+        return {"text": evidence + "\n离线模式仅列出相关证据。"}
+    step(j["id"], "model", "根据本轮证据和对话回答")
+    prompt = model_input(
+        cfg,
+        report | dict(findings=findings),
+        report.get("basis", "")
+        + "\n"
+        + history
+        + "\n本地界面会附上已核验数值。优先用三到五句话回答最新问题，需要详细说明时再展开，不得编造数据。\n最新问题："
+        + q["question"],
+    )
+    try:
+        advice = (await infer(cfg, prompt, "answer"))["text"]
+        return {"text": evidence + "\n\n" + advice, "advice": advice}
+    except GatewayError as e:
+        return {"text": evidence + "\n\n模型未能回答。" + str(e)}
+
+
+async def process(j):
+    cfg = json.loads(j["config"])
+    if j["kind"] in ("question", "follow"):
+        return await chat(j, cfg)
+    with db() as c:
+        row = one(c, "SELECT * FROM agents WHERE job=?", j["id"])
+    a = json.loads(row["plan"]) if row else None
+    if a and a["stage"] == "plan":
+        return await planning(j, cfg, a)
+    if a and a["focus"] != "all":
+        cfg = cfg | dict(images=False, deep=False, rng=False)
+    if a and row["checkpoint"]:
+        report = json.loads(row["checkpoint"])
+    else:
+        report = await audit(j, cfg)
+        if a:
+            scope = a["focus"]
+            if scope != "all":
+                report["findings"] = [
+                    f for f in report["findings"] if f["code"] == scope
+                ]
+                report["warnings"].append("仅展示" + SCOPE[scope] + "范围内的线索。")
+            report.update(
+                focus=SCOPE[scope],
+                skill=cfg.get("skill_name", "综合审查"),
+                revision=j["rev"],
+                model=cfg.get("model_name", cfg.get("model")),
+            )
+            if a.get("priority"):
+                report["findings"].sort(key=lambda f: f["code"] != a["priority"])
+            av = (
+                averages(j["id"])
+                if any(f["code"] == "average" for f in report["findings"])
+                else []
+            )
+            a.update(stage="explain", n=len(av[0]) if len(av) == 1 else 0)
+            if av:
+                a["question"] = "均值与等权复算结果不一致。原表采用什么口径？"
+                a["evidence"] = [
+                    dict(where=f["where"], observation=f["observation"])
+                    for f in report["findings"]
+                    if f["code"] == "average"
+                ][:5]
+                checkpoint(j, a, "clarify", a["question"], report)
+                return None
+            if checkpoint(j, a, None, "", report):
+                return None
+    if a and a.get("basis"):
+        apply_basis(j["id"], a, report)
     if cfg["protocol"] != "offline":
         if j["kind"] == "audit":
             backup = report | {
@@ -308,7 +543,16 @@ async def process(j):
                 )
         step(j["id"], "model", "复算已完成，正在生成分类建议")
         try:
-            answer = await complete(cfg, model_input(cfg, report))
+            prompt = model_input(
+                cfg,
+                report,
+                "本轮范围："
+                + report.get("focus", "综合审查")
+                + "。"
+                + report.get("basis", "")
+                + " 请给出复核建议。",
+            )
+            answer = await infer(cfg, prompt, "report")
             report["interpretation"] = answer["text"]
             report["response_mode"] = "SSE" if answer["stream"] else "JSON"
         except Exception as exc:
@@ -346,6 +590,8 @@ async def worker():
         watchdog = asyncio.create_task(watch(j["id"], task))
         try:
             result = await task
+            if result is None:
+                continue
             payload = dump(result)
             status = "done"
             note = "已生成结果"
@@ -360,7 +606,7 @@ async def worker():
         except Exception as e:
             logging.error("job %s failed (%s)", j["id"], type(e).__name__)
             status = "failed"
-            note = "审查处理失败，请检查文件或联系教师。"
+            note = "审查处理失败，请检查文件或联系管理员。"
             payload = None
         finally:
             watchdog.cancel()
@@ -378,9 +624,11 @@ async def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with db(True) as c:
             for row in c.execute(
-                "SELECT id,state FROM jobs WHERE state in ('running','audit','model')"
+                "SELECT id,state FROM jobs WHERE state in ('running','audit','model','planning')"
             ).fetchall():
-                if row["state"] == "model":
+                if row["state"] == "planning":
+                    event(c, row["id"], "failed", "计划生成中断，请重新上传")
+                elif row["state"] == "model":
                     saved = one(c, "SELECT result FROM jobs WHERE id=?", row["id"])
                     if saved["result"]:
                         event(c, row["id"], "done", "解读中断，保留离线报告")

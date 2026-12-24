@@ -23,7 +23,20 @@ class GatewayError(Exception):
 LOCAL = "http://127.0.0.1:8000"
 
 
+BACKUP = "http://127.0.0.1:18611"
+
+
+def local(url):
+    return url in (LOCAL + "/v1/chat/completions", BACKUP + "/v1/chat/completions")
+
+
 def endpoint(protocol, raw):
+    if protocol == "chat" and raw.strip().rstrip("/") in (
+        BACKUP,
+        BACKUP + "/v1",
+        BACKUP + "/v1/chat/completions",
+    ):
+        return BACKUP + "/v1/chat/completions"
     if protocol == "chat" and raw.strip().rstrip("/") in (
         LOCAL,
         LOCAL + "/v1",
@@ -66,7 +79,7 @@ def endpoint(protocol, raw):
 
 
 async def resolve(url):
-    if url == LOCAL + "/v1/chat/completions":
+    if local(url):
         return "127.0.0.1"
     u = urlsplit(url)
     port = u.port or 443
@@ -177,7 +190,7 @@ async def parse(resp, protocol):
 async def complete(cfg, prompt, transport=None):
     url = endpoint(cfg["protocol"], cfg["url"])
     token = secret(cfg["key"], True)
-    if not token and not url.startswith(LOCAL + "/"):
+    if not token and not local(url):
         raise GatewayError("key", "请填写密钥。")
     u = urlsplit(url)
     headers = {
@@ -204,7 +217,7 @@ async def complete(cfg, prompt, transport=None):
     if cfg.get("token_field") == "max_completion_tokens" and cfg["protocol"] == "chat":
         payload["max_completion_tokens"] = payload.pop("max_tokens")
     try:
-        async with asyncio.timeout(65):
+        async with asyncio.timeout(210):
             # Connect to the validated address without a second DNS lookup. TLS uses the original name.
             dest = (
                 httpx.URL(url).copy_with(host=await resolve(url))
@@ -212,7 +225,7 @@ async def complete(cfg, prompt, transport=None):
                 else httpx.URL(url)
             )
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(45, connect=10),
+                timeout=httpx.Timeout(90, connect=10),
                 trust_env=False,
                 transport=transport,
                 follow_redirects=False,
@@ -241,9 +254,7 @@ async def complete(cfg, prompt, transport=None):
                         )
                     text, stream = await parse(resp, cfg["protocol"])
                     return {
-                        "text": (text.replace(token, "[已隐藏]") if token else text)[
-                            :18000
-                        ],
+                        "text": (text.replace(token, "[已隐藏]") if token else text),
                         "stream": stream,
                     }
     except (TimeoutError, httpx.TimeoutException):

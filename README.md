@@ -5,3 +5,5 @@ Facutality reviews papers and supporting data. Each review runs in a separate wo
 The [example reverse proxy](ops/nginx.example.conf) illustrates how to connect the web service to a TLS endpoint. Replace sample values with your own settings outside version control.
 
 Keep review rounds together, compare reports, and choose which findings to submit for a second opinion.
+
+Administrators and users share the same workspace. Administrators can configure review skills and model connections.
