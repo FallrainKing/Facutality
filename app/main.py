@@ -632,8 +632,8 @@ async def upload(
             name = Path(f.filename or "").name[:200]
             ext = Path(name).suffix.lower()
             require(
-                ext in (".pdf", ".xlsx", ".csv", ".tsv"),
-                "支持 PDF、CSV、TSV、XLSX",
+                ext in (".pdf", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".docx"),
+                "支持 PDF、CSV、TSV、Excel、PPT、PPTX、DOCX",
                 422,
             )
             alias = f"{i + 1:02d}" + ext
@@ -643,7 +643,8 @@ async def upload(
                     if out.tell() == 0:
                         require(
                             (ext != ".pdf" or b"%PDF-" in chunk[:1024])
-                            and (ext != ".xlsx" or chunk.startswith(b"PK")),
+                            and (ext not in (".xlsx",".pptx",".docx") or chunk.startswith(b"PK"))
+                            and (ext not in (".xls",".ppt") or chunk.startswith(bytes.fromhex("d0cf11e0a1b11ae1"))),
                             "文件内容与格式不匹配",
                             422,
                         )
@@ -1432,6 +1433,7 @@ def action(j: str, b: Action, u=Depends(identity)):
             require_capacity(c, u)
             # Keep the previous revision available until the replacement has been generated.
             c.execute("delete from reads where job=? and kind='汇总'", (j,))
+            c.execute("delete from request_cache where job=? and outcome='done' and (stage like '汇总%' or stage like '报告%' or stage like '规则核对%' or stage like '补核规则%')",(j,))
             c.execute(
                 "update artifacts set name='previous-'||?||'/'||name where job=? and instr(name,'/')=0",
                 (uid()[:8], j),

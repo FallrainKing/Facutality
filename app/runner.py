@@ -10,7 +10,7 @@ from collections import Counter
 
 from .db import many, COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
 from .gateway import GatewayError, complete
-from . import investigate as agent, inventory, depth, runtime
+from . import investigate as agent, inventory, depth, runtime, native
 
 FIXTURE = "method,A↑,B↑,C↑,D↑,avg\nBase,83.0,85.0,82.0,86.0,84.0\nTest,86.0,88.0,84.0,86.0,87.5\n"
 
@@ -112,12 +112,13 @@ def normalize(raw, cfg, files, version=None):
     if any(x.get("status") != "已读取" for x in sources.values()):
         partial = True
     pdf = any(f["alias"].endswith(".pdf") for f in files)
-    data = any(not f["alias"].endswith(".pdf") for f in files)
+    data = any(f["alias"].endswith(native.DATA) for f in files)
+    docs = any(f["alias"].endswith((".ppt", ".pptx", ".docx")) for f in files)
     counts = raw["counts"]
     if pdf and not counts.get("text_characters"):
         warn.append("未获得可提取的 PDF 正文，扫描页和图表需人工回看。")
         partial = True
-    if not pdf:
+    if not pdf and not docs:
         warn.append("仅有原始数据，未核对论文中的陈述。")
     elif not data:
         warn.append("未提供独立数据文件，不能据此验证原始实验。")
@@ -181,7 +182,13 @@ def normalize(raw, cfg, files, version=None):
         "version": raw["version"],
         "commit": version or COMMIT,
         "created": raw["created"],
-        "scope": ("论文与原始数据" if data else "论文") if pdf else "原始数据",
+        "scope": (
+            "文档与附件"
+            if docs
+            else ("论文与原始数据" if data else "论文")
+            if pdf
+            else "原始数据"
+        ),
         "files": [f["alias"] for f in files],
         "partial": partial,
         "failed": raw["failed"],
@@ -208,6 +215,13 @@ async def audit(j, cfg, plan=None):
     (folder / "out").mkdir()
     step(j["id"], "audit", "执行本轮 Skill · " + cfg.get("skill_name", "内置复算"))
     primary, records = await runtime.screen(j, cfg, plan, folder)
+    idx = agent.pages(j["id"]) if j["kind"] == "audit" else {}
+    if (
+        not primary
+        and native.available(idx)
+        and all(f.endswith(native.OFFICE) for f in idx)
+    ):
+        primary = (0, native.fallback(idx), native.VERSION)
     version = None
     if primary:
         rc, raw, version = primary
@@ -231,15 +245,40 @@ async def audit(j, cfg, plan=None):
                 await proc.wait()
         out = folder / "out" / "report" / "audit.json"
         if (
-            rc not in (0, 2)
-            or not out.is_file()
-            or out.is_symlink()
+            out.is_symlink()
             or out.parent.is_symlink()
-            or out.stat().st_size > 32 * 1024 * 1024
+            or (
+                out.exists()
+                and (not out.is_file() or out.stat().st_size > 32 * 1024 * 1024)
+            )
         ):
-            raise Failed("审查脚本未生成有效报告，请核对材料格式和资源限制。")
-        raw = json.loads(out.read_text())
+            raise Failed("审查脚本未生成安全有效的报告。")
+        raw = (
+            native.screen_result(out.read_bytes())
+            if out.is_file() and rc in (0, 2)
+            else None
+        )
+        if raw is None:
+            if not native.available(idx):
+                raise Failed("脚本和原生解析均未取得有效输入。")
+            raw = native.fallback(idx)
+            raw["warnings"].append(
+                "内置复算没有生成有效报告，保留原生解析结果，复算仍需人工核实。"
+            )
+            rc, version = 2, native.VERSION
+            out.parent.mkdir(exist_ok=True)
+            out.write_text(dump(raw))
+    reader = None
+    if idx:
+        reader = native.supplement(j["id"], raw, idx, plan and plan.get("depth"))
     report = normalize(raw, cfg, files, version)
+    if reader:
+        report["reader"] = reader
+        if reader["missing"] or (
+            any(f["fallback"] for f in reader["files"])
+            and not (plan and plan.get("depth"))
+        ):
+            report["partial"] = True
     if records:
         report["packages"] = records
     for item in records:
@@ -715,8 +754,9 @@ async def process(j):
             + notes[:3500]
         )
     if a and a.get("depth"):
-        idx=await agent.index(j["id"],args_for(DATA / "runs" / j["id"],cfg))
-        done = await depth.run(j, cfg, a, report,idx)
+        idx = await agent.index(j["id"], args_for(DATA / "runs" / j["id"], cfg))
+        cfg = cfg | dict(prompt=cfg["prompt"] + "\n" + native.GUIDE)
+        done = await depth.run(j, cfg, a, report, idx)
         if done:
             return await runtime.finalize(j["id"], cfg, done, True)
         return

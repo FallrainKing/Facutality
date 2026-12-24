@@ -604,7 +604,7 @@ const app = createApp({
       if (
         !confirm(
           "确认向该报告的接收管理员补充授权" +
-            (data ? "原始数据" : "论文原文") +
+            (data ? "全部非 PDF 附件" : "论文原文") +
             "？",
         )
       )
@@ -621,6 +621,9 @@ const app = createApp({
       const total = k => metered.reduce((n,e) => n+e[k],0).toLocaleString();
       return { good:good.length, metered:metered.length, input: total('input_tokens'), output: total('output_tokens'),
         models:[...new Set(good.map(x=>x.returned||"未报告型号"))].join(" / "),
+        invalid: rows.filter(x=>x.error==="anchor"||x.error==="short").length,
+        reused: rows.filter(x=>x.cached).length,
+        held: rows.filter(x=>x.error==="held").length,
         failed: rows.filter(x=>x.call_id&&x.error).length };
     },
     async doctor(p) {
@@ -955,7 +958,7 @@ const app = createApp({
       if (all.length > 10 || all.reduce((n, f) => n + f.size, 0) > 52428800)
         return this.hint("最多 10 份，共 50 MB");
       if (all.some((f) => !f.size || !/\.(csv|pdf|xlsx|tsv)$/i.test(f.name)))
-        return this.hint("请添加非空的 PDF、CSV、TSV 或 XLSX 文件");
+        return this.hint("请添加非空的 PDF、Excel、CSV、TSV、PPT、PPTX 或 DOCX 文件");
       if (!this.files.length) this.quick = false;
       this.files = all;
       this.uploadKey = "";

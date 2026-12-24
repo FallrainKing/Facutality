@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 import zipfile
 
-from . import investigate as agent
+from . import investigate as agent, native
 from .db import ROOT, DATA, db, dump, one, many
 from .gateway import GatewayError
 from .skill_packages import read_archive, LIMIT
@@ -561,14 +561,26 @@ async def screen(j, cfg, a, folder):
             prefix + "/screen-01",
             {k.removeprefix("report/"): v for k, v in out.items()},
         )
-        if rc not in (0, 2) or "report/audit.json" not in out:
-            fail("Skill 未产出有效 audit.json，未切换到其他脚本")
-        raw = json.loads(out["report/audit.json"])
+        raw = native.screen_result(out.get("report/audit.json", b""))
+        if rc not in (0, 2) or raw is None:
+            if j["kind"] != "audit" or not native.available(idx):
+                fail("Skill 未产出有效 audit.json，且原生解析没有可读内容")
+            record["gap"] = (
+                "审查脚本未生成有效报告，已使用原生材料解析，脚本专属检查未完成。"
+            )
+            record["attempted"] = entry
+            continue
         sources = raw.get("sources", {})
         if not sources or not any(
             x.get("status") == "已读取" for x in sources.values()
         ):
-            fail("脚本没有读取有效输入")
+            if j["kind"] != "audit" or not native.available(idx):
+                fail("脚本和原生解析均未取得有效输入")
+            record["gap"] = (
+                "脚本没有读取有效输入，已转原生材料解析，未完成包内脚本检查。"
+            )
+            record["attempted"] = entry
+            continue
         if (
             rc
             or raw.get("failed")
@@ -637,6 +649,8 @@ async def screen(j, cfg, a, folder):
             record["notes"] = extra + "\n" + summary + "\n" + record["notes"]
         elif spec["refs"]:
             record["gap"] = "未进行模型规程阅读，只有脚本初筛"
+    if not primary and any(record.get("attempted") for record in records):
+        primary = (0, native.fallback(idx), native.VERSION)
     return primary, records
 
 
@@ -689,7 +703,9 @@ async def assess(j, cfg, files, report):
     evidence = {
         r["unit"]: r
         for r in report["coverage"]["items"]
-        if r["answer"] and not r["receipt"].get("pending") and not r["receipt"].get("blank")
+        if r["answer"]
+        and not r["receipt"].get("pending")
+        and not r["receipt"].get("blank")
         and r["kind"]
         in (
             "原文",
@@ -840,7 +856,8 @@ async def finalize(j, cfg, report, full):
             + dump(agent.outline(index))[:1200]
             + "\n最终复核意见（优先）："
             + report["interpretation"][-4000:]
-            + "\n已知覆盖限制："+dump(report["warnings"])[:1400]
+            + "\n已知覆盖限制："
+            + dump(report["warnings"])[:1400]
             + "\n规则登记："
             + table
         )

@@ -248,7 +248,7 @@
                 <div v-else class="hero">
                   <img src="/assets/mark.svg" class="logo" alt="" />
                   <h1>想核查什么？</h1>
-                  <p class="muted sm">PDF、CSV、TSV、XLSX　最多 10 份，共 50 MB</p>
+                  <p class="muted sm">PDF、Excel、CSV、TSV、PPT、PPTX、DOCX　最多 10 份，共 50 MB</p>
                   <button class="outline" @click="$refs.file.click()">
                     <ic n="FileUp"></ic>选择论文或数据
                   </button>
@@ -293,7 +293,7 @@
                     ref="file"
                     style="display: none"
                     multiple
-                    accept=".pdf,.csv,.tsv,.xlsx"
+                    accept=".pdf,.csv,.tsv,.xlsx,.xls,.ppt,.pptx,.docx"
                     @change="add($event.target.files);$event.target.value=''"
                   />
                   <div v-if="run?.state==='paused'" class="row wrap"><button class="main mini" :disabled="busy" @click="action('resume')">继续审查</button><small>保留已有记录，只执行剩余检查</small></div>
@@ -351,7 +351,9 @@
                     {{run.skill}} · V{{run.rev}}
                     <p>{{run.model}} · 配置 {{run.model_id?.slice(0,8)}}</p>
                     <div class="receiptBox" v-for="v in [usage(run.traces)]">
-                      <b>收到 {{v.good}} 次模型响应 · {{v.failed}} 次失败</b>
+                      <b>收到 {{v.good}} 次模型响应 · {{v.failed}} 次接口失败</b>
+                      <p v-if="v.invalid">其中 {{v.invalid}} 次内容校验未通过，已计入响应数。</p>
+                      <p v-if="v.reused||v.held">复用 {{v.reused}} 次 · 阻止重发 {{v.held}} 次</p>
                       <p>返回 {{v.models||'暂无型号回执'}}</p>
                       <p v-if="v.metered">输入 {{v.input}} / 输出 {{v.output}} tokens</p>
                       <p v-else>暂无完整用量回执</p>
@@ -369,7 +371,7 @@
               </div>
               <div class="row actions" v-if="report">
               <button class="outline mini" v-if="run.submission&&pdfs.length&&!run.grants?.pdf" @click="grantExtra(false)">补充授权原文</button>
-              <button class="outline mini" v-if="run.submission&&run.files.length>pdfs.length&&!run.grants?.data" @click="grantExtra(true)">授权数据</button>
+              <button class="outline mini" v-if="run.submission&&run.files.length>pdfs.length&&!run.grants?.data" @click="grantExtra(true)">授权非 PDF 附件</button>
                 <button class="outline" @click="download(report)"><ic n="Download"></ic>下载</button>
                 <button
                   v-if="!run.submission&&ws.recipients?.length"
@@ -435,7 +437,7 @@
                     ><span>{{opened.name}} · {{opened.state}}</span
                     ><button @click="download(opened.report)"><ic n="Download"></ic>下载</button>
                   </div>
-                  <div class="row wrap"><a class="outline mini" v-for="f in opened.files" :href="'/v1/papers/'+opened.job+'/'+f.alias+'?submission='+opened.id" download>{{f.alias}}</a><small v-if="!pdfs.length">本次未授权论文原文</small></div>
+                  <div class="row wrap"><a class="outline mini" v-for="f in opened.files" :href="'/v1/papers/'+opened.job+'/'+f.alias+'?submission='+opened.id" download>{{f.alias}}</a><small v-if="!pdfs.length">本次没有共享 PDF 原文</small></div>
                   <div class="review">
                     <div><audit-report :r="opened.report"></audit-report></div>
                     <div class="spaced">
@@ -566,6 +568,7 @@
                     <button class="outline" :disabled="busy" @click="$refs.skillFiles.click()"><ic n="FileUp"></ic>载入 Skill</button>
                   </template>
                   <button class="main" :disabled="busy" @click="editProfile()"><ic n="Plus"></ic>{{isModel?'新增 API':'新增 Skill'}}</button></div>
+                  <div class="receiptBox" v-if="!isModel"><b>原生材料解析</b> · 系统内置 · 自动启用<p>支持 PDF、Excel、PPT、PPTX、DOCX、CSV 和 TSV。审查 Skill 无法读取的文件由系统补充解析，所有可读材料一起核对。</p></div>
                   <small v-if="!isModel">支持 ZIP、Markdown、TXT、JSON。每个 SKILL.md 所在目录为一个 Skill。上传前请移除密钥等私密文件。</small>
                   <div class="profileLine" :inert="busy" v-for="p in isModel?models:skills" :key="p.id">
                     <div class="row wrap">
@@ -684,7 +687,7 @@
                 提交报告包含摘录、数值和模型建议。私人对话与个人批注不会提交。管理员查看后无法撤回。
               </p>
               <label v-if="pdfs.length"><input type="checkbox" v-model="sharePdf" @change="preview(recipient)">允许管理员阅读、批注与下载本轮论文原文</label>
-<label v-if="run.files.length>pdfs.length"><input type="checkbox" v-model="shareData" @change="preview(recipient)">同时提供原始数据文件</label>
+<label v-if="run.files.length>pdfs.length"><input type="checkbox" v-model="shareData" @change="preview(recipient)">同时提供非 PDF 附件（数据、文档及演示文稿）</label>
 <details v-if="snap">
                 <summary>预览完整报告</summary>
                 <audit-report :r="snap.report"></audit-report>
@@ -867,6 +870,9 @@
           ><small>{{r.partial?'部分完成':'本轮结束'}} {{r.revision?' · V'+r.revision:''}}</small>
         </div>
         <small>{{r.review_mode||'历史报告'}} · {{r.requested||r.model}}<template v-if="r.returned"> · 响应 {{r.returned}}</template></small>
+<details v-if="r.reader" class="receiptBox"><summary>原生材料解析 · {{r.reader.files.length}} 份文件</summary>
+<p v-for="f in r.reader.files">{{f.file}} · {{f.parts}} 页或块 · {{f.fallback?'原生补充读取':'已建立全文索引'}}</p>
+<p v-for="f in r.reader.missing">{{f}} · 无正文，需人工核对</p></details>
 <section class="receiptBox" v-if="r.packages?.length">
 <div v-for="p in r.packages"><b>{{p.name}}</b> · {{p.version.slice(0,10)}}<p>{{p.executed?'已执行 '+p.tool+'.py':'未执行脚本'}} · 已读参考资料 {{p.refs.length}} 份</p><details v-if="p.prediction"><summary>初读预测与规程</summary><p v-for="f in p.refs">{{f}}</p><p class="pre">{{p.prediction}}</p></details></div>
 <div v-if="r.rules?.length"><p>规则登记 {{r.rules.length}} 项</p><div class="row wrap"><span class="tag" v-for="s in ['已核验','部分核验','未执行','不适用']">{{s}} {{r.rules.filter(x=>x.state===s).length}}</span></div>
@@ -877,9 +883,10 @@
 <section class="coverage" v-if="r.coverage">
 <div class="between"><h3>核读 {{r.coverage.read}} / {{r.coverage.total}} 页或数据块</h3><button class="outline mini" @click="$root.writeReport(r)">导出完整报告</button></div>
 <p v-if="r.coverage.windows" class="sm">全篇联读 {{r.coverage.windows}} 组 · 空白 {{r.coverage.blank}} · 待复核 {{r.coverage.pending}}</p>
-<small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份阅读任务回执</small>
+<small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份核读与分析回执</small>
 <p class="sm">文献仅本地核对。图片检查图注、可读文字和位图特征，未做像素语义判读。</p>
 <details open class="item"><summary>综合结论</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
+<details class="item" v-if="r.coverage.blank||r.coverage.pending"><summary>空白和待复核位置</summary><p v-for="p in r.coverage.pages.filter(p=>!p.ok)">{{p.file}} · 第 {{p.page}} 页或块 · {{p.blank?'空白或仅页码，已排除':'未取得完整证据，需人工复核'}}</p></details>
 <h3>逐项记录</h3><p class="sm muted">各阶段记录保留初步推测。请优先查看回查与综合结论。</p>
 <details class="item" v-for="g in r.coverage.groups.filter(x=>!['汇总','交叉'].includes(x.kind)).sort((a,b)=>Number(b.kind==='回查')-Number(a.kind==='回查'))">
 <summary>{{g.kind}} · {{g.done}} / {{g.total}} {{g.kind==='原文'?'原文定位':(['复算','核算','位图','文献'].includes(g.kind)?'本地检查':'模型核读')}}</summary>

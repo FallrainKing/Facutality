@@ -136,7 +136,7 @@ def bibliography(pages):
         dois = re.findall(r"10\.\d{4,9}/[^\s]+", clean, re.I)
         if not dois:
             notes.append("未提取 DOI")
-        for d in set(x.rstrip(".,;").lower() for x in dois):
+        for d in sorted(set(x.rstrip(".,;").lower() for x in dois)):
             notes.append("DOI " + d)
             if d in seen:
                 notes.append("与 [%s] DOI 重复" % seen[d])
@@ -224,6 +224,23 @@ def inventory(idx):
                 )
             )
 
+        if file.endswith((".pptx", ".ppt", ".docx")):
+            for first in range(0, len(pages), 8):
+                section = pages[first : first + 8]
+                label = section[0]["section"]
+                ids = [p["page"] for p in section]
+                add(
+                    "章节",
+                    f"{label} {ids[0]}–{ids[-1]}",
+                    ids,
+                    "核对主张与数值在各段的变化，注意隐藏内容和备注。",
+                )
+                for p in section:
+                    if not p["text"].strip():
+                        warnings.append(
+                            f"{file} {label} {p['page']} 未获得文本，需人工复核。"
+                        )
+            continue
         if not file.endswith(".pdf"):
             for p in pages:
                 add(

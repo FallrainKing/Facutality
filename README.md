@@ -4,10 +4,18 @@ Facutality helps researchers check papers against the evidence they report. Ask 
 
 ## Review a paper
 
-1. **Start a session.** Send a message for a private conversation, or upload a PDF and any supporting CSV, TSV, or XLSX files. Each round accepts up to 10 files totaling 50 MB.
+1. **Start a session.** Send a message for a private conversation, or upload PDF, DOCX, PPTX, PPT, XLSX, XLS, CSV or TSV files. Each round accepts up to 10 files totaling 50 MB.
 2. **Choose the scope.** With a model connection and a comprehensive Skill, sending files without instructions starts full review automatically. Include instructions to preview and adjust the plan first. Choose Quick for a targeted check. Offline calculation and specialized Skills retain their own scope.
 3. **Inspect the evidence.** Open a finding in the PDF reader, compare reported values with recalculations, and ask follow-up questions in the same session.
 4. **Export or share.** Download a Markdown report or a JSON record with review receipts. Preview the report and choose which original files to share before submitting it.
+
+### Whole-document review and recovery
+
+The bundled `native-reader` Skill builds an offline index before the selected review runs. It supplies content when a package lacks a compatible reader. The report distinguishes native extraction from successful script checks. PowerPoint support includes slide text, tables, notes and available chart caches. Legacy binary presentations use text-record groups, which can contain hidden or older material. XLSX formulas and available cached values are kept separately. No Office macros or formulas are executed. Scanned pages and embedded visuals may need manual review.
+
+The runner combines source text and attachments for comparison across sections, tables and experiments. Longer inputs use bounded windows and a shared synthesis. Locations and quotations stay attached to source ranges. Blank PDF pages are excluded only after checking the render. Unmatched quotations remain visible as evidence gaps. Citations are checked locally.
+
+For a paused run, use **Continue review** or type `继续`. Progress and successful replies are stored per job. An uncertain in-flight call is not silently repeated. A rejected HTTP 429 can be retried on manual continuation, at most three attempts in total. New work, explicit re-reviews and regenerating reports can still incur usage. On upgrade, install the locked dependencies and run `python -m app.db` before restarting the services.
 
 ### Choose a model and review skills
 

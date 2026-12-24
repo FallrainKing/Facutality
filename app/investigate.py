@@ -31,10 +31,12 @@ def pages(j):
 async def index(j, args):
     folder = DATA / "runs" / j
     original = pages(j)
-    if original and all("blank" in p for f,ps in original.items() if f.endswith(".pdf") for p in ps):
+    if original and all(
+        "blank" in p for f, ps in original.items() if f.endswith(".pdf") for p in ps
+    ):
         return original
     (folder / "index").mkdir(exist_ok=True)
-    target=folder / ("verify-index" if original else "index")
+    target = folder / ("verify-index" if original else "index")
     target.mkdir(exist_ok=True)
     args[args.index(str(folder / "out"))] = str(target)
     args = args[: args.index("scripts/audit.py")] + ["/extract.py"]
@@ -52,13 +54,17 @@ async def index(j, args):
             await proc.wait()
     if original:
         # Existing jobs keep their exact character ranges and hashes.
-        path=target / "pages.json"
-        if path.is_file() and not path.is_symlink() and path.stat().st_size<48000000:
-            fresh=json.loads(path.read_text())
-            for f,ps in original.items():
-                for old,new in zip(ps,fresh.get(f,[])):
-                    if f.endswith(".pdf") and old["page"]==new["page"] and old["text"]==new["text"]:
-                        old["blank"]=new.get("blank",False)
+        path = target / "pages.json"
+        if path.is_file() and not path.is_symlink() and path.stat().st_size < 48000000:
+            fresh = json.loads(path.read_text())
+            for f, ps in original.items():
+                for old, new in zip(ps, fresh.get(f, [])):
+                    if (
+                        f.endswith(".pdf")
+                        and old["page"] == new["page"]
+                        and old["text"] == new["text"]
+                    ):
+                        old["blank"] = new.get("blank", False)
         return original
     info = pages(j)
     trace(
@@ -154,6 +160,46 @@ def anchor(report, raw, index):
             f["anchors"].append(a)
 
 
+def reserve(j, fingerprint, stage):
+    # Single owner per job. A crash leaves "sending", which must not be resent.
+    with db(True) as c:
+        job = one(c, "select kind,state from jobs where id=?", j)
+        if not job or job["state"] == "cancelled":
+            raise asyncio.CancelledError()
+        if job["kind"] != "audit":
+            return None
+        prev = one(
+            c,
+            "select * from request_cache where job=? and fingerprint=?",
+            j,
+            fingerprint,
+        )
+        if prev:
+            if prev["response"]:
+                return json.loads(prev["response"])
+            if prev["outcome"] in ("identity", "usage"):
+                raise GatewayError(
+                    prev["outcome"], "严格校验失败，需要修正模型配置后另起一轮。"
+                )
+            if prev["outcome"] != "http_429" or prev["attempts"] >= 3:
+                raise GatewayError(
+                    "held", "请求已发出且结果不明或已达上限，未再次发送。"
+                )
+        c.execute(
+            "insert into request_cache values(?,?,?,'sending',NULL,1) on conflict(job,fingerprint) do update set attempts=attempts+1,outcome='sending'",
+            (j, fingerprint, stage),
+        )
+    return None
+
+
+def settle(j, fingerprint, outcome, response=None):
+    with db(True) as c:
+        c.execute(
+            "update request_cache set outcome=?,response=? where job=? and fingerprint=?",
+            (outcome, dump(response) if response else None, j, fingerprint),
+        )
+
+
 async def call(j, cfg, stage, prompt, limit=None):
     start = time.monotonic()
     budget = min(
@@ -171,6 +217,21 @@ async def call(j, cfg, stage, prompt, limit=None):
         chars=len(prompt),
         budget=budget,
     )
+    fingerprint = hashstr(
+        dump(
+            [
+                cfg.get("model_id"),
+                cfg["model"],
+                cfg["protocol"],
+                budget,
+                base["prompt_hash"],
+            ]
+        )
+    )
+    cached = reserve(j, fingerprint, stage)
+    if cached:
+        trace(j, stage + " · 复用同一任务回执", cached=True)
+        return cached
     try:
         if budget < 128:
             raise GatewayError(
@@ -200,6 +261,7 @@ async def call(j, cfg, stage, prompt, limit=None):
             error.meta = meta
             raise error
     except GatewayError as e:
+        settle(j, fingerprint, e.code)
         trace(
             j,
             stage + " · 失败",
@@ -208,6 +270,7 @@ async def call(j, cfg, stage, prompt, limit=None):
             ms=round((time.monotonic() - start) * 1000),
         )
         raise
+    settle(j, fingerprint, "done", result)
     trace(
         j,
         stage + " · 完成",

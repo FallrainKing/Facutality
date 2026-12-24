@@ -186,6 +186,9 @@ def test_strict_model(monkeypatch, option, code):
 
     rows = []
     monkeypatch.setattr(investigate, "complete", answer)
+    # Isolate the gateway schema from persistence. Cache behavior has its own DB test.
+    monkeypatch.setattr(investigate, "reserve", lambda *args: None)
+    monkeypatch.setattr(investigate, "settle", lambda *args: None)
     monkeypatch.setattr(investigate, "trace", lambda j, s, **v: rows.append(v))
     cfg = dict(model="selected", limit=4096, protocol="chat")
     with pytest.raises(GatewayError) as exc:
