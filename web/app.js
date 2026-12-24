@@ -94,6 +94,7 @@ const app = createApp({
     section: "模型库",
     testing: false,
     testNote: "",
+    doctorLog: {},
     edit: {},
     tick: 0,
     serial: 0,
@@ -170,8 +171,8 @@ const app = createApp({
     },
     modelTitle() {
       return (
-        this.selectedApi.name ||
-        this.selectedApi.display ||
+        (this.selectedApi.name && this.selectedApi.name+" · "+this.selectedApi.id.slice(0,6)) ||
+        (this.selectedApi.display && this.selectedApi.display+" · "+this.selectedApi.model_id?.slice(0,6)) ||
         this.selectedApi.model ||
         "API"
       );
@@ -609,6 +610,36 @@ const app = createApp({
       await this.loadRuns();
       this.hint("已补充授权");
     },
+    usage(rows = []) {
+      const good = rows.filter(e => e.reply_chars), metered = good.filter(e => e.input_tokens != null && e.output_tokens != null);
+      const total = k => metered.reduce((n,e) => n+e[k],0).toLocaleString();
+      return { good:good.length, metered:metered.length, input: total('input_tokens'), output: total('output_tokens'),
+        models:[...new Set(good.map(x=>x.returned||"未报告型号"))].join(" / "),
+        failed: rows.filter(x=>x.call_id&&x.error).length };
+    },
+    async doctor(p) {
+      this.testing = true;
+      this.doctorLog[p.id] = "正在隔离环境中检查依赖与内置样例…";
+      try {
+        const path="library/enable/"+p.id;
+        if (p.runtime.enabled) {
+          await this.api(path, {});
+          this.doctorLog[p.id]="已停用，已入队任务仍使用原快照";
+        } else {
+          const {id}=await this.api("library/doctor/"+p.id,{});
+          let row;
+          do {
+            await sleep(1000);
+            row=await this.api("runs/"+id);
+          } while(!terminal(row.state));
+          if(!row.result) throw Error(row.note);
+          await this.api(path+"?test="+id,{});
+          this.doctorLog[p.id]="环境检查及自测通过 · "+row.result.version.slice(0,12)+"\n"+row.result.logs[0].slice(0,440);
+        }
+        await this.library();
+      } catch(e) { this.doctorLog[p.id]=e.message; }
+      finally {this.testing=false;}
+    },
     async connection(mid = this.modelId) {
       this.testing = true;
       this.testNote = "正在验证模型连接…";
@@ -628,14 +659,15 @@ const app = createApp({
           await this.library();
           this.lastProbe = mid;
           this.testNote =
-            "已连接 · 请求 " +
+            "随机回显通过 · 配置 "+mid.slice(0,8)+" · 请求 " +
             z.requested +
             " / 返回 " +
             (z.returned || "未提供模型 ID") +
             " · " +
             info.ms +
             " ms\n" +
-            z.reply;
+            (z.identity||"型号匹配")+" · 输入 "+(z.input_tokens??"未提供")+" / 输出 "+(z.output_tokens??"未提供")+" tokens · HTTP "+z.http+
+            "\n上游 ID "+(z.request_id||z.response_id||"未提供");
           return true;
         }
         this.testNote = "尚未收到结果，请稍后刷新";
@@ -1252,7 +1284,14 @@ const app = createApp({
           no_thinking: false,
           limit: 8192,
         });
-      if (this.isModel) this.edit.spec.timeout ??= 210;
+      if (this.isModel) {
+        const m=this.edit.spec;
+        m.timeout ??= 210;
+        m.parallel ??= 4;
+        m.chunk_bytes ??= 21000;
+        m.unit_limit ??= 2200;
+        m.temperature ??= null;
+      }
       else {
         this.edit.spec.rounds ??= 3;
         this.edit.spec.disabled_tools ??= [];
@@ -1266,6 +1305,10 @@ const app = createApp({
       this.spec.token_field = "max_tokens";
     },
     async saveProfile() {
+      if(this.isModel){
+        if(this.spec.temperature==="") this.spec.temperature=null;
+        if(this.spec.limit>=this.spec.context) return this.hint("输出上限必须小于上下文，请为输入留出空间");
+      }
       if (this.editingDefault) {
         if (this.isModel) this.skillId = this.ws.skill_ids[0];
         else this.modelId = this.ws.model_id;
@@ -1287,7 +1330,7 @@ const app = createApp({
         await this.refresh();
         this.hint("已保存，可在对话框选择");
       });
-      if (this.createAndUse) await this.applySelection();
+      if (this.createAndUse) {await this.applySelection(); if(this.activePair) this.clearChoice();}
     },
     async member(m, role, disabled) {
       try {

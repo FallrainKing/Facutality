@@ -142,6 +142,9 @@ def text_json(data, protocol):
 
 def metadata(data, meta):
     msg = data.get("message") or data.get("response") or data
+    rid = msg.get("id")
+    if isinstance(rid, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,160}", rid):
+        meta["response_id"] = rid
     model = msg.get("model")
     if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,150}", model):
         meta["returned"] = model
@@ -151,6 +154,8 @@ def metadata(data, meta):
             "completion_tokens",
             "input_tokens",
             "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
         ):
             meta[
                 {
@@ -170,7 +175,7 @@ async def parse(resp, protocol, meta=None):
     finish = False
     async for line in resp.aiter_lines():
         n += len(line)
-        if n > 1000000:
+        if n > 32 * 1024 * 1024:
             raise GatewayError("size", "模型响应超出上限。")
         if not line.strip():
             continue
@@ -215,8 +220,7 @@ async def parse(resp, protocol, meta=None):
                     chunks.append(value)
                 if reason == "stop":
                     finish = True
-            if finish:
-                break
+            # Usage-only chunks follow finish_reason on OpenAI-compatible streams.
     if not stream:
         body = json.loads("\n".join(chunks))
         metadata(body, meta)
@@ -257,6 +261,10 @@ async def complete(cfg, prompt, transport=None):
         "stream": cfg["stream"],
         "max_tokens": cfg["limit"],
     }
+    if cfg.get("include_usage") and cfg["stream"] and cfg["protocol"] == "chat":
+        payload["stream_options"] = {"include_usage": True}
+    if cfg.get("temperature") is not None:
+        payload["temperature"] = cfg["temperature"]
     if cfg.get("no_thinking") and cfg["protocol"] == "chat":
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     if cfg.get("token_field") == "max_completion_tokens" and cfg["protocol"] == "chat":
@@ -304,8 +312,26 @@ async def complete(cfg, prompt, transport=None):
                             f"HTTP {code} · "
                             + hints.get(code, "服务商响应异常或发生重定向。"),
                         )
-                    meta = {}
-                    text, stream = await parse(resp, cfg["protocol"], meta)
+                    meta = {"http": code}
+                    for header in (
+                        "x-request-id",
+                        "request-id",
+                        "x-ds-trace-id",
+                        "x-trace-id",
+                    ):
+                        ident = resp.headers.get(header, "")
+                        if re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}", ident):
+                            meta["request_id"] = ident
+                            break
+                    try:
+                        text, stream = await parse(resp, cfg["protocol"], meta)
+                    except GatewayError as exc:
+                        exc.meta = meta
+                        raise
+                    if token:
+                        for k, v in list(meta.items()):
+                            if isinstance(v, str) and token in v:
+                                del meta[k]
                     return {
                         "text": (text.replace(token, "[已隐藏]") if token else text),
                         "stream": stream,

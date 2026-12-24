@@ -2041,3 +2041,21 @@ details,
   padding: 12px 0 0;
   background: white;
 }
+
+.receiptBox {
+  margin: 12px 0;
+  padding: 14px 16px;
+  border: 1px solid #dce1e8;
+  border-radius: 12px;
+  background: #f8f9fb;
+  color: #343c48;
+  font-size: 13px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.receiptBox p, .call-log .mono { margin: 4px 0; overflow-wrap:anywhere }
+.receiptBox details { margin: 7px 0 }
+.receiptBox summary { cursor: pointer; font-weight: 550 }
+.receiptBox .tag { white-space: nowrap; background:#fff; border:1px solid #dee3ea }
+.warnText { color: #a34b0e }
+.artLink { display:inline-block; color:#174674; text-underline-offset:3px; font-weight:550 }

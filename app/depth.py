@@ -163,7 +163,10 @@ async def run(job, cfg, a, report, idx):
     )
     if not any(not f.endswith(".pdf") for f in idx):
         root += "未提供独立原始数据。"
-    budget = min(21000, cfg.get("context", 32768) - len(root.encode()) - 4200)
+    budget = min(
+        cfg.get("chunk_bytes", 21000),
+        cfg.get("context", 32768) - len(root.encode()) - 4200,
+    )
     if budget < 1500:
         raise GatewayError("context", "全文模式需要更大的模型上下文，请调整配置。")
     with db(True) as c:
@@ -251,7 +254,11 @@ async def run(job, cfg, a, report, idx):
         for attempt in range(3):
             try:
                 res = await agent.call(
-                    j, cfg, label, prompt, None if kind == "汇总" else 2200
+                    j,
+                    cfg,
+                    label,
+                    prompt,
+                    None if kind == "汇总" else cfg.get("unit_limit", 2200),
                 )
             except GatewayError as e:
                 return e.code
@@ -299,7 +306,8 @@ async def run(job, cfg, a, report, idx):
                 ],
             )
         todo = [x for x in batch if not x[0]["answer"]]
-        for i in range(0, len(todo), 4):
+        parallel = cfg.get("parallel", 4)
+        for i in range(0, len(todo), parallel):
             with db() as c:
                 if (
                     one(c, "select state from jobs where id=?", j)["state"]
@@ -311,7 +319,9 @@ async def run(job, cfg, a, report, idx):
                 ).get("pause"):
                     pause("已保存阅读进度")
                     return False
-            errors = await asyncio.gather(*(request(*t) for t in todo[i : i + 4]))
+            errors = await asyncio.gather(
+                *(request(*t) for t in todo[i : i + parallel])
+            )
             if any(errors):
                 pause(
                     "未通过校验或模型中断（"

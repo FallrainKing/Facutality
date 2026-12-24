@@ -235,12 +235,19 @@ def masked(cfg):
 
 class ModelSpec(Body):
     protocol: Literal["offline", "chat", "messages", "responses"]
-    timeout: int = Field(210, ge=10, le=600)
+    timeout: int = Field(210, ge=10, le=1800)
+    parallel: int = Field(4, ge=1, le=8)
+    chunk_bytes: int = Field(21000, ge=4096, le=128000)
+    unit_limit: int = Field(2200, ge=128, le=32000000)
+    temperature: float | None = Field(None, ge=0, le=1)
+    strict_model: bool = False
+    require_usage: bool = False
+    include_usage: bool = False
     url: str = Field(max_length=500)
     auth: Literal["bearer", "api_key"]
     model: str = Field(max_length=150)
-    limit: int = Field(ge=128, le=131072)
-    context: int = Field(32768, ge=2048, le=4000000)
+    limit: int = Field(ge=128, le=32000000)
+    context: int = Field(32768, ge=2048, le=32000000)
     token_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
     stream: bool
     no_thinking: bool = False
@@ -547,21 +554,34 @@ def reports(sid: str, u=Depends(identity)):
             r["result"] = json.loads(r["result"]) if r["state"] == "done" else None
             if r["kind"] == "message":
                 cfg = frozen(c, r["id"])[1]
-                messages.append({
-                    "id": r["id"], "question": cfg["message"], "state": r["state"],
-                    "result": r["result"], "note": r["note"],
-                    "traces": traces(c, r["id"]), **labels(cfg),
-                })
+                messages.append(
+                    {
+                        "id": r["id"],
+                        "question": cfg["message"],
+                        "state": r["state"],
+                        "result": r["result"],
+                        "note": r["note"],
+                        "traces": traces(c, r["id"]),
+                        **labels(cfg),
+                    }
+                )
                 continue
             r["files"] = json.loads(r["files"])
             r.update(details(c, r["id"]))
             reviews.append(r)
         if messages:
             # One private conversation alongside the review rounds, never a report.
-            reviews.insert(0, dict(
-                id=messages[0]["id"], kind="dialog", files=[], messages=messages,
-                state=messages[-1]["state"], model=messages[-1]["model"],
-            ))
+            reviews.insert(
+                0,
+                dict(
+                    id=messages[0]["id"],
+                    kind="dialog",
+                    files=[],
+                    messages=messages,
+                    state=messages[-1]["state"],
+                    model=messages[-1]["model"],
+                ),
+            )
         return reviews
 
 
@@ -581,7 +601,9 @@ async def upload(
     req: Request,
     files: list[UploadFile] = File(...),
     goal: str = Form("", max_length=1200),
-    consent: bool | None = Form(None),  # Legacy quick reviews may explicitly withhold excerpts.
+    consent: bool | None = Form(
+        None
+    ),  # Legacy quick reviews may explicitly withhold excerpts.
     model_id: str = Form("", max_length=64),
     skill_ids: list[str] = Form([]),
     mode: Literal["full", "quick"] | None = Form(None),
@@ -668,9 +690,17 @@ async def upload(
                 409,
             )
             cfg = chosen(c, u, cfg, model_id, skill_ids)
-            supports_full = cfg["protocol"] != "offline" and cfg.get("scope", "all") == "all"
-            full = (supports_full and consent is not False) if mode is None else mode == "full"
-            require(not full or supports_full, "全文审查需要综合审查 Skill 和模型连接", 422)
+            supports_full = (
+                cfg["protocol"] != "offline" and cfg.get("scope", "all") == "all"
+            )
+            full = (
+                (supports_full and consent is not False)
+                if mode is None
+                else mode == "full"
+            )
+            require(
+                not full or supports_full, "全文审查需要综合审查 Skill 和模型连接", 422
+            )
             job(
                 c,
                 u["id"],
@@ -711,7 +741,7 @@ def own(c, j, u):
     return require(
         one(
             c,
-            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (session IS NULL OR session NOT IN (SELECT id FROM removed_sessions)) AND (kind NOT IN ('question','test','probe') OR ?='admin')",
+            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (session IS NULL OR session NOT IN (SELECT id FROM removed_sessions)) AND (kind NOT IN ('question','test','probe','doctor') OR ?='admin')",
             j,
             u["id"],
             u["role"],
@@ -1092,6 +1122,35 @@ def library(u=Depends(admin)):
             cfg = json.loads(row.pop("payload"))
             row["has_key"] = bool(cfg.pop("key", ""))
             row["spec"] = cfg
+            if row["kind"] == "model":
+                row["usage"] = many(
+                    c,
+                    """
+                    select j.kind, count(distinct j.id) jobs,count(*) calls,
+                    sum(json_extract(t.payload,'$.input_tokens')) input_tokens,
+                    sum(json_extract(t.payload,'$.output_tokens')) output_tokens,
+                    max(t.ts) last from traces t join jobs j on j.id=t.job
+                    join users u on j.owner=u.id where u.course=? and
+                    json_extract(j.config,'$.model_id')=? and json_extract(t.payload,'$.reply_chars')>0
+                    group by j.kind""",
+                    u["course"],
+                    row["id"],
+                )
+            elif row["attachments"]:
+                from .runtime import info
+
+                paths = [
+                    x["path"]
+                    for x in many(
+                        c, "select path from skill_files where profile=?", row["id"]
+                    )
+                ]
+                row["runtime"] = info(paths) | dict(
+                    paths=paths,
+                    enabled=bool(
+                        one(c, "select 1 from enabled_tools where profile=?", row["id"])
+                    ),
+                )
         t["members"] = many(
             c,
             """SELECT u.id,u.name,u.role,u.id IN (SELECT user FROM disabled) AS disabled,m.created,m.last_login,
@@ -1301,6 +1360,11 @@ def details(c, j):
             "SELECT pdf,data FROM access_files f JOIN submissions s ON s.id=f.submission WHERE s.job=?",
             j,
         ),
+        artifacts=many(
+            c,
+            "select name,length(data) bytes,digest from artifacts where job=? order by name",
+            j,
+        ),
         traces=traces(c, j),
         messages=turns,
         events=many(c, "SELECT status,note,ts FROM events WHERE job=? ORDER BY seq", j),
@@ -1467,6 +1531,71 @@ def traces(c, j):
             c, "SELECT ts,stage,payload FROM traces WHERE job=? ORDER BY id", j
         )
     ]
+
+
+@app.post("/v1/library/doctor/{pid}", status_code=202)
+def check_environment(pid: str, u=Depends(admin)):
+    with db(True) as c:
+        getprofile(c, u, pid, "skill")
+        require(
+            one(c, "select 1 from skill_files where profile=?", pid),
+            "此 Skill 无附件",
+            422,
+        )
+        return {"id": job(c, u["id"], "doctor", dict(skill_id=pid), 0)}
+
+
+@app.post("/v1/library/enable/{pid}")
+def enable_tools(pid: str, u=Depends(admin), test: str = ""):
+    with db(True) as c:
+        getprofile(c, u, pid, "skill")
+        if test:
+            row = require(
+                one(
+                    c,
+                    """select p.version from job_packages p join jobs j on j.id=p.job
+              where p.profile=? and j.id=? and j.owner=? and j.kind='doctor' and j.state='done'""",
+                    pid,
+                    test,
+                    u["id"],
+                ),
+                "需要此版本成功的沙箱自检",
+                409,
+            )
+            c.execute(
+                "insert or replace into enabled_tools values(?,?)",
+                (pid, row["version"]),
+            )
+        else:
+            c.execute("delete from enabled_tools where profile=?", (pid,))
+        c.execute(
+            "insert into actions values(?,?,?,?)",
+            (u["id"], u["id"], ("启用" if test else "禁用") + "脚本 " + pid[:8], now()),
+        )
+        return {"enabled": bool(test)}
+
+
+@app.get("/v1/runs/{j}/artifacts")
+def download_artifacts(j: str, u=Depends(identity)):
+    import io, zipfile
+
+    buf = io.BytesIO()
+    with db() as c:
+        row = own(c, j, u)
+        require(row["kind"] == "audit" and row["state"] == "done", "审查尚未完成", 409)
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in c.execute(
+                "select name,data from artifacts where job=?", (j,)
+            ):
+                z.writestr(name, data)
+    return Response(
+        buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="review-' + j[:8] + '.zip"',
+            "Cache-Control": "private,no-store",
+        },
+    )
 
 
 @app.post("/v1/library/probe/{mid}", status_code=202)
@@ -1790,9 +1919,10 @@ def chosen(c, u, base, mid, ids):
     cfg = base.copy()
     if mid:
         name, spec = read(mid, "model")
-        cfg.update(
-            {k: v for k, v in spec.items() if k in ModelSpec.model_fields or k == "key"}
-        )
+        # Do not inherit protocol, sampling, or verification options from the default.
+        for key in ModelSpec.model_fields:
+            cfg.pop(key, None)
+        cfg.update({k: v for k, v in spec.items() if k in ModelSpec.model_fields})
         cfg.update(model_id=mid, model_name=name, key=spec.get("key", ""))
     if ids:
         pairs = [read(i, "skill") for i in ids]

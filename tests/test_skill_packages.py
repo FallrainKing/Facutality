@@ -164,14 +164,92 @@ def test_invalid_zip(clients):
 
 def test_nested_skill_is_independent(clients):
     admin, _ = clients
-    data = archive({
-        "./": "",
-        "./SKILL.md": "parent",
-        "./scripts/parent.py": "# parent",
-        "./child/SKILL.md": "child",
-        "./child/scripts/child.py": "# child",
-    })
+    data = archive(
+        {
+            "./": "",
+            "./SKILL.md": "parent",
+            "./scripts/parent.py": "# parent",
+            "./child/SKILL.md": "child",
+            "./child/scripts/child.py": "# child",
+        }
+    )
     preview = upload(admin, data).json()["items"]
     files = {p["spec"]["prompt"]: p["attachments"] for p in preview}
     assert files == {"parent": ["scripts/parent.py"], "child": ["scripts/child.py"]}
-    assert upload(admin, archive({"SKILL.md": "a", "file": "b", "file/x": "x"})).status_code == 422
+    assert (
+        upload(
+            admin, archive({"SKILL.md": "a", "file": "b", "file/x": "x"})
+        ).status_code
+        == 422
+    )
+
+
+def test_execution_isolation_and_freeze(clients):
+    import asyncio
+    from app import runtime
+    from app.db import event, dump
+
+    admin, member = clients
+    script = """import os,sys
+from pathlib import Path
+assert not Path('/input/01.pdf').exists()
+assert not Path('/var/fac.db').exists()
+assert 'FAC_DATA' not in os.environ
+assert not os.access('/skill',os.W_OK)
+assert sys.argv[1] in ('--doctor','--self-test')
+print('ok')
+"""
+    raw = archive({"SKILL.md": "test", "scripts/check.py": script})
+    pid = upload(admin, raw, ["test"]).json()["ids"][0]
+    doctor = "/v1/library/doctor/" + pid
+    enable = "/v1/library/enable/" + pid
+    assert member.post(doctor, json={}).status_code == 403
+    assert member.post(enable, json={}).status_code == 403
+    assert admin.post(enable + "?test=bad", json={}).status_code == 409
+    j = admin.post(doctor, json={}).json()["id"]
+    (pkg,) = runtime.packages(j)
+    assert not pkg["enabled"]
+    result = asyncio.run(runtime.doctor(j))
+    assert result["logs"] == ["ok\n", "ok\n"]
+    with db(True) as c:
+        event(c, j, "done", "ok")
+        c.execute("update jobs set result=? where id=?", (dump(result), j))
+    assert admin.post(enable + "?test=" + j, json={}).is_success
+    j2 = admin.post(doctor, json={}).json()["id"]
+    (pkg2,) = runtime.packages(j2)
+    assert pkg2["enabled"]
+    with db(True) as c:
+        event(c, j2, "cancelled", "end")
+    assert admin.delete("/v1/library/" + pid).is_success
+    assert runtime.files_for(pkg2)["scripts/check.py"] == script.encode()
+    assert member.get("/v1/runs/" + j + "/artifacts").status_code == 404
+
+
+def test_invalid_rule_and_untrusted_parameters():
+    from app.runtime import params, coverage_rows
+
+    with pytest.raises(ValueError):
+        params(
+            {"tool": "extract_pdf", "file": "../01.pdf", "pages": [1]},
+            {"01.pdf": [{}]},
+            {},
+        )
+    with pytest.raises(ValueError):
+        params({"tool": "setup_env"}, {}, {})
+    rows = coverage_rows(
+        [["N01", "mean"]], {"N01": ["已核验", "原文99", "unsupported"]}, {}
+    )
+    assert rows[0]["state"] == "未执行"
+
+
+def test_large_context_validation(clients):
+    admin, _ = clients
+    m = next(
+        r for r in admin.get("/v1/library").json()["profiles"] if r["kind"] == "model"
+    )
+    body = dict(name="budget", spec=m["spec"] | dict(context=1000000, limit=10000000))
+    assert admin.post("/v1/library", json=body).status_code == 422
+    body["spec"].update(limit=250000)
+    response = admin.post("/v1/library", json=body)
+    assert response.is_success
+    assert admin.delete("/v1/library/" + response.json()["id"]).is_success

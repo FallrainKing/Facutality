@@ -10,7 +10,7 @@ from collections import Counter
 
 from .db import many, COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
 from .gateway import GatewayError, complete
-from . import investigate as agent, inventory, depth
+from . import investigate as agent, inventory, depth, runtime
 
 FIXTURE = "method,A↑,B↑,C↑,D↑,avg\nBase,83.0,85.0,82.0,86.0,84.0\nTest,86.0,88.0,84.0,86.0,87.5\n"
 
@@ -101,8 +101,8 @@ def args_for(folder, cfg):
     return args + ["--out", "/output/report"]
 
 
-def normalize(raw, cfg, files):
-    if raw.get("skill") != "ai-gengtongxue":
+def normalize(raw, cfg, files, version=None):
+    if not version and raw.get("skill") != "ai-gengtongxue":
         raise Failed("无法识别审查结果")
     partial = bool(raw["failed"])
     warn = raw.get("warnings", [])[:]
@@ -179,7 +179,7 @@ def normalize(raw, cfg, files):
     return {
         "engine": raw["skill"],
         "version": raw["version"],
-        "commit": COMMIT,
+        "commit": version or COMMIT,
         "created": raw["created"],
         "scope": ("论文与原始数据" if data else "论文") if pdf else "原始数据",
         "files": [f["alias"] for f in files],
@@ -198,7 +198,7 @@ def normalize(raw, cfg, files):
     }
 
 
-async def audit(j, cfg):
+async def audit(j, cfg, plan=None):
     folder = DATA / "runs" / j["id"]
     files = json.loads(j["files"])
     if j["kind"] == "test":
@@ -206,37 +206,51 @@ async def audit(j, cfg):
         (folder / "in" / "01.csv").write_text(FIXTURE)
         files = [{"alias": "01.csv"}]
     (folder / "out").mkdir()
-    step(j["id"], "audit", "正在隔离环境中读取材料并运行 ai-gengtongxue")
-    proc = await asyncio.create_subprocess_exec(
-        *args_for(folder, cfg),
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    try:
+    step(j["id"], "audit", "执行本轮 Skill · " + cfg.get("skill_name", "内置复算"))
+    primary, records = await runtime.screen(j, cfg, plan, folder)
+    version = None
+    if primary:
+        rc, raw, version = primary
+        dest = folder / "out/report"
+        dest.mkdir()
+        (dest / "audit.json").write_text(dump(raw))
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            *args_for(folder, cfg),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
         try:
-            rc = await asyncio.wait_for(proc.wait(), 240)
-        except TimeoutError:
-            raise Failed("审查超时，请拆分文件或减少深度检查。")
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-    out = folder / "out" / "report" / "audit.json"
-    if (
-        rc not in (0, 2)
-        or not out.is_file()
-        or out.is_symlink()
-        or out.parent.is_symlink()
-        or out.stat().st_size > 32 * 1024 * 1024
-    ):
-        raise Failed("审查脚本未生成有效报告，请核对材料格式和资源限制。")
-    raw = json.loads(out.read_text())
-    report = normalize(raw, cfg, files)
+            try:
+                rc = await asyncio.wait_for(proc.wait(), 240)
+            except TimeoutError:
+                raise Failed("审查超时，请拆分文件或减少深度检查。")
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        out = folder / "out" / "report" / "audit.json"
+        if (
+            rc not in (0, 2)
+            or not out.is_file()
+            or out.is_symlink()
+            or out.parent.is_symlink()
+            or out.stat().st_size > 32 * 1024 * 1024
+        ):
+            raise Failed("审查脚本未生成有效报告，请核对材料格式和资源限制。")
+        raw = json.loads(out.read_text())
+    report = normalize(raw, cfg, files, version)
+    if records:
+        report["packages"] = records
+    for item in records:
+        if item.get("gap"):
+            report["warnings"].append(item["gap"])
+            report["partial"] = True
     if j["kind"] == "audit":
         agent.anchor(report, raw, agent.pages(j["id"]))
         agent.trace(
             j["id"],
-            "工具 · ai-gengtongxue",
+            "工具 · " + str(raw["skill"]),
             hits=len(report["findings"]),
             counts=report["counts"],
         )
@@ -452,7 +466,9 @@ def apply_basis(i, a, report):
 
 async def message(j, cfg):
     if cfg["protocol"] == "offline":
-        return {"text": "当前为离线复算。请上传材料进行复算，或切换到可对话的模型后提问。"}
+        return {
+            "text": "当前为离线复算。请上传材料进行复算，或切换到可对话的模型后提问。"
+        }
     step(j["id"], "model", "正在回答")
     with db() as c:
         history = many(
@@ -461,15 +477,18 @@ async def message(j, cfg):
                       substr(json_extract(result,'$.text'),1,800) answer
                FROM jobs WHERE session=? AND owner=? AND kind='message' AND state='done'
                ORDER BY rowid DESC LIMIT 4""",
-            j["session"], j["owner"],
+            j["session"],
+            j["owner"],
         )
     prompt = (
-        agent.GUARD
-        + "\n你是论文审查助手。直接回答用户的问题，可以分析用户粘贴的文本。"
+        agent.GUARD + "\n你是论文审查助手。直接回答用户的问题，可以分析用户粘贴的文本。"
         "当前对话未提供附件，不要假称已读论文或已完成核查。需要原文时说明需要哪些材料。"
-        "\n审查指令：" + cfg["prompt"]
-        + "\n前序对话：" + dump(list(reversed(history)))
-        + "\n用户消息：" + cfg["message"]
+        "\n审查指令："
+        + cfg["prompt"]
+        + "\n前序对话："
+        + dump(list(reversed(history)))
+        + "\n用户消息："
+        + cfg["message"]
     )
     reply = await agent.call(j["id"], cfg, "审查对话", prompt)
     return {"text": reply["text"]}
@@ -616,15 +635,23 @@ async def process(j):
     cfg = json.loads(j["config"])
     if j["kind"] == "message":
         return await message(j, cfg)
+    if j["kind"] == "doctor":
+        step(j["id"], "audit", "离线环境检查与脚本自测")
+        return await runtime.doctor(j["id"])
     if j["kind"] == "probe":
         step(j["id"], "model", "正在向所选模型发送测试请求")
+        import secrets
+
+        challenge = secrets.token_hex(8)
         result = await agent.call(
             j["id"],
             cfg,
             "测试连接",
-            "这是接口连通性测试，请仅用中文回答连接成功。",
+            "连通性测试。请仅逐字重复这串随机字符，不添加解释：" + challenge,
             1024,
         )
+        if challenge not in result["text"]:
+            raise Failed("收到回复但未回显本次随机校验码，请检查网关或缓存")
         return dict(
             requested=cfg["model"], reply=result["text"][:90], **result.get("meta", {})
         )
@@ -640,7 +667,7 @@ async def process(j):
     if a and row["checkpoint"]:
         report = json.loads(row["checkpoint"])
     else:
-        report = await audit(j, cfg)
+        report = await audit(j, cfg, a)
         if a:
             if a.get("incomplete"):
                 report["partial"] = True
@@ -680,8 +707,18 @@ async def process(j):
                 return None
     if a and a.get("basis"):
         apply_basis(j["id"], a, report)
+    if a and report.get("packages"):
+        notes = "\n".join(x.get("notes", "")[:2600] for x in report["packages"])
+        cfg = cfg | dict(
+            prompt=cfg["prompt"]
+            + "\n本次仅本地核对文献，执行以下规程。机器候选必须回查原件。\n"
+            + notes[:3500]
+        )
     if a and a.get("depth"):
-        return await depth.run(j, cfg, a, report, agent.pages(j["id"]))
+        done = await depth.run(j, cfg, a, report, agent.pages(j["id"]))
+        if done:
+            return await runtime.finalize(j["id"], cfg, done, True)
+        return
     if cfg["protocol"] != "offline":
         if j["kind"] == "audit":
             backup = report | {
@@ -717,7 +754,7 @@ async def process(j):
             report["interpretation"] = answer["text"]
             report["response_mode"] = "SSE" if answer["stream"] else "JSON"
         except Exception as exc:
-            if j["kind"] == "test":
+            if j["kind"] == "test" or getattr(exc, "code", "") in ("identity", "usage"):
                 raise
             report["partial"] = True
             report["warnings"].append("模型解读暂不可用，已保留脚本复算结果。")
@@ -728,7 +765,7 @@ async def process(j):
             )
     if not report.get("interpretation"):
         report["review_mode"] = "仅脚本检查"
-    return report
+    return await runtime.finalize(j["id"], cfg, report, False) if a else report
 
 
 async def watch(j, task):
@@ -803,6 +840,13 @@ async def main():
                         event(c, row["id"], "done", "解读中断，保留离线报告")
                     else:
                         event(c, row["id"], "failed", "模型请求状态不明，未重复发送。")
+                elif runtime.packages(row["id"]):
+                    event(
+                        c,
+                        row["id"],
+                        "failed",
+                        "Skill 执行中断，为避免重复调用请重新提交",
+                    )
                 else:
                     out = DATA / "runs" / row["id"] / "out"
                     if out.exists():

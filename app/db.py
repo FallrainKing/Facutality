@@ -109,6 +109,8 @@ def job(c, user, kind, config, rev, **kw):
             now(),
         ),
     )
+    from .runtime import freeze
+    freeze(c, j, config, kind)
     event(c, j, "queued", "已接收，等待审查")
     return j
 
@@ -214,6 +216,10 @@ def init():
   CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY REFERENCES jobs(id),submission TEXT REFERENCES submissions(id),question TEXT);
   CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,course TEXT REFERENCES courses(id),kind TEXT,name TEXT,payload TEXT,ts INTEGER);
   CREATE TABLE IF NOT EXISTS skill_files(profile TEXT REFERENCES profiles(id) ON DELETE CASCADE,path TEXT,content BLOB NOT NULL,mode INTEGER NOT NULL,PRIMARY KEY(profile,path));
+  CREATE TABLE IF NOT EXISTS runtime_files(version TEXT,path TEXT,content BLOB,PRIMARY KEY(version,path));
+  CREATE TABLE IF NOT EXISTS enabled_tools(profile TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,version TEXT);
+  CREATE TABLE IF NOT EXISTS job_packages(job TEXT REFERENCES jobs(id) ON DELETE CASCADE,seq INTEGER,profile TEXT,name TEXT,version TEXT,enabled INTEGER,PRIMARY KEY(job,seq));
+  CREATE TABLE IF NOT EXISTS artifacts(job TEXT REFERENCES jobs(id) ON DELETE CASCADE,name TEXT,data BLOB,digest TEXT,PRIMARY KEY(job,name));
   CREATE TABLE IF NOT EXISTS shared_profiles(id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE);
   CREATE TABLE IF NOT EXISTS removed_sessions(id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
   CREATE TABLE IF NOT EXISTS agents(job TEXT PRIMARY KEY REFERENCES jobs(id),plan TEXT,checkpoint TEXT);

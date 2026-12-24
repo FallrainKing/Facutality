@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import time
-from .db import DATA, ROOT, db, dump, now, one
+from .db import hashstr, uid, DATA, ROOT, db, dump, now, one
 from .gateway import GatewayError, complete
 
 
@@ -148,23 +148,49 @@ async def call(j, cfg, stage, prompt, limit=None):
         limit or cfg["limit"],
         cfg.get("context", 32768) - len(prompt.encode()) - 256,
     )
+    call_id = uid()[:16]
     base = dict(
+        call_id=call_id,
+        profile=cfg.get("model_id", "")[:8],
+        prompt_hash=hashstr(prompt),
         requested=cfg["model"],
         protocol=cfg["protocol"],
         chars=len(prompt),
         budget=budget,
     )
-    trace(j, stage + " · 发送", **base)
     try:
         if budget < 128:
             raise GatewayError(
                 "context", "上下文不足，请调整模型上下文或缩短审查指令。"
             )
+        trace(j, stage + " · 发送", **base)
         result = await complete(cfg | dict(limit=budget), prompt)
+        meta = result.setdefault("meta", {})
+        meta.update(
+            call_id=call_id,
+            profile=base["profile"],
+            output_hash=hashstr(result["text"]),
+        )
+        if meta.get("returned") != cfg["model"]:
+            meta["identity"] = "返回型号不同" if meta.get("returned") else "未返回型号"
+            if cfg.get("strict_model"):
+                error = GatewayError(
+                    "identity", "返回模型与配置不一致或缺少型号，已停止。"
+                )
+                error.meta = meta
+                raise error
+        if (
+            cfg.get("require_usage")
+            and not {"input_tokens", "output_tokens"} <= meta.keys()
+        ):
+            error = GatewayError("usage", "上游未给出完整用量，已停止。")
+            error.meta = meta
+            raise error
     except GatewayError as e:
         trace(
             j,
             stage + " · 失败",
+            **({"call_id": call_id} | getattr(e, "meta", {})),
             error=e.code,
             ms=round((time.monotonic() - start) * 1000),
         )

@@ -156,3 +156,39 @@ def test_real_metadata():
         assert await parse(r, "responses") == ("answer", False)
 
     asyncio.run(run())
+
+
+def test_usage_follows_stop_event():
+    from app.gateway import parse
+
+    meta = {}
+    stream = (
+        'data: {"model":"upstream","id":"req-12","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'
+        'data: {"choices":[],"usage":{"prompt_tokens":456,"completion_tokens":9}}\n'
+        "data: [DONE]\n"
+    )
+    result = asyncio.run(parse(httpx.Response(200, content=stream), "chat", meta))
+    assert result == ("ok", True)
+    assert meta == dict(
+        returned="upstream", response_id="req-12", input_tokens=456, output_tokens=9
+    )
+
+
+@pytest.mark.parametrize(
+    "option,code", [("strict_model", "identity"), ("require_usage", "usage")]
+)
+def test_strict_model(monkeypatch, option, code):
+    from app import investigate
+    from app.gateway import GatewayError
+
+    async def answer(*args):
+        return {"text": "ok", "meta": {"returned": "other"}}
+
+    rows = []
+    monkeypatch.setattr(investigate, "complete", answer)
+    monkeypatch.setattr(investigate, "trace", lambda j, s, **v: rows.append(v))
+    cfg = dict(model="selected", limit=4096, protocol="chat")
+    with pytest.raises(GatewayError) as exc:
+        asyncio.run(investigate.call("id", cfg | {option: True}, "test", "hello"))
+    assert exc.value.code == code and rows[0]["call_id"] == rows[1]["call_id"]
+    assert rows[1]["error"] == code

@@ -165,7 +165,8 @@
                     </p>
                     <p v-else aria-live="polite">{{working&&run.traces?.length?run.traces.at(-1).stage:run.note}}</p>
                     <p v-if="run.traces?.some(x=>x.error==='truncated')" class="notice sm">模型输出触及上限。请检查运行记录，调高输出预算或关闭额外推理后重审。</p>
-                    <p v-if="report?.review_mode" class="sm muted">{{report.review_mode}} · {{report.returned||run.model}}</p>
+                    <button v-if="run.traces?.length" class="mini outline" @click="tab=2;show=true">模型响应 {{usage(run.traces).good}} 次 · 查看运行记录</button>
+                    <p v-if="report?.review_mode" class="sm muted">{{report.review_mode}} · {{report.returned||"无上游型号回执"}}</p>
                     <div v-if="run.progress?.length&&!report" class="coverage">
                       <div class="meter" v-for="g in run.progress"><b>{{g.kind}}</b><progress :max="g.total" :value="g.done"></progress><small>{{g.done}} / {{g.total}}</small></div>
                     </div>
@@ -312,7 +313,7 @@
                     <input type="search" ref="pickSearch" v-model="pickerQuery" :placeholder="picker==='model'?'搜索模型或配置名':'搜索 Skill'">
                     <div class="pickList">
                       <button v-for="opt in picks" :key="opt.id" @click="selectChoice(opt)" :class="{picked:picker==='model'?opt.id===(apiPick||baseChoice.model_id): (skillPicks.length?skillPicks:baseChoice.skill_ids||[]).includes(opt.id)}">
-                      <ic :n="picker==='model'?'Orbit':'Workflow'"></ic><span class="grow">{{opt.name}}<small>{{picker==='model'?opt.model:scopeName(opt.scope)}}</small></span><ic n="CircleCheck"></ic></button>
+                      <ic :n="picker==='model'?'Orbit':'Workflow'"></ic><span class="grow">{{opt.name}}<small>{{picker==='model'?opt.model+' · '+opt.id.slice(0,8):scopeName(opt.scope)}}</small></span><ic n="CircleCheck"></ic></button>
                       <small v-if="!picks.length">暂无匹配配置</small>
                     </div>
                     <div class="row"><button v-if="admin" @click="openPrefs(picker==='model'?'模型与 API':'Skill 库')"><ic n="Settings"></ic>管理</button><span class="grow"></span><button @click="clearChoice()">重置</button><button class="outline" @click="picker=''">完成</button></div>
@@ -348,7 +349,14 @@
                 <template v-if="tab===2"
                   ><div class="item">
                     {{run.skill}} · V{{run.rev}}
-                    <p>{{run.model}}</p>
+                    <p>{{run.model}} · 配置 {{run.model_id?.slice(0,8)}}</p>
+                    <div class="receiptBox" v-for="v in [usage(run.traces)]">
+                      <b>收到 {{v.good}} 次模型响应 · {{v.failed}} 次失败</b>
+                      <p>返回 {{v.models||'暂无型号回执'}}</p>
+                      <p>输入 {{v.input}} / 输出 {{v.output}} tokens</p>
+                      <small>{{v.metered}} / {{v.good}} 次返回完整用量 · 仅统计成功响应</small>
+                    </div>
+                    <details open v-if="run.traces?.some(e=>e.rc!=null)"><summary>沙箱工具</summary><p v-for="e in run.traces.filter(x=>x.rc!=null)">{{e.stage.replace(' · 退出','')}} · 退出码 {{e.rc}} · {{e.ms}} ms</p></details>
                   </div>
                   <call-log :rows="run.traces"></call-log><h3 class="spaced">阶段记录</h3>
                   <div class="item" v-for="e in run.events">
@@ -533,14 +541,14 @@
               <template v-if="['模型与 API','Skill 库','启用记录'].includes(prefs)">
                 <h2>工作区默认配置 <small>V{{lib.active}}</small></h2>
                 <div class="settingsBox">
-                  <div class="two"><label>API<select v-model="modelId" @change="testNote=''"><option v-for="p in models" :value="p.id">{{p.name}}</option></select></label>
+                  <div class="two"><label>API<select v-model="modelId" @change="testNote=''"><option v-for="p in models" :value="p.id">{{p.name}} · {{p.id.slice(0,8)}}</option></select></label>
                   <label>Skill<select v-model="skillId" @change="testNote=''"><option v-for="p in skills" :value="p.id">{{p.name}}</option></select></label></div>
                   <div class="row wrap spaced">
                     <button class="outline" :disabled="busy||testing||models.find(x=>x.id===modelId)?.spec.protocol==='offline'" @click="connection()">测试连接</button>
                     <button class="outline" :disabled="busy||testing" @click="testPair">{{testing?'测试中…':'试跑组合'}}</button><span class="grow"></span>
                     <button class="main" :disabled="activePair||testing||busy||!skillId||!modelId" @click="applySelection">{{activePair?'当前默认配置':verified?'设为默认':'测试并设为默认'}}</button>
                   </div>
-                  <p v-if="testNote" class="notice">{{testNote}}</p>
+                  <p v-if="testNote" class="notice pre">{{testNote}}</p>
                 </div>
                 <template v-if="section==='启用记录'">
                   <h2>启用记录</h2>
@@ -560,10 +568,21 @@
                   <div class="profileLine" :inert="busy" v-for="p in isModel?models:skills" :key="p.id">
                     <div class="row wrap">
                       <input v-if="!isModel" type="checkbox" v-model="exportIds" :value="p.id" :aria-label="'打包 '+p.name">
-                      <b>{{p.name}}</b><small v-if="p.attachments">{{p.attachments}} 个附件</small>
+                      <b>{{p.name}}</b><small class="mono">{{p.id.slice(0,8)}}</small><small v-if="p.attachments">{{p.attachments}} 个附件</small>
                       <span v-if="isDefault(p)" class="tag">默认</span><small v-else>{{p.shared?'用户可选':'仅管理员'}}</small></div>
                     <p v-if="isModel">{{p.spec.protocol==='offline'?'离线复算':p.spec.model+' · '+p.spec.protocol+' · 输出 '+p.spec.limit+' / 上下文 '+p.spec.context}}</p>
                     <p v-else class="clamp">{{scopeName(p.spec.scope)}} · {{p.spec.prompt}}</p>
+                    <div class="receiptBox" v-if="isModel&&p.spec.protocol!=='offline'">
+                      <b>{{p.usage?.find(x=>x.kind==='audit')?.calls||0}} 次审查响应</b> · {{p.usage?.find(x=>x.kind==='probe')?.calls||0}} 次连接测试
+                      <div v-for="a in p.usage" class="sm">{{({probe:'连接测试',audit:'论文审查',test:'样例试跑',message:'对话',question:'复核追问',follow:'追问'})[a.kind]}} · {{a.calls}} 次 · 输入 {{a.input_tokens??'未提供'}} / 输出 {{a.output_tokens??'未提供'}} · 最近 {{time(a.last)}}</div>
+                      <small>按保留的上游回执统计，不含已删除任务。费用以服务商账单为准。</small>
+                    </div>
+                    <div class="receiptBox" v-if="!isModel&&p.runtime">
+                      <div class="between"><b>{{p.runtime.enabled?'沙箱脚本已启用':'沙箱脚本未启用'}}</b><button v-if="p.runtime.tools.some(x=>['audit','check'].includes(x))" class="outline mini" :disabled="testing" @click="doctor(p)">{{p.runtime.enabled?'停用脚本':'自检并启用脚本'}}</button></div>
+                      <p>工具 · {{p.runtime.tools.join(' / ')||'无兼容入口'}}</p>
+                      <details><summary>{{p.runtime.refs.length}} 份参考资料 · 查看包文件</summary><p v-for="f in p.runtime.paths">{{f}}</p></details>
+                      <p v-if="doctorLog[p.id]" class="pre">{{doctorLog[p.id]}}</p>
+                    </div>
                     <div class="row wrap">
                       <button class="outline mini" @click="isModel?modelId=p.id:skillId=p.id;testNote=''">{{p.id===(isModel?modelId:skillId)?'已选中':'选择'}}</button>
                       <button v-if="isModel&&p.spec.protocol!=='offline'" class="mini" :disabled="testing" @click="connection(p.id)">测试</button>
@@ -721,24 +740,36 @@
                       >最大输出 tokens<input
                         type="number"
                         min="128"
-                        max="131072"
+                        max="32000000"
                         required
                         v-model.number="spec.limit" /></label
                     ><label
                       >上下文 tokens<input
                         type="number"
-                        min="2048"
+                        min="2048" max="32000000"
                         required
                         v-model.number="spec.context"
                     /></label>
                   </div>
-                  <label>超时秒数<input type="number" required v-model.number="spec.timeout" min="10" max="600"></label><label v-if="spec.protocol==='chat'"
+                  <small :class="{warnText:spec.limit>=spec.context}">{{spec.limit>=spec.context?'输出上限必须低于上下文。':'按服务商实际能力填写。可用输入空间约 '+(spec.context-spec.limit).toLocaleString()+' tokens，实际请求另预留模板开销。'}}</small>
+                  <h3>审查执行</h3>
+                  <div class="two">
+                    <label>分项输出上限<input type="number" min="128" max="32000000" required v-model.number="spec.unit_limit"></label>
+                    <label>全文并发数<input type="number" min="1" max="8" required v-model.number="spec.parallel"></label>
+                    <label>分块字节数<input type="number" min="4096" max="128000" required v-model.number="spec.chunk_bytes"></label>
+                    <label>温度 · 可选<input type="number" min="0" max="1" step="0.01" placeholder="服务商默认" v-model.number="spec.temperature"></label>
+                  </div>
+                  <small>单项最多 {{Math.min(spec.unit_limit,spec.limit).toLocaleString()}} tokens，汇总使用最大输出。上下文不足时自动缩小请求预算。</small>
+                  <label>超时秒数<input type="number" required v-model.number="spec.timeout" min="10" max="1800"></label><label v-if="spec.protocol==='chat'"
                     >输出参数<select v-model="spec.token_field">
                       <option>max_tokens</option>
                       <option>max_completion_tokens</option>
                     </select></label
                   ><label><input type="checkbox" v-model="spec.stream" />流式响应</label
-                  ><label v-if="spec.protocol!=='responses'"
+                  ><label v-if="spec.protocol==='chat'&&spec.stream"><input type="checkbox" v-model="spec.include_usage">请求流式用量统计</label>
+                  <label><input type="checkbox" v-model="spec.require_usage">上游缺少输入或输出用量时停止</label>
+                  <label><input type="checkbox" v-model="spec.strict_model">返回型号缺失或与请求不符时停止</label>
+                  <label v-if="spec.protocol!=='responses'"
                     ><input type="checkbox" v-model="spec.no_thinking" />关闭额外推理（仅限兼容模型）</label
                   ></template
                 ></template
@@ -815,6 +846,10 @@
 <p v-if="e.requested">请求 {{e.requested}} · {{e.protocol}} · {{e.chars}} 字符 · 上限 {{e.budget}}</p>
 <p v-if="e.reply_chars">响应 {{e.returned||'未提供模型标识'}} · {{e.ms}} ms · {{e.reply_chars}} 字符</p>
 <p v-if="e.input_tokens!=null||e.output_tokens!=null">输入 {{e.input_tokens??'—'}} / 输出 {{e.output_tokens??'—'}} tokens</p>
+<p v-if="e.http">HTTP {{e.http}} · 上游 ID {{e.request_id||e.response_id||'未提供'}}</p>
+<p v-if="e.identity" class="warnText">{{e.identity}}</p>
+<p v-if="e.rc!=null">退出码 {{e.rc}} · {{e.artifacts}} 个文件 · {{e.ms}} ms</p>
+<details v-if="e.call_id||e.args||e.digest"><summary>执行详情</summary><p class="mono" v-if="e.call_id">调用 {{e.call_id}}</p><p class="mono">{{e.prompt_hash||e.output_hash||e.digest||e.args?.join(' ')}}</p></details>
 <p v-if="e.pages!=null">{{e.pages}} 页或表 · {{e.chars}} 字符</p>
 <p v-if="e.hits!=null">{{e.hits}} 条结果</p><p v-if="e.locations">{{e.locations.join(' · ')}}</p><p v-if="e.error">{{e.error==='truncated'?'输出触及上限':e.error}} · {{e.ms}} ms</p>
 <details v-if="e.counts"><summary>检查计数</summary><p v-for="(v,k) in e.counts">{{k}}　{{v}}</p></details>
@@ -827,9 +862,16 @@
           ><small>{{r.partial?'部分完成':'本轮结束'}} {{r.revision?' · V'+r.revision:''}}</small>
         </div>
         <small>{{r.review_mode||'历史报告'}} · {{r.requested||r.model}}<template v-if="r.returned"> · 响应 {{r.returned}}</template></small>
+<section class="receiptBox" v-if="r.packages?.length">
+<div v-for="p in r.packages"><b>{{p.name}}</b> · {{p.version.slice(0,10)}}<p>{{p.executed?'已执行 '+p.tool+'.py':'未执行脚本'}} · 已读参考资料 {{p.refs.length}} 份</p><details v-if="p.prediction"><summary>初读预测与规程</summary><p v-for="f in p.refs">{{f}}</p><p class="pre">{{p.prediction}}</p></details></div>
+<div v-if="r.rules?.length"><p>规则登记 {{r.rules.length}} 项</p><div class="row wrap"><span class="tag" v-for="s in ['已核验','部分核验','未执行','不适用']">{{s}} {{r.rules.filter(x=>x.state===s).length}}</span></div>
+<details class="rulebook"><summary>逐项依据</summary><article class="record" v-for="x in r.rules"><b>{{x.id}} · {{x.title}} · {{x.state}}</b><p>{{x.reason}}</p><small>{{x.link}}</small></article></details></div>
+<details v-if="r.formal"><summary>{{r.validated?'正式报告 · 结构校验通过':'报告草稿 · 未通过校验'}}</summary><review-text :text="r.formal" :report="r"></review-text></details>
+<a class="artLink" v-if="$root.run?.result===r&&$root.run?.artifacts?.length" :href="'/v1/runs/'+$root.run.id+'/artifacts'" download>下载审查产物 ZIP · {{$root.run.artifacts.length}} 个文件</a>
+</section>
 <section class="coverage" v-if="r.coverage">
 <div class="between"><h3>核读 {{r.coverage.read}} / {{r.coverage.total}} 页或数据块</h3><button class="outline mini" @click="$root.writeReport(r)">导出完整报告</button></div>
-<small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份模型回执</small>
+<small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份阅读任务回执</small>
 <p class="sm">文献仅本地核对。图片检查图注、可读文字和位图特征，未做像素语义判读。</p>
 <details open class="item"><summary>综合结论</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
 <h3>逐项记录</h3><p class="sm muted">各阶段记录保留初步推测。请优先查看回查与综合结论。</p>

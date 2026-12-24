@@ -31,7 +31,13 @@ table-check/
 
 **Download ZIP** exports one Skill. Select several checkboxes to export a collection with a separate folder for each Skill. Downloads contain the current instructions, the review options in the reserved file `.facutality.json`, and any stored attachments with their relative paths. Older text-only profiles export the instructions and options available in the library. Editing or copying a profile retains its attachments.
 
-The runner uses the instructions and configured checks. Uploaded scripts and resources are stored for reuse and never executed or sent to the model as attachments. Only include files you intend to store and redistribute. Review third-party code before running it elsewhere.
+Administrators can inspect package contents and enable compatible Python tools after isolated dependency and self-tests. The worker freezes the selected files and permissions at enqueue time. It mounts the package and inputs read-only in a network-isolated namespace with temporary output, time and size limits. Treat third-party scripts, their output, and exported HTML as untrusted. Review the source before enabling a package. Package instructions, linked text references and tool results may be sent to the selected model. Never package credentials.
+
+The supported review entry point is `scripts/audit.py` or `scripts/check.py`. It must accept `--doctor`, `--self-test`, and positional input files followed by `--out DIRECTORY`. The review contract is an `audit.json` with skill, version, created, sources, failed, warnings, findings and counts. The first executable Skill supplies the primary report. The paper-preflight adapter also supports selected extraction and statistics tools, rule worksheets, report validation and offline HTML rendering. Other executables and dependency installation commands are unavailable. References are limited to 24 linked text files under `references/` totaling 300 KB.
+
+### Verify actual model use
+
+The connection test checks a fresh random challenge. Choose the profile by short ID, then inspect Run history for each review. Compare request and response model IDs, time, upstream ID when provided, output budget, and measured token usage with your provider dashboard. A connection test alone provides no evidence of a review. Usage totals include retained successful responses only. Strict model and usage checks are optional for providers with aliases or incomplete metadata. Configure output below context and within provider limits. Unit budgets, byte limits and parallelism govern full review. A large configured maximum cannot increase a provider's capacity.
 
 A batch accepts up to 20 Skills and 50 MB of uploads, with a 40 MB unpacked limit and up to 2,000 entries. Use stored or deflated ZIP files without encryption, symlinks, or unsafe paths. Each instruction body has a 24,000-character limit.
 
