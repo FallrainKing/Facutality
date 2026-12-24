@@ -123,3 +123,36 @@ def test_errors(code):
             )
     assert exc.value.code == "http_" + str(code)
     assert "secret" not in str(exc.value)
+
+
+def test_real_metadata():
+    from app.gateway import parse, endpoint
+
+    assert (
+        endpoint("responses", "https://example.com")
+        == "https://example.com/v1/responses"
+    )
+
+    async def run():
+        meta = {}
+        r = httpx.Response(
+            200,
+            content='data: {"type":"message_start","message":{"model":"provider-v2","usage":{"input_tokens":8}}}\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}\ndata: {"type":"message_delta","usage":{"output_tokens":2}}\ndata: {"type":"message_stop"}'.encode(),
+        )
+        assert await parse(r, "messages", meta) == ("你好", True)
+        assert meta == dict(returned="provider-v2", input_tokens=8, output_tokens=2)
+        r = httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "answer"}],
+                    }
+                ],
+            },
+        )
+        assert await parse(r, "responses") == ("answer", False)
+
+    asyncio.run(run())

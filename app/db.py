@@ -84,9 +84,11 @@ def password(s, salt=None):
 
 
 def adduser(c, name, pw, role, course):
+    i = uid()
     c.execute(
-        "INSERT INTO users VALUES(?,?,?,?,?)", (uid(), name, password(pw), role, course)
+        "INSERT INTO users VALUES(?,?,?,?,?)", (i, name, password(pw), role, course)
     )
+    c.execute("INSERT INTO member_info(user,created) VALUES(?,?)", (i, now()))
 
 
 def job(c, user, kind, config, rev, **kw):
@@ -197,6 +199,13 @@ def init():
   CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY REFERENCES jobs(id),run TEXT REFERENCES jobs(id),question TEXT);
   CREATE INDEX IF NOT EXISTS dialog ON chats(run);
   CREATE TABLE IF NOT EXISTS disabled(user TEXT PRIMARY KEY REFERENCES users(id));
+  CREATE TABLE IF NOT EXISTS member_info(user TEXT PRIMARY KEY REFERENCES users(id),created INTEGER,last_login INTEGER);
+  CREATE TABLE IF NOT EXISTS resets(digest TEXT PRIMARY KEY, user TEXT UNIQUE REFERENCES users(id),expires INTEGER,issuer TEXT REFERENCES users(id));
+  CREATE TABLE IF NOT EXISTS actions(actor TEXT,subject TEXT,action TEXT,ts INTEGER);
+  CREATE TABLE IF NOT EXISTS access_files(submission TEXT PRIMARY KEY REFERENCES submissions(id) ON DELETE CASCADE,pdf INTEGER,data INTEGER);
+  CREATE TABLE IF NOT EXISTS annotations(id TEXT PRIMARY KEY,job TEXT REFERENCES jobs(id),author TEXT REFERENCES users(id),submission TEXT REFERENCES submissions(id) ON DELETE CASCADE,alias TEXT,page INTEGER,rects TEXT,content TEXT,ts INTEGER);
+  CREATE TABLE IF NOT EXISTS traces(id INTEGER PRIMARY KEY,job TEXT REFERENCES jobs(id),ts INTEGER,stage TEXT,payload TEXT);
+  CREATE INDEX IF NOT EXISTS job_traces ON traces(job);
   CREATE TABLE IF NOT EXISTS signals(name TEXT PRIMARY KEY,ts INTEGER);
   """)
         if not (DATA / "seal.key").exists():

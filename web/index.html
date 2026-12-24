@@ -8,12 +8,19 @@
     <link rel="stylesheet" href="/assets/style.css" />
     <script defer src="/assets/vue.js"></script>
     <script defer src="/assets/icons.js"></script>
+    <link rel="stylesheet" href="/assets/reader.css">
+    <script defer src="/assets/pdf-engine.js"></script>
+    <script defer src="/assets/reader.js"></script>
     <script defer src="/assets/app.js"></script>
   </head>
   <body>
     <div id="root" v-cloak @keydown.esc="modal='';nav=false">
       <div class="entry" v-if="!me">
-        <form class="signin" @submit.prevent="login">
+        <form v-if="resetToken" class="signin" @submit.prevent="resetAccount">
+<h1>设置新密码</h1><label>新密码<input autocomplete="new-password" required type="password" v-model="newpw" minlength="12" maxlength="160"></label>
+<label>确认新密码<input autocomplete="new-password" required type="password" v-model="newConfirm" minlength="12" maxlength="160"></label>
+<button class="main full">确认重置</button><a class="full" href="/">返回登录</a></form>
+<form v-else class="signin" @submit.prevent="login">
           <div class="brand"><img class="logo" src="/assets/mark.svg" alt="" />facutality</div>
           <h1>{{register?'加入工作区':'登录审查工作台'}}</h1>
           <label
@@ -77,7 +84,7 @@
             </button>
           </div>
           <div class="foot">
-            <button class="account" @click="modal='账号设置'">
+            <button class="account" aria-label="设置" @click="modal='设置';nav=false">
               <span class="avatar">{{me.name[0]}}</span>
               <div class="grow short">{{me.name}}<small>{{admin?'管理员':'普通用户'}}</small></div>
               <ic n="Settings"></ic>
@@ -101,6 +108,8 @@
               ><ic :n="run.submission?'Send':'LockKeyhole'"></ic>{{run.review||'私有'}}</span
             >
             <span class="sp"></span>
+            <button class="outline mini" v-if="pdfs.length" @click="readerOn=!readerOn">{{reading?'收起原文':'阅读原文'}}</button>
+            <small class="desk short" v-if="work">{{run?.model||ws.model}}</small>
             <select v-if="work&&runs.length>1" v-model="rid" aria-label="选择轮次" @change="resetRound">
               <option v-for="(r,i) in runs" :value="r.id">第 {{i+1}} 轮</option>
             </select>
@@ -109,7 +118,7 @@
               {{show?'对话':'报告'}}
             </button>
             <span class="row desk" v-if="work"
-              ><i class="dot"></i><small>{{run?state(run.state):ws.skill}}</small></span
+              ><i class="dot"></i><small>{{run?(run.result?.partial?'部分完成':state(run.state)):ws.skill}}</small></span
             >
             <button v-if="!work" aria-label="刷新" class="quiet" @click="go(page)">
               <ic n="RefreshCw"></ic>
@@ -118,10 +127,12 @@
           <div
             v-if="work"
             class="work"
-            :class="{solo:!run,show}"
+            :class="{solo:!run,show,reading}"
             @dragover.prevent
             @drop.prevent="add($event.dataTransfer.files)"
           >
+            <paper-view v-if="reading" ref="reader" :key="rid" :files="pdfs" :job="rid" @quote="quote"></paper-view>
+            <div v-if="reading" class="reader-tabs tabs"><button :class="{on:!show}" @click="show=false">对话</button><button :class="{on:show&&tab===i}" v-for="(name,i) in ['审查报告','材料','运行记录']" @click="show=true;tab=i">{{name}}</button></div>
             <div class="thread">
               <div class="feed" ref="feed">
                 <div class="flow" v-if="run" :key="run.id">
@@ -150,11 +161,14 @@
                   </div>
                   <div class="response">
                     <p v-if="report">{{summary(report)}}</p>
+<div class="row wrap" v-if="report?.sources_read?.length"><button class="outline mini" v-for="a in report.sources_read.filter(x=>x.file.endsWith('.pdf'))" @click="point(a)">取证 · 第 {{a.page}} 页</button></div>
                     <p v-else-if="run.state==='planned'">
                       {{plan.advice||'已根据材料类型整理检查步骤。'}}
                     </p>
-                    <p v-else aria-live="polite">{{run.note}}</p>
-                    <details class="plan" v-if="plan?.steps" open>
+                    <p v-else aria-live="polite">{{working&&run.traces?.length?run.traces.at(-1).stage:run.note}}</p>
+                    <p v-if="run.traces?.some(x=>x.error==='truncated')" class="notice sm">模型输出触及上限。请检查运行记录，调高输出预算或关闭额外推理后重审。</p>
+                    <p v-if="report?.review_mode" class="sm muted">{{report.review_mode}} · {{report.returned||run.model}}</p>
+                    <details class="plan" v-if="plan?.steps" :open="!report">
                       <summary class="cap">
                         <ic n="ListChecks"></ic><span class="grow">审查计划</span
                         ><small>{{plan.origin}}</small><ic n="ChevronDown"></ic>
@@ -163,12 +177,9 @@
                         <div
                           class="step"
                           v-for="(item,i) in plan.steps"
-                          :class="{running:working&&i===progress}"
+
                         >
-                          <ic
-                            :n="i<progress?'CircleCheck':working&&i===progress?'LoaderCircle':'Circle'"
-                          ></ic
-                          >{{item}}
+                          <small class="mono" style="margin:0">{{i+1}}</small>{{item}}
                         </div>
                       </div>
                     </details>
@@ -205,10 +216,11 @@
                       ><button class="quiet" @click="cancelRun">取消本轮</button>
                     </div>
                     <template v-if="report">
+                      <div class="btns"><button class="main" @click="show=true;tab=0" v-if="reading">查看报告</button><button class="outline" @click="reuse">用当前配置重审</button></div>
                       <p class="spaced" v-if="report.basis">{{report.basis}}</p>
                       <details v-if="report.interpretation" class="spaced">
                         <summary>模型复核建议</summary>
-                        <p class="pre">{{report.interpretation}}</p>
+                        <review-text :text="report.interpretation" :report="report"></review-text>
                       </details>
                       <p v-if="previous" class="notice sm">
                         上一轮 {{previous.findings.length}} 项线索，本轮 {{report.findings.length}}
@@ -227,7 +239,7 @@
                     <div class="agent">
                       <span class="avatar"><ic n="Orbit"></ic></span><b>审查助手</b>
                     </div>
-                    <div class="response pre answer">{{m.result?.text||m.note}}</div></template
+                    <div class="response pre answer">{{m.result?.text||m.note}}<details v-if="m.traces?.length"><summary>调用详情</summary><call-log :rows="m.traces"></call-log></details></div></template
                   >
                 </div>
                 <div v-else class="hero">
@@ -304,14 +316,13 @@
                     </button>
                   </div>
                 </div>
-                <small v-if="(files.length||!run?ws:run).mode!=='offline'"
-                  >审查要求与追问会发送至{{(files.length||!run?ws:run).external?'第三方':'配置的'}}模型，请勿输入敏感信息。</small
-                >
+                <label v-if="files.length&&ws.external" class="disclose"><input type="checkbox" v-model="consent">允许 {{ws.model}} 读取原文及表格片段、证据数值，进行多轮审查。未选时仅发送审查要求和分类计数。</label>
+                <small v-else-if="(files.length||!run?ws:run).mode!=='offline'">{{(files.length||!run?ws:run).model}} · {{run?.plan?.context&&!files.length?'追问将引用本轮授权片段':'审查要求与追问会发送至模型'}}</small>
               </div>
               <button class="outline" v-else @click="saveSession(false)">恢复会话</button>
             </div>
             <section class="panel" v-if="run">
-              <div class="tabs">
+              <div class="tabs" v-if="!reading">
                 <button
                   v-for="(t,i) in ['审查报告','材料','运行记录']"
                   :class="{on:tab===i}"
@@ -337,6 +348,7 @@
                     {{run.skill}} · V{{run.rev}}
                     <p>{{run.model}}</p>
                   </div>
+                  <call-log :rows="run.traces"></call-log><h3 class="spaced">阶段记录</h3>
                   <div class="item" v-for="e in run.events">
                     <small>{{time(e.ts)}}</small>
                     <div>{{e.note}}</div>
@@ -344,6 +356,8 @@
                 >
               </div>
               <div class="row actions" v-if="report">
+              <button class="outline mini" v-if="run.submission&&pdfs.length&&!run.grants?.pdf" @click="grantExtra(false)">补充授权原文</button>
+              <button class="outline mini" v-if="run.submission&&run.files.length>pdfs.length&&!run.grants?.data" @click="grantExtra(true)">授权数据</button>
                 <button class="outline" @click="download(report)"><ic n="Download"></ic>下载</button>
                 <button
                   v-if="!run.submission&&ws.recipients?.length"
@@ -358,7 +372,8 @@
               </div>
             </section>
           </div>
-          <div v-else class="page" :key="page">
+          <div v-else class="page" :key="page" :class="{reviewing:opened&&reading}">
+<paper-view v-if="opened&&reading" ref="reader" :key="opened.id" :job="opened.job" :submission="opened.id" :files="pdfs" @quote="quote"></paper-view>
             <section class="sheet" :class="{settings:page==='审查配置',wide:opened}">
               <template v-if="page==='搜索会话'||page==='我的报告'"
                 ><h1>{{page}}</h1>
@@ -406,6 +421,7 @@
                     ><span>{{opened.name}} · {{opened.state}}</span
                     ><button @click="download(opened.report)"><ic n="Download"></ic>下载</button>
                   </div>
+                  <div class="row wrap"><a class="outline mini" v-for="f in opened.files" :href="'/v1/papers/'+opened.job+'/'+f.alias+'?submission='+opened.id" download>{{f.alias}}</a><small v-if="!pdfs.length">本次未授权论文原文</small></div>
                   <div class="review">
                     <div><audit-report :r="opened.report"></audit-report></div>
                     <div class="spaced">
@@ -442,7 +458,7 @@
                         <small>仅自己可见，问题会发送至本轮配置的模型。</small
                         ><template v-for="m in opened.questions"
                           ><div class="user spaced">{{m.question}}</div>
-                          <p class="pre">{{m.result?.text||state(m.state)}}</p></template
+                          <p class="pre">{{m.result?.text||state(m.state)}}</p><details v-if="m.traces?.length"><summary>调用详情</summary><call-log :rows="m.traces"></call-log></details></template
                         >
                         <textarea
                           rows="2"
@@ -467,8 +483,11 @@
                   </div>
                   <button class="outline" @click="resetInvite">更换邀请码</button>
                 </div>
-                <div class="item between" v-for="m in lib.members">
-                  <b class="grow">{{m.name}}</b
+                <div class="row spaced"><input class="grow" v-model.trim="memberFilter" placeholder="搜索用户名"><button class="main" @click="modal='创建普通用户'">创建用户</button></div>
+<div class="item row wrap" v-for="m in members">
+<div class="grow"><b>{{m.name}}</b><small>　{{m.disabled?'已停用':'正常'}}</small>
+<p>审查 {{m.audits}} 次 · 提交 {{m.submitted}} 份</p><small>注册 {{m.created?time(m.created):'历史账号'}} · 最近登录 {{m.last_login?time(m.last_login):'暂无记录'}}</small></div>
+<button class="outline" v-if="m.role==='user'&&!m.disabled" @click="resetFor(m)">重置密码</button
                   ><span v-if="m.id===me.id" class="tag">管理员 · 自己</span>
                   <template v-else
                     ><select
@@ -482,8 +501,7 @@
                       {{m.disabled?'启用':'停用'}}
                     </button></template
                   >
-                </div></template
-              >
+                </div><details class="item"><summary>管理操作记录</summary><p v-for="log in lib.actions">{{time(log.ts)}} · {{log.actor}} → {{log.subject}} · {{log.action}}</p></details></template>
               <template v-if="admin&&page==='审查配置'&&lib"
                 ><h1>审查配置</h1>
                 <div class="item">
@@ -503,15 +521,16 @@
                     >
                   </div>
                   <div class="row wrap">
+                    <button class="outline" :disabled="busy||testing" @click="connection()">测试连接</button>
                     <button class="outline" :disabled="busy||testing" @click="testPair">
                       <ic n="Play"></ic>{{testing?'试跑中…':'试跑组合'}}</button
                     ><button
                       class="main"
-                      :disabled="!verified||activePair||testing||busy"
-                      @click="activate"
+                      :disabled="activePair||testing||busy"
+                      @click="applySelection"
                     >
-                      {{activePair?'正在使用':'启用组合'}}</button
-                    ><small>{{verified?'已通过试跑':'启用前需试跑'}}</small>
+                      {{activePair?'正在使用':verified?'启用所选配置':'测试并启用'}}</button
+                    ><small>{{activePair?'新审查使用此配置':verified?'已验证 · 尚未启用':'尚未启用'}}</small>
                   </div>
                   <p v-if="testNote" class="notice">{{testNote}}</p>
                 </div>
@@ -550,7 +569,7 @@
                   >
                     <div class="between">
                       <h3>{{p.name}}</h3>
-                      <button class="outline mini" @click="editProfile(p)">编辑为新版本</button>
+                      <div class="row wrap"><button class="outline mini" @click="isModel?modelId=p.id:skillId=p.id;testNote=''">{{p.id===(isModel?modelId:skillId)?'已选中':'选择'}}</button><button class="outline mini" @click="editProfile(p)">编辑为新版本</button></div>
                     </div>
                     <template v-if="isModel"
                       ><p>
@@ -575,7 +594,17 @@
               <h2>{{modal}}</h2>
               <button aria-label="关闭" @click="modal=''"><ic n="X"></ic></button>
             </div>
-            <template v-if="modal==='账号设置'"
+            <template v-if="modal==='一次性密码链接'"><p>{{targetName}} · 30 分钟内有效，仅可使用一次。</p><input readonly ref="resetfield" :value="resetLink" @click="$event.target.select()"><button class="main" @click="copyReset">复制链接</button></template>
+<form v-if="modal==='创建普通用户'" @submit.prevent="resetFor()"><label>用户名<input required minlength="2" maxlength="44" v-model.trim="newUser"></label><button class="main">创建并生成激活链接</button></form>
+<template v-if="modal==='设置'">
+<div class="item"><b>{{me.name}}</b> · {{admin?'管理员':'普通用户'}}</div>
+<div v-if="admin" class="setlist">
+<button @click="section='模型库';go('审查配置')"><ic n="SlidersHorizontal"></ic>模型与连接<small class="short">{{ws.model}}</small></button>
+<button @click="section='Skill 库';go('审查配置')"><ic n="Workflow"></ic>审查 Skill<small class="short">{{ws.skill}}</small></button>
+<button @click="go('成员管理')"><ic n="Users"></ic>成员管理与密码重置</button>
+<button @click="section='启用记录';go('审查配置')"><ic n="ListChecks"></ic>启用记录</button></div>
+<div class="between spaced"><button class="outline" @click="modal='账号设置'">账号与安全</button><button @click="logout">退出登录</button></div></template>
+<template v-if="modal==='账号设置'"
               ><p>{{me.name}} · {{admin?'管理员':'普通用户'}}</p>
               <form @submit.prevent="change">
                 <label
@@ -627,9 +656,11 @@
                 </select></label
               >
               <p class="notice">
-                将提交下方报告快照，包含证据摘录和数值。原文件与私有对话不随报告提交。管理员查看后无法撤回。
+                提交报告包含摘录、数值和模型建议。私人对话与个人批注不会提交。管理员查看后无法撤回。
               </p>
-              <details v-if="snap">
+              <label v-if="pdfs.length"><input type="checkbox" v-model="sharePdf" @change="preview(recipient)">允许管理员阅读、批注与下载本轮论文原文</label>
+<label v-if="run.files.length>pdfs.length"><input type="checkbox" v-model="shareData" @change="preview(recipient)">同时提供原始数据文件</label>
+<details v-if="snap">
                 <summary>预览完整报告</summary>
                 <audit-report :r="snap.report"></audit-report>
                 <details>
@@ -652,7 +683,7 @@
                 ><label
                   >接口协议<select v-model="spec.protocol" @change="protocol">
                     <option value="chat">OpenAI · Chat Completions</option>
-                    <option value="messages">Anthropic · Messages</option>
+                    <option value="responses">OpenAI · Responses</option><option value="messages">Anthropic · Messages</option>
                     <option value="offline">离线复算</option>
                   </select></label
                 >
@@ -696,15 +727,14 @@
                         v-model.number="spec.context"
                     /></label>
                   </div>
-                  <label v-if="spec.protocol==='chat'"
+                  <label>超时秒数<input type="number" required v-model.number="spec.timeout" min="10" max="600"></label><label v-if="spec.protocol==='chat'"
                     >输出参数<select v-model="spec.token_field">
                       <option>max_tokens</option>
                       <option>max_completion_tokens</option>
                     </select></label
                   ><label><input type="checkbox" v-model="spec.stream" />流式响应</label
-                  ><label v-if="spec.protocol==='chat'"
-                    ><input type="checkbox" v-model="spec.no_thinking" />发送
-                    enable_thinking=false</label
+                  ><label v-if="spec.protocol!=='responses'"
+                    ><input type="checkbox" v-model="spec.no_thinking" />关闭额外推理（仅限兼容模型）</label
                   ></template
                 ></template
               >
@@ -716,6 +746,8 @@
                     </option>
                   </select></label
                 >
+                <label>最多取证轮次<input type="number" min="1" max="12" v-model.number="spec.rounds" required></label>
+<details><summary>智能体工具权限</summary><label v-for="(t,i) in tools"><input type="checkbox" :checked="!spec.disabled_tools.includes(t)" @change="spec.disabled_tools=$event.target.checked?spec.disabled_tools.filter(x=>x!==t):[...spec.disabled_tools,t]">{{toolNames[i]}}</label></details>
                 <label
                   >审查指令<textarea
                     rows="5"
@@ -736,20 +768,67 @@
                   ><input type="checkbox" :disabled="!spec.rng" v-model="spec.deep" />深度图形检查</label
                 ><label><input type="checkbox" v-model="spec.images" />局部图像检查</label></template
               >
-              <div class="btns"><button class="main" :disabled="busy">保存为新配置</button></div>
+              <div class="btns"><button class="outline" :disabled="busy" @click="createAndUse=false">保存配置</button><button class="main" :disabled="busy" @click="createAndUse=true">保存并启用</button></div>
             </form>
           </section>
         </div>
       </div>
       <div id="toast" role="status">{{toast}}</div>
     </div>
+<template id="reader-template">
+<section class="reader">
+<div class="reader-bar">
+<select v-if="files.length>1" aria-label="原文" :value="alias" @change="open($event.target.value)"><option v-for="f in files" :value="f.alias">{{f.name||f.alias}}</option></select>
+<span class="short grow" v-else :title="active?.name">{{active?.name||alias}}</span>
+<button title="上一页" @click="engine.jump(page-1)">‹</button>
+<input aria-label="页码" class="reader-page" :value="page" @change="engine.jump(Math.floor(+$event.target.value))"><small>/ {{count}}</small><button title="下一页" @click="engine.jump(page+1)">›</button>
+<select aria-label="缩放" v-model="zoom" @change="engine.setZoom(zoom)"><option value="fit">适宽</option><option v-for="z in [0.75,1,1.25,1.5,2]" :value="String(z)">{{z*100}}%</option></select>
+<button aria-label="搜索原文" @click="panel=panel==='search'?'':'search'"><ic n="Search"></ic></button>
+<button aria-label="查看批注" @click="panel=panel==='notes'?'':'notes';selection=null;reload()">批注 {{notes.length||''}}</button>
+<a :href="source" download title="下载原文"><ic n="Download"></ic></a>
+</div>
+<div class="reader-tools" v-if="panel">
+<button class="closepane" @click="panel='';selection=null" aria-label="收起"><ic n="X"></ic></button>
+<div v-if="panel==='search'" class="row"><input v-model="search" class="grow" placeholder="查找论文中的文字" @keydown.enter="find"><button @click="find">{{searching?'搜索中':'查找'}}</button><template v-if="matches.length"><button @click="move(-1)">‹</button>{{cursor+1}}/{{matches.length}}<button @click="move(1)">›</button></template></div>
+<template v-if="panel==='notes'||panel==='selection'">
+<div class="row" v-if="selection"><span class="grow short">{{selection.quote}}</span><button class="outline" @click="quote">引用提问</button></div>
+<div class="row"><input maxlength="1800" :placeholder="submission?'批注对提交人可见':'添加私人批注'" class="grow" v-model.trim="comment" @keydown.enter="comment&&save()"><button class="main" :disabled="!comment" @click="save">保存批注</button></div>
+<div class="row split" v-for="n in notes"><button @click="engine.locate(n)">第 {{n.page}} 页</button><span class="grow">{{n.mine?'':'管理员 · '}}{{n.content}}</span><button v-if="n.mine" @click="erase(n)">删除</button></div>
+</template>
+<template v-if="panel==='compare'">
+<div class="row wrap"><b>图片区域核对</b><button v-for="(label,i) in ['并排','叠加','差异']" :class="mode===i?'main':''" @click="mode=i">{{label}}</button></div>
+<div class="crop" :class="{merge:mode}"><img :src="crops[0]" alt="区域 A"><img :src="crops[1]" alt="区域 B" :style="{mixBlendMode:mode===2?'difference':'normal',opacity:mode===1?blend/100:1}"></div>
+<input v-if="mode===1" type="range" min="0" max="100" v-model="blend" aria-label="叠加透明度">
+<small>相关系数 {{metrics?.correlation?.toFixed(4)}} · 匹配点 {{metrics?.points}} · 旋转 {{metrics?.angle?.toFixed(2)}}° · 缩放 {{metrics?.scale?.toFixed(3)}}。叠加与差异视图按选区尺寸归一化，未做像素配准。</small>
+</template>
+</div>
+<small v-if="loading||error" class="notice">{{error||'正在加载原文…'}}</small>
+<div class="paper-scroll" ref="root"><div ref="pages"></div></div>
+</section></template>
+<template id="log-template"><div class="call-log">
+<div v-for="e in rows" class="split"><small>{{$root.time(e.ts)}}</small><b>{{e.stage}}</b>
+<p v-if="e.requested">请求 {{e.requested}} · {{e.protocol}} · {{e.chars}} 字符 · 上限 {{e.budget}}</p>
+<p v-if="e.reply_chars">响应 {{e.returned||'未提供模型标识'}} · {{e.ms}} ms · {{e.reply_chars}} 字符</p>
+<p v-if="e.input_tokens!=null||e.output_tokens!=null">输入 {{e.input_tokens??'—'}} / 输出 {{e.output_tokens??'—'}} tokens</p>
+<p v-if="e.pages!=null">{{e.pages}} 页或表 · {{e.chars}} 字符</p>
+<p v-if="e.hits!=null">{{e.hits}} 条结果</p><p v-if="e.locations">{{e.locations.join(' · ')}}</p><p v-if="e.error">{{e.error==='truncated'?'输出触及上限':e.error}} · {{e.ms}} ms</p>
+<details v-if="e.counts"><summary>检查计数</summary><p v-for="(v,k) in e.counts">{{k}}　{{v}}</p></details>
+</div></div></template>
+
     <template id="report">
       <div>
         <div class="banner">
           <strong><span class="big">{{r.findings.length}}</span>项待复核</strong
-          ><small>{{r.partial?'部分完成':'核查完成'}} {{r.revision?' · V'+r.revision:''}}</small>
+          ><small>{{r.partial?'部分完成':'本轮结束'}} {{r.revision?' · V'+r.revision:''}}</small>
         </div>
-        <p class="notice" v-if="r.basis">{{r.basis}}</p>
+        <small>{{r.review_mode||'历史报告'}} · {{r.requested||r.model}}<template v-if="r.returned"> · 响应 {{r.returned}}</template></small>
+<div class="evidence-head" v-if="r.sources_read?.length">
+<small>模型取证范围 · 仅核对所列页的片段</small>
+<div class="row wrap"><template v-for="a in r.sources_read">
+<button v-if="$root.modal!=='确认提交'&&$root.pdfs.some(x=>x.alias===a.file)" class="outline mini" @click="$root.point(a)">{{a.file}} · {{a.page}} 页</button>
+<small v-else>{{a.file}} · {{a.page}}</small></template>
+<button class="quiet mini" @click="$root.writeReport(r)">导出可读报告</button></div></div>
+<p class="notice" v-if="r.basis">{{r.basis}}</p>
         <p v-if="!r.findings.length">当前检查未检出差异，仍需核对材料覆盖范围。</p>
         <article class="finding" v-for="f in r.findings">
           <div class="between">
@@ -758,6 +837,11 @@
           </div>
           <h3>{{f.title}}</h3>
           <p>{{f.where}}</p>
+<div class="row wrap" v-if="$root.modal!=='确认提交'&&$root.pdfs.length&&f.anchors?.length">
+<button v-for="(a,i) in f.anchors" class="outline mini" @click="$root.point(a)">定位{{f.anchors.length>1?' '+(i+1):''}} · 第 {{a.page}} 页</button>
+<button class="main mini" v-if="f.metrics&&f.anchors.length===2&&f.anchors.every(a=>a.rects.length)" @click="$root.point(f,true)">对比图片</button></div>
+<p v-if="f.metrics">相关系数 {{f.metrics.correlation?.toFixed(4)}}　匹配点 {{f.metrics.points}}</p>
+<p v-if="f.terms?.length&&f.comparison">（{{f.terms.join(' + ')}}）÷ {{f.terms.length}} = {{f.comparison.recomputed}}</p>
           <div class="comparison" v-if="f.comparison">
             <div><small>原表均值</small><b>{{f.comparison.reported}}</b></div>
             <div><small>等权复算</small><b>{{f.comparison.recomputed}}</b></div>
@@ -780,9 +864,9 @@
           <p v-for="f in r.failed">{{f}}</p>
           <small>{{r.engine}} {{r.version}} · {{r.commit.slice(0,8)}}</small>
         </details>
-        <details class="item" v-if="r.interpretation">
+        <details class="item review-body" v-if="r.interpretation" :open="r.review_mode==='原文取证'">
           <summary>模型建议 · {{r.model}}</summary>
-          <p class="pre">{{r.interpretation}}</p>
+          <review-text :text="r.interpretation" :report="r"></review-text>
         </details>
       </div>
     </template>

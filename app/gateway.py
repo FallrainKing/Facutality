@@ -65,7 +65,11 @@ def endpoint(protocol, raw):
         raise GatewayError(
             "address", "地址必须为 HTTPS，不能含凭据、查询、片段或相对路径。"
         )
-    tail = {"messages": "/messages", "chat": "/chat/completions"}[protocol]
+    tail = {
+        "messages": "/messages",
+        "chat": "/chat/completions",
+        "responses": "/responses",
+    }[protocol]
     p = u.path
     if p.endswith(("/messages", "/chat/completions", "/responses")) and not p.endswith(
         tail
@@ -122,12 +126,43 @@ def text_json(data, protocol):
         return "".join(
             x.get("text", "") for x in data["content"] if x["type"] == "text"
         )
+    if protocol == "responses":
+        if data.get("status") != "completed":
+            raise GatewayError("incomplete", "Responses 未完整返回")
+        return "".join(
+            p["text"]
+            for m in data.get("output", [])
+            for p in m.get("content", [])
+            if p.get("type") == "output_text"
+        )
     item = data["choices"][0]
     stop(item.get("finish_reason"))
     return item["message"]["content"]
 
 
-async def parse(resp, protocol):
+def metadata(data, meta):
+    msg = data.get("message") or data.get("response") or data
+    model = msg.get("model")
+    if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,150}", model):
+        meta["returned"] = model
+    for k, v in (msg.get("usage") or {}).items():
+        if type(v) == int and k in (
+            "prompt_tokens",
+            "completion_tokens",
+            "input_tokens",
+            "output_tokens",
+        ):
+            meta[
+                {
+                    "prompt_tokens": "input_tokens",
+                    "completion_tokens": "output_tokens",
+                }.get(k, k)
+            ] = v
+
+
+async def parse(resp, protocol, meta=None):
+    if meta is None:
+        meta = {}
     stream = "text/event-stream" in resp.headers.get("content-type", "").lower()
     n = 0
     chunks = []
@@ -153,9 +188,17 @@ async def parse(resp, protocol):
             finish = True
             break
         data = json.loads(s)
+        metadata(data, meta)
         if "error" in data or data.get("type") == "error":
             raise GatewayError("stream_error", "网关在流内报告错误。")
-        if protocol == "messages":
+        if protocol == "responses":
+            if data.get("type") == "response.output_text.delta":
+                chunks.append(data["delta"])
+            if data.get("type") == "response.completed":
+                finish = True
+            if data.get("type") in ("response.failed", "response.incomplete"):
+                raise GatewayError("incomplete", "Responses 返回不完整")
+        elif protocol == "messages":
             stop((data.get("delta") or {}).get("stop_reason"))
             if data.get("type") == "message_stop":
                 finish = True
@@ -175,7 +218,9 @@ async def parse(resp, protocol):
             if finish:
                 break
     if not stream:
-        answer = text_json(json.loads("\n".join(chunks)), protocol)
+        body = json.loads("\n".join(chunks))
+        metadata(body, meta)
+        answer = text_json(body, protocol)
     elif not finish:
         raise GatewayError(
             "incomplete", "缺少结束事件，请核对协议、网关超时和流式支持。"
@@ -216,8 +261,15 @@ async def complete(cfg, prompt, transport=None):
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     if cfg.get("token_field") == "max_completion_tokens" and cfg["protocol"] == "chat":
         payload["max_completion_tokens"] = payload.pop("max_tokens")
+    if cfg["protocol"] == "responses":
+        payload.pop("messages")
+        payload.update(
+            input=prompt, max_output_tokens=payload.pop("max_tokens"), store=False
+        )
+    if cfg["protocol"] == "messages" and cfg.get("no_thinking"):
+        payload["thinking"] = {"type": "disabled"}
     try:
-        async with asyncio.timeout(210):
+        async with asyncio.timeout(cfg.get("timeout", 210)):
             # Connect to the validated address without a second DNS lookup. TLS uses the original name.
             dest = (
                 httpx.URL(url).copy_with(host=await resolve(url))
@@ -225,7 +277,7 @@ async def complete(cfg, prompt, transport=None):
                 else httpx.URL(url)
             )
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(90, connect=10),
+                timeout=httpx.Timeout(cfg.get("timeout", 90), connect=10),
                 trust_env=False,
                 transport=transport,
                 follow_redirects=False,
@@ -252,10 +304,12 @@ async def complete(cfg, prompt, transport=None):
                             f"HTTP {code} · "
                             + hints.get(code, "服务商响应异常或发生重定向。"),
                         )
-                    text, stream = await parse(resp, cfg["protocol"])
+                    meta = {}
+                    text, stream = await parse(resp, cfg["protocol"], meta)
                     return {
                         "text": (text.replace(token, "[已隐藏]") if token else text),
                         "stream": stream,
+                        "meta": meta,
                     }
     except (TimeoutError, httpx.TimeoutException):
         raise GatewayError("timeout", "连接或回复超时，未自动重复请求。")

@@ -80,7 +80,7 @@ async def guards(req: Request, call_next):
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         }
     )
     return resp
@@ -158,6 +158,10 @@ def login(body: Login, req: Request, res: Response):
             "用户名或密码不正确",
             401,
         )
+        c.execute(
+            "INSERT INTO member_info(user,last_login) VALUES(?,?) ON CONFLICT(user) DO UPDATE SET last_login=excluded.last_login",
+            (user["id"], now()),
+        )
         token = secrets.token_urlsafe(36)
         c.execute("DELETE FROM logins WHERE expires<=?", (now(),))
         c.execute(
@@ -196,6 +200,7 @@ def change(body: Change, u=Depends(identity)):
             400,
         )
         c.execute("UPDATE users SET pw=? WHERE id=?", (password(body.new), u["id"]))
+        c.execute("DELETE FROM resets WHERE user=?", (u["id"],))
         c.execute("DELETE FROM logins WHERE user=?", (u["id"],))
     return {}
 
@@ -228,7 +233,8 @@ def masked(cfg):
 
 
 class ModelSpec(Body):
-    protocol: Literal["offline", "chat", "messages"]
+    protocol: Literal["offline", "chat", "messages", "responses"]
+    timeout: int = Field(210, ge=10, le=600)
     url: str = Field(max_length=500)
     auth: Literal["bearer", "api_key"]
     model: str = Field(max_length=150)
@@ -240,6 +246,19 @@ class ModelSpec(Body):
 
 
 class SkillSpec(Body):
+    rounds: int = Field(3, ge=1, le=12)
+    disabled_tools: list[
+        Literal[
+            "read_page",
+            "search_paper",
+            "extract_tables",
+            "extract_figures",
+            "inspect_evidence",
+            "compare_images",
+            "verify_statistics",
+            "read_paper",
+        ]
+    ] = Field(default_factory=list, max_length=8)
     scope: Literal["all", "average", "statistic"] = "all"
     prompt: str = Field(min_length=1, max_length=24000)
     format: str = Field(min_length=1, max_length=4000)
@@ -480,12 +499,13 @@ async def upload(
     req: Request,
     files: list[UploadFile] = File(...),
     goal: str = Form("", max_length=1200),
+    consent: bool = Form(False),
     revision: int | None = Form(None),
     dedupe: str = Header(alias="Idempotency-Key", min_length=10, max_length=100),
     u=Depends(identity),
 ):
     require(
-        set((await req.form()).keys()) <= {"files", "goal", "revision"}
+        set((await req.form()).keys()) <= {"files", "goal", "revision", "consent"}
         and not req.query_params,
         "仅接受审查要求和文件",
         422,
@@ -576,6 +596,7 @@ async def upload(
             )
             data = dict(
                 initial=goal.strip(),
+                consent=consent,
                 goal=goal.strip(),
                 history=[],
                 focus=cfg.get("scope", "all"),
@@ -599,7 +620,7 @@ def own(c, j, u):
     return require(
         one(
             c,
-            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (kind NOT IN ('question','test') OR ?='admin')",
+            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (kind NOT IN ('question','test','probe') OR ?='admin')",
             j,
             u["id"],
             u["role"],
@@ -616,6 +637,7 @@ def status(j: str, u=Depends(identity)):
         if row["kind"] == "audit":
             row.update(details(c, j))
         row["result"] = json.loads(row["result"]) if row["state"] == "done" else None
+        row["traces"] = traces(c, j)
         row["note"] = one(
             c, "SELECT note FROM events WHERE job=? ORDER BY seq DESC LIMIT 1", j
         )["note"]
@@ -680,6 +702,8 @@ def cancel(j: str, u=Depends(identity)):
 
 
 class Share(Body):
+    pdf: bool = False
+    data: bool = False
     job_id: str
     recipient: str = ""
 
@@ -688,7 +712,7 @@ class Confirm(Share):
     digest: str
 
 
-def snapshot(c, j, u, recipient):
+def snapshot(c, j, u, recipient, pdf, data):
     r = own(c, j, u)
     require(r["kind"] == "audit" and r["state"] == "done", "尚无完整报告", 409)
     choices = recipients(c, u)
@@ -707,20 +731,20 @@ def snapshot(c, j, u, recipient):
     return {
         "recipient": t["name"],
         "report": json.loads(r["result"]),
-        "digest": hashstr(t["id"] + j + r["result"]),
+        "digest": hashstr(t["id"] + j + r["result"] + dump([pdf, data])),
     }, t["id"]
 
 
 @app.post("/v1/submissions/preview")
 def pre(b: Share, u=Depends(identity)):
     with db() as c:
-        return snapshot(c, b.job_id, u, b.recipient)[0]
+        return snapshot(c, b.job_id, u, b.recipient, b.pdf, b.data)[0]
 
 
 @app.post("/v1/submissions")
 def submit(b: Confirm, u=Depends(identity)):
     with db(True) as c:
-        data, t = snapshot(c, b.job_id, u, b.recipient)
+        data, t = snapshot(c, b.job_id, u, b.recipient, b.pdf, b.data)
         require(
             hmac.compare_digest(data["digest"], b.digest), "报告已变更，请重新预览", 409
         )
@@ -728,11 +752,30 @@ def submit(b: Confirm, u=Depends(identity)):
             "INSERT OR IGNORE INTO submissions(id,job,teacher,report,ts) VALUES(?,?,?,?,?)",
             (uid(), b.job_id, t, dump(data["report"]), now()),
         )
-        return require(
+        entry = require(
             one(c, "SELECT id FROM submissions WHERE job=? and teacher=?", b.job_id, t),
             "本轮已提交给其他管理员",
             409,
         )
+        old = one(
+            c, "select pdf,data from access_files where submission=?", entry["id"]
+        )
+        require(
+            (
+                not old
+                and not one(
+                    c, "SELECT 1 FROM submissions WHERE id=? AND opened=1", entry["id"]
+                )
+            )
+            or (old and bool(old["pdf"]) == b.pdf and bool(old["data"]) == b.data),
+            "已提交的授权不能通过重复提交更改",
+            409,
+        )
+        c.execute(
+            "INSERT OR IGNORE INTO access_files VALUES(?,?,?)",
+            (entry["id"], b.pdf, b.data),
+        )
+        return entry
 
 
 @app.delete("/v1/submissions/{sid}")
@@ -743,7 +786,7 @@ def withdraw(sid: str, u=Depends(identity)):
                 "DELETE FROM submissions WHERE id=? AND opened=0 AND job IN (SELECT id FROM jobs WHERE owner=?)",
                 (sid, u["id"]),
             ).rowcount,
-            "教师已读或提交不可用",
+            "管理员已读或提交不可用",
             409,
         )
     return {}
@@ -782,6 +825,7 @@ def view(sid: str, u=Depends(admin)):
         row = authorized(c, sid, u)
         c.execute("UPDATE submissions SET opened=1 WHERE id=?", (sid,))
         row["report"] = json.loads(row["report"])
+        row["files"] = shared_files(c, row["id"], row["job"])
         # Comparison uses only previously opened, explicitly shared snapshots.
         # Never expose the private session, filenames or the student's round count.
         prior = one(
@@ -810,6 +854,7 @@ def view(sid: str, u=Depends(admin)):
         )
         for q in row["questions"]:
             q["result"] = json.loads(q["result"]) if q["result"] else None
+            q["traces"] = traces(c, q["id"])
         return row
 
 
@@ -863,7 +908,8 @@ def workspace(u=Depends(identity)):
 
 def labels(cfg):
     return dict(
-        model=cfg.get("model_name") or cfg.get("model") or "离线复算",
+        model=cfg.get("model") or "离线复算",
+        display=cfg.get("model_name", ""),
         skill=cfg.get("skill_name", "综合审查"),
         mode=cfg["protocol"],
         external=cfg["protocol"] != "offline"
@@ -894,6 +940,11 @@ def member(mid: str, b: Member, u=Depends(admin)):
                 "该管理员有待复核的报告",
                 409,
             )
+        c.execute("DELETE FROM resets WHERE user=?", (mid,))
+        c.execute(
+            "INSERT INTO actions VALUES(?,?,?,?)",
+            (u["id"], mid, "停用" if b.disabled else "设置权限 · " + b.role, now()),
+        )
         c.execute("UPDATE users SET role=? WHERE id=?", (b.role, mid))
         c.execute(
             "INSERT OR IGNORE INTO disabled VALUES(?)"
@@ -939,7 +990,10 @@ def library(u=Depends(admin)):
             row["spec"] = cfg
         t["members"] = many(
             c,
-            "SELECT id,name,role, id IN (SELECT user FROM disabled) AS disabled FROM users WHERE course=? ORDER BY name",
+            """SELECT u.id,u.name,u.role,u.id IN (SELECT user FROM disabled) AS disabled,m.created,m.last_login,
+        (SELECT count(*) from jobs j where j.owner=u.id and j.kind='audit') as audits,
+        (SELECT count(*) from jobs j join submissions s on s.job=j.id where j.owner=u.id) as submitted
+        FROM users u left join member_info m on m.user=u.id WHERE u.course=? ORDER BY u.name""",
             u["course"],
         )
         t["history"] = many(
@@ -965,6 +1019,19 @@ def library(u=Depends(admin)):
                 COMMIT,
             )
         ]
+        t["connected"] = [
+            r["mid"]
+            for r in many(
+                c,
+                """SELECT DISTINCT json_extract(config,'$.model_id') mid FROM jobs j JOIN users u ON u.id=j.owner WHERE u.course=? AND j.state='done' and j.kind IN ('probe','test')""",
+                u["course"],
+            )
+        ]
+        t["actions"] = many(
+            c,
+            "select a.name actor,b.name subject,x.action,x.ts from actions x join users a on a.id=x.actor join users b on b.id=x.subject where a.course=? order by x.rowid desc limit 30",
+            u["course"],
+        )
         t["commit"] = COMMIT
         return t
 
@@ -1044,8 +1111,14 @@ def activate(b: Pair, u=Depends(admin)):
                 "SELECT 1 FROM jobs j JOIN users a ON j.owner=a.id WHERE a.course=? AND j.kind='test' AND j.config=? AND j.state='done'",
                 u["course"],
                 dump(cfg),
+            )
+            or one(
+                c,
+                """select 1 from jobs j join users a on a.id=j.owner where a.course=? and j.state='done' and j.kind in ('probe','test') and json_extract(j.config,'$.model_id')=?""",
+                u["course"],
+                b.model_id,
             ),
-            "请先试跑该组合",
+            "请先测试所选模型的连接",
             409,
         )
         rev = t["active"] + 1
@@ -1055,6 +1128,20 @@ def activate(b: Pair, u=Depends(admin)):
         c.execute(
             "UPDATE courses SET active=?,version=version+1,draft=? WHERE id=?",
             (rev, dump(cfg), u["course"]),
+        )
+        c.execute(
+            "INSERT INTO actions VALUES(?,?,?,?)",
+            (
+                u["id"],
+                u["id"],
+                "启用 V"
+                + str(rev)
+                + " · "
+                + cfg["model_name"]
+                + " / "
+                + cfg["skill_name"],
+                now(),
+            ),
         )
         return {"rev": rev}
 
@@ -1073,8 +1160,15 @@ def details(c, j):
     )
     for m in turns:
         m["result"] = json.loads(m["result"]) if m["state"] == "done" else None
+        m["traces"] = traces(c, m["id"])
     return dict(
         plan=json.loads(a["plan"]) if a else None,
+        grants=one(
+            c,
+            "SELECT pdf,data FROM access_files f JOIN submissions s ON s.id=f.submission WHERE s.job=?",
+            j,
+        ),
+        traces=traces(c, j),
         messages=turns,
         events=many(c, "SELECT status,note,ts FROM events WHERE job=? ORDER BY seq", j),
         **labels(frozen(c, j)[1]),
@@ -1179,3 +1273,236 @@ def follow(j: str, b: Ask, u=Depends(identity)):
             (now(), j),
         )
         return {"id": i}
+
+
+def traces(c, j):
+    return [
+        {"ts": r["ts"], "stage": r["stage"], **json.loads(r["payload"])}
+        for r in many(
+            c, "SELECT ts,stage,payload FROM traces WHERE job=? ORDER BY id", j
+        )
+    ]
+
+
+@app.post("/v1/library/probe/{mid}", status_code=202)
+def probe(mid: str, u=Depends(admin)):
+    with db(True) as c:
+        m = getprofile(c, u, mid, "model")
+        cfg = json.loads(m["payload"])
+        require(cfg["protocol"] != "offline", "离线模式无需模型连接", 422)
+        return {"id": job(c, u["id"], "probe", cfg | dict(model_id=mid), 0)}
+
+
+def member_link(c, mid, u):
+    require(
+        one(
+            c,
+            "select id from users where id=? and course=? and role='user' and id not in (select user from disabled)",
+            mid,
+            u["course"],
+        ),
+        "仅能为启用的普通用户生成链接",
+        409,
+    )
+    token = secrets.token_urlsafe(36)
+    exp = now() + 1800
+    c.execute(
+        "INSERT OR REPLACE INTO resets VALUES(?,?,?,?)",
+        (hashstr(token), mid, exp, u["id"]),
+    )
+    c.execute(
+        "INSERT INTO actions VALUES(?,?,?,?)",
+        (u["id"], mid, "生成一次性密码链接", now()),
+    )
+    return dict(token=token, expires=exp)
+
+
+class NewUser(Body):
+    name: str = Field(min_length=2, max_length=44)
+
+
+@app.post("/v1/members")
+def create_member(b: NewUser, u=Depends(admin)):
+    with db(True) as c:
+        require(
+            not one(c, "select 1 from users where name=?", b.name),
+            "此用户名已注册",
+            409,
+        )
+        adduser(c, b.name, secrets.token_urlsafe(40), "user", u["course"])
+        return member_link(
+            c, one(c, "select id from users where name=?", b.name)["id"], u
+        )
+
+
+@app.post("/v1/members/{mid}/reset")
+def reset_member(mid: str, u=Depends(admin)):
+    with db(True) as c:
+        return member_link(c, mid, u)
+
+
+class NewPassword(Body):
+    token: str = Field(min_length=32, max_length=100)
+    password: str = Field(min_length=12, max_length=160)
+
+
+@app.post("/v1/reset")
+def use_reset(b: NewPassword):
+    with db(True) as c:
+        entry = require(
+            one(
+                c,
+                """select r.user from resets r join users u on u.id=r.user join users a on a.id=r.issuer
+             where digest=? and expires>? and u.role='user' and a.role='admin' and a.course=u.course
+             and not exists(select 1 from disabled d where d.user in (u.id,a.id))""",
+                hashstr(b.token),
+                now(),
+            ),
+            "链接已失效，请申请新链接",
+            400,
+        )
+        mid = entry["user"]
+        c.execute("UPDATE users SET pw=? WHERE id=?", (password(b.password), mid))
+        c.execute("DELETE FROM logins WHERE user=?", (mid,))
+        c.execute("DELETE FROM resets WHERE user=?", (mid,))
+        c.execute(
+            "INSERT INTO actions VALUES(?,?,?,?)", (mid, mid, "完成密码重置", now())
+        )
+        return {}
+
+
+def manifest(c, j):
+    return json.loads(one(c, "SELECT files FROM jobs WHERE id=?", j)["files"])
+
+
+def shared_files(c, sid, j):
+    grant = one(c, "SELECT * FROM access_files WHERE submission=?", sid)
+    if not grant:
+        return []
+    return [
+        dict(alias=f["alias"], sha256=f["sha256"])
+        for f in manifest(c, j)
+        if grant["pdf" if f["alias"].endswith(".pdf") else "data"]
+    ]
+
+
+class Grant(Body):
+    pdf: bool = False
+    data: bool = False
+
+
+@app.post("/v1/submissions/{sid}/grant")
+def grant(sid: str, b: Grant, u=Depends(identity)):
+    with db(True) as c:
+        require(
+            one(
+                c,
+                "select 1 from submissions s join jobs j on s.job=j.id where s.id=? and j.owner=?",
+                sid,
+                u["id"],
+            )
+        )
+        c.execute(
+            "INSERT INTO access_files VALUES(?,?,?) ON CONFLICT(submission) DO UPDATE SET pdf=max(pdf,excluded.pdf),data=max(data,excluded.data)",
+            (sid, b.pdf, b.data),
+        )
+        return {}
+
+
+def access(c, j, alias, u, sid):
+    if sid:
+        require(u["role"] == "admin")
+        s = authorized(c, sid, u)
+        require(s["opened"] and s["job"] == j)
+        files = shared_files(c, sid, j)
+    else:
+        own(c, j, u)
+        files = manifest(c, j)
+    return require(
+        next((f for f in files if f["alias"] == alias), None), "文件不存在或未授权", 404
+    )
+
+
+@app.get("/v1/papers/{j}/{alias}")
+def original(j: str, alias: str, submission: str = "", u=Depends(identity)):
+    with db() as c:
+        f = access(c, j, alias, u, submission)
+    path = DATA / "runs" / j / "in" / f["alias"]
+    require(path.is_file() and not path.is_symlink(), "原文件不可用", 404)
+    with path.open("rb") as stream:
+        require(
+            hashlib.file_digest(stream, "sha256").hexdigest() == f["sha256"],
+            "原文校验未通过",
+            409,
+        )
+    return FileResponse(
+        path,
+        media_type="application/pdf"
+        if alias.endswith(".pdf")
+        else "application/octet-stream",
+        filename=alias,
+        content_disposition_type="inline" if alias.endswith(".pdf") else "attachment",
+        headers={"Cache-Control": "private,no-store"},
+    )
+
+
+class Note(Body):
+    page: int = Field(ge=1, le=100000)
+    rects: list[tuple[float, float, float, float]] = Field(max_length=100)
+    content: str = Field(min_length=1, max_length=1800)
+
+
+@app.get("/v1/papers/{j}/{alias}/notes")
+def notes(j: str, alias: str, submission: str = "", u=Depends(identity)):
+    with db() as c:
+        access(c, j, alias, u, submission)
+        rows = many(
+            c,
+            """SELECT id,page,rects,content,ts,author=? as mine FROM annotations
+        WHERE job=? AND alias=? AND (author=? OR (?='' AND submission IS NOT NULL)) ORDER BY ts""",
+            u["id"],
+            j,
+            alias,
+            u["id"],
+            submission,
+        )
+        for x in rows:
+            x["rects"] = json.loads(x["rects"])
+        return rows
+
+
+@app.post("/v1/papers/{j}/{alias}/notes")
+def annotate(j: str, alias: str, b: Note, submission: str = "", u=Depends(identity)):
+    with db(True) as c:
+        access(c, j, alias, u, submission)
+        require(
+            all(all(-0.01 <= v <= 1.01 for v in rect) for rect in b.rects),
+            "无效的选区",
+            422,
+        )
+        c.execute(
+            "INSERT INTO annotations VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                uid(),
+                j,
+                u["id"],
+                submission or None,
+                alias,
+                b.page,
+                dump(b.rects),
+                b.content,
+                now(),
+            ),
+        )
+    return {}
+
+
+@app.delete("/v1/notes/{nid}")
+def erase(nid: str, u=Depends(identity)):
+    with db(True) as c:
+        require(
+            c.execute(
+                "DELETE FROM annotations WHERE id=? AND author=?", (nid, u["id"])
+            ).rowcount
+        )
+    return {}

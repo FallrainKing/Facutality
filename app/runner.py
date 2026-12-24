@@ -10,6 +10,7 @@ from collections import Counter
 
 from .db import many, COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
 from .gateway import GatewayError, complete
+from . import investigate as agent
 
 FIXTURE = "method,A↑,B↑,C↑,D↑,avg\nBase,83.0,85.0,82.0,86.0,84.0\nTest,86.0,88.0,84.0,86.0,87.5\n"
 
@@ -231,6 +232,14 @@ async def audit(j, cfg):
         raise Failed("审查脚本未生成有效报告，请核对材料格式和资源限制。")
     raw = json.loads(out.read_text())
     report = normalize(raw, cfg, files)
+    if j["kind"] == "audit":
+        agent.anchor(report, raw, agent.pages(j["id"]))
+        agent.trace(
+            j["id"],
+            "工具 · ai-gengtongxue",
+            hits=len(report["findings"]),
+            counts=report["counts"],
+        )
     if rc == 2:
         report["partial"] = True
     if j["kind"] == "test" and not any(
@@ -306,7 +315,11 @@ def checkpoint(j, a, state, note, report=None):
 
 
 async def planning(j, cfg, a):
-    step(j["id"], "planning", "分析材料类型与审查要求")
+    step(j["id"], "planning", "提取正文、图表和页码索引")
+    idx = await agent.index(j["id"], args_for(DATA / "runs" / j["id"], cfg))
+    a["indexed"] = sum(len(x) for x in idx.values())
+    a["incomplete"] = any(not idx.get(f["alias"]) for f in json.loads(j["files"]))
+    a["context"] = bool(a.get("consent") and a["indexed"])
     types = Counter(f["alias"].split(".")[-1].upper() for f in json.loads(j["files"]))
     material = "、".join(f"{n} 份 {typ}" for typ, n in types.items())
     scopes = {"average": "均值|平均|加权", "statistic": "统计|显著|[pP] ?值|[tT] ?检验"}
@@ -354,7 +367,28 @@ async def planning(j, cfg, a):
             + a["goal"]
         )
         try:
-            reply = (await infer(cfg, prompt, "plan"))["text"].strip()
+            if a["context"]:
+                prompt = (
+                    agent.GUARD
+                    + "\n"
+                    + cfg["prompt"]
+                    + "\n用户目标："
+                    + a["goal"]
+                    + "\n材料索引："
+                    + dump(agent.outline(idx))[:4700]
+                    + "\n已有工具范围："
+                    + dump(a["steps"])
+                    + "\n请用中文列出针对该文的 2 至 5 个具体核验步骤，结合真实章节、图表或统计方法，不提前宣告结果。每步一行，直接输出纯文本。"
+                )
+            reply = (await agent.call(j["id"], cfg, "审查规划", prompt, 2048))[
+                "text"
+            ].strip()
+            if a["context"]:
+                lines = [v.strip()[:300] for v in reply.splitlines() if v.strip()]
+                if len(lines) >= 2:
+                    a["steps"] = lines[:6]
+                    reply = "请确认本轮核查范围，或补充要求。"
+
             label, _, detail = reply.partition("\n")
             if label.strip() in ("均值", "统计", "综合") and detail.strip():
                 a["advice"] = detail.strip()
@@ -476,7 +510,67 @@ async def chat(j, cfg):
         + q["question"],
     )
     try:
-        advice = (await infer(cfg, prompt, "answer"))["text"]
+        with db() as c:
+            run = (
+                q["parent"]
+                if private
+                else one(c, "SELECT job FROM submissions WHERE id=?", q["parent"])[
+                    "job"
+                ]
+            )
+            plan = one(c, "SELECT plan FROM agents WHERE job=?", run)
+            access = (
+                one(
+                    c,
+                    "SELECT pdf,data FROM access_files WHERE submission=?",
+                    q["parent"],
+                )
+                if not private
+                else {}
+            )
+        if plan and json.loads(plan["plan"]).get("context"):
+            idx = agent.pages(run)
+            allowed = {
+                k: v
+                for k, v in idx.items()
+                if private or access and access["pdf" if k.endswith(".pdf") else "data"]
+            }
+            source = []
+            for f in findings[:4]:
+                for a in f.get("anchors", [])[:1]:
+                    if a["file"] in allowed:
+                        source += agent.tool(
+                            allowed, report, dict(tool="read_page", **a)
+                        )
+            match = re.search(r"第\s*(\d+)\s*页", q["question"])
+            if match:
+                file = next(
+                    (n for n in allowed if n in q["question"]), next(iter(allowed), "")
+                )
+                source = (
+                    agent.tool(
+                        allowed,
+                        report,
+                        dict(tool="read_page", file=file, page=match[1]),
+                    )
+                    + source
+                )
+            if not source and allowed:
+                source = agent.tool(allowed, report, dict(tool="read_page", page=1))
+            prompt = (
+                agent.GUARD
+                + "\n"
+                + cfg["prompt"]
+                + "\n报告证据："
+                + dump(findings[:4])[:3400]
+                + "\n授权原文："
+                + dump(source)[:4000]
+                + "\n对话记录："
+                + history[-1500:]
+                + "\n请结合已核实证据和页码回答："
+                + q["question"]
+            )
+        advice = (await agent.call(j["id"], cfg, "报告追问", prompt, 4096))["text"]
         return {"text": evidence + "\n\n" + advice, "advice": advice}
     except GatewayError as e:
         return {"text": evidence + "\n\n模型未能回答。" + str(e)}
@@ -484,6 +578,18 @@ async def chat(j, cfg):
 
 async def process(j):
     cfg = json.loads(j["config"])
+    if j["kind"] == "probe":
+        step(j["id"], "model", "正在向所选模型发送测试请求")
+        result = await agent.call(
+            j["id"],
+            cfg,
+            "测试连接",
+            "这是接口连通性测试，请仅用中文回答连接成功。",
+            1024,
+        )
+        return dict(
+            requested=cfg["model"], reply=result["text"][:90], **result.get("meta", {})
+        )
     if j["kind"] in ("question", "follow"):
         return await chat(j, cfg)
     with db() as c:
@@ -498,6 +604,11 @@ async def process(j):
     else:
         report = await audit(j, cfg)
         if a:
+            if a.get("incomplete"):
+                report["partial"] = True
+                report["warnings"].append(
+                    "部分附件无法建立文本索引，仅能使用可读的脚本证据。"
+                )
             scope = a["focus"]
             if scope != "all":
                 report["findings"] = [
@@ -552,7 +663,17 @@ async def process(j):
                 + report.get("basis", "")
                 + " 请给出复核建议。",
             )
-            answer = await infer(cfg, prompt, "report")
+            if a and a.get("context"):
+                answer = await agent.investigate(
+                    j["id"], cfg, a, report, agent.pages(j["id"])
+                )
+            elif a or j["kind"] == "test":
+                answer = await agent.call(j["id"], cfg, "分类解读", prompt)
+            else:
+                answer = await infer(cfg, prompt, "report")
+            report["requested"] = cfg["model"]
+            report["returned"] = answer.get("meta", {}).get("returned")
+            report["review_mode"] = "原文取证" if a and a.get("context") else "分类解读"
             report["interpretation"] = answer["text"]
             report["response_mode"] = "SSE" if answer["stream"] else "JSON"
         except Exception as exc:
@@ -565,6 +686,8 @@ async def process(j):
                 getattr(exc, "code", type(exc).__name__),
                 j["id"],
             )
+    if not report.get("interpretation"):
+        report["review_mode"] = "仅脚本检查"
     return report
 
 
@@ -594,7 +717,12 @@ async def worker():
                 continue
             payload = dump(result)
             status = "done"
-            note = "已生成结果"
+            note = (
+                "已生成结果"
+                if j["kind"] != "audit"
+                else ("部分完成 · " if result.get("partial") else "")
+                + result.get("review_mode", "审查完成")
+            )
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise

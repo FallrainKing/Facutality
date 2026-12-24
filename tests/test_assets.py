@@ -21,6 +21,9 @@ def test_workbench_assets():
             assert b"<!doctype" not in asset.content.lower()
             if path.endswith(".css"):
                 assert asset.headers["content-type"].startswith("text/css")
+                if path.endswith("/reader.css"):
+                    assert ".pdf-page" in asset.text and ".textLayer" in asset.text
+                    continue
                 assert ".layout" in asset.text and "[v-cloak]" in asset.text
             if path.endswith(".js"):
                 assert "javascript" in asset.headers["content-type"]

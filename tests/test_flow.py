@@ -346,3 +346,86 @@ def test_agent(env):
     answer = wait(t, q)
     assert "÷" in answer["text"] and answer["advice"]
     assert t.get(p + "/reports").json()[0]["messages"][0]["result"] == answer
+
+
+def test_passwords_and_audit_log(env):
+    t, s, _ = env
+    name = "reset-separate"
+    assert s.post("/v1/members", json={"name": name}).status_code == 403
+    first = t.post("/v1/members", json={"name": name}).json()
+    members = t.get("/v1/library").json()["members"]
+    user = next(x for x in members if x["name"] == name)
+    assert user["created"]
+    path = "/v1/members/" + user["id"] + "/reset"
+    assert (
+        t.post(
+            "/v1/members/" + t.get("/v1/me").json()["id"] + "/reset", json={}
+        ).status_code
+        == 409
+    )
+    assert s.post(path, json={}).status_code == 403
+    second = t.post(path, json={}).json()
+    data = dict(password="replace-this-password", token=second["token"])
+    assert s.post("/v1/reset", json=data | {"token": first["token"]}).status_code == 400
+    assert s.post("/v1/reset", json=data).status_code == 200
+    assert s.post("/v1/reset", json=data).status_code == 400
+    from app.main import app
+
+    x = TestClient(app, headers={"X-Facutality": "1"})
+    assert (
+        x.post("/v1/login", json=dict(name=name, password=data["password"])).status_code
+        == 200
+    )
+    third = t.post(path, json={}).json()
+    assert x.get("/v1/me").status_code == 200
+    assert x.post("/v1/reset", json=data | {"token": third["token"]}).status_code == 200
+    assert x.get("/v1/me").status_code == 401
+    assert second["token"] not in t.get("/v1/library").text
+
+
+def test_grants(env):
+    t, s, o = env
+    doc = pymupdf.open()
+    doc.new_page().insert_text((30, 30), "A real PDF for testing file access and notes")
+    sid = s.post("/v1/sessions", json={"name": "private"}).json()["id"]
+    j = s.post(
+        "/v1/sessions/" + sid + "/batches",
+        files={"files": ("private.pdf", doc.tobytes(), "application/pdf")},
+        headers={"Idempotency-Key": uuid.uuid4().hex},
+    ).json()["id"]
+    wait(s, j)
+    path = "/v1/papers/" + j + "/01.pdf"
+    assert t.get(path).status_code == 404
+    assert s.get(path).content == doc.tobytes() or s.get(path).content.startswith(
+        b"%PDF"
+    )
+    body = {"job_id": j}
+
+    def preview(body):
+        return s.post("/v1/submissions/preview", json=body).json()["digest"]
+
+    d = preview(body)
+    assert (
+        s.post("/v1/submissions", json=body | dict(pdf=True, digest=d)).status_code
+        == 409
+    )
+    sub = s.post("/v1/submissions", json=body | dict(digest=d)).json()["id"]
+    shared = path + "?submission=" + sub
+    api = "/v1/submissions/" + sub
+    assert t.get(shared).status_code == 403
+    assert t.post(api + "/open", json={}).json()["files"] == []
+    assert t.get(shared).status_code == 404
+    assert s.post(api + "/grant", json={"pdf": True}).status_code == 200
+    assert t.get(shared).content.startswith(b"%PDF")
+    assert (
+        t.get(path.replace("01.pdf", "02.pdf") + "?submission=" + sub).status_code
+        == 404
+    )
+    note = dict(page=1, rects=[[0.1, 0.1, 0.1, 0.1]], content="private-note")
+    assert s.post(path + "/notes", json=note).status_code == 200
+    notes = path + "/notes?submission=" + sub
+    assert t.get(notes).json() == []
+    assert t.post(notes, json=note | dict(content="feedback")).status_code == 200
+    assert len(s.get(path + "/notes").json()) == 2
+    assert len(t.get(notes).json()) == 1
+    assert s.delete("/v1/notes/" + t.get(notes).json()[0]["id"]).status_code == 403

@@ -5,6 +5,41 @@ const terminal = (s) => ["done", "failed", "cancelled"].includes(s);
 const app = createApp({
   data: () => ({
     me: null,
+    readerOn: true,
+    consent: false,
+    sharePdf: false,
+    shareData: false,
+    shareSerial: 0,
+    resetToken: location.hash.startsWith("#reset=")
+      ? location.hash.slice(7)
+      : "",
+    resetLink: "",
+    newUser: "",
+    memberFilter: "",
+    targetName: "",
+    newConfirm: "",
+    createAndUse: false,
+    tools: [
+      "read_page",
+      "read_paper",
+      "search_paper",
+      "extract_tables",
+      "extract_figures",
+      "compare_images",
+      "verify_statistics",
+      "inspect_evidence",
+    ],
+    toolNames: [
+      "读取页码",
+      "读取章节",
+      "原文搜索",
+      "查找表格",
+      "定位插图",
+      "读取图片比对",
+      "核对统计及均值",
+      "查阅证据",
+    ],
+    lastProbe: null,
     username: "",
     password: "",
     register: false,
@@ -48,6 +83,21 @@ const app = createApp({
     uploadKey: "",
   }),
   computed: {
+    pdfs() {
+      return (
+        this.opened?.files ||
+        (this.work && this.run?.files) ||
+        []
+      ).filter((f) => f.alias.endsWith(".pdf"));
+    },
+    reading() {
+      return !!(this.readerOn && this.pdfs.length);
+    },
+    members() {
+      return (this.lib?.members || []).filter((m) =>
+        m.name.toLowerCase().includes(this.memberFilter.toLowerCase()),
+      );
+    },
     admin() {
       return this.me?.role === "admin";
     },
@@ -76,24 +126,21 @@ const app = createApp({
       const old = this.previous.findings.map((x) => x.code),
         now = this.report.findings.map((x) => x.code);
       return [...new Set(old.filter((x) => !now.includes(x)))]
-        .map((k) => this.previous.findings.find((f) => f.code === k).title + "，本轮未检出。")
+        .map(
+          (k) =>
+            this.previous.findings.find((f) => f.code === k).title +
+            "，本轮未检出。",
+        )
         .join("");
     },
     ended() {
       return !this.run || terminal(this.run.state);
     },
     working() {
-      return !this.ended && !["planned", "paused", "clarify"].includes(this.run.state);
-    },
-    progress() {
-      const n = this.plan?.steps?.length || 3;
-      return this.report
-        ? n
-        : ["model", "clarify"].includes(this.run.state)
-          ? n - 1
-          : this.run.state === "audit"
-            ? 1
-            : 0;
+      return (
+        !this.ended &&
+        !["planned", "paused", "clarify"].includes(this.run.state)
+      );
     },
     waiting() {
       return this.run?.messages.some((m) => !terminal(m.state));
@@ -114,13 +161,17 @@ const app = createApp({
     canSend() {
       return this.files.length
         ? this.ended
-        : !!this.draft.trim() && !this.waiting && (this.ended || this.run?.state === "planned");
+        : !!this.draft.trim() &&
+            !this.waiting &&
+            (this.ended || this.run?.state === "planned");
     },
     pending() {
       return this.inbox.filter((x) => x.state === "待复核").length;
     },
     incoming() {
-      return this.inbox.filter((x) => this.inFilter === "全部" || x.state === this.inFilter);
+      return this.inbox.filter(
+        (x) => this.inFilter === "全部" || x.state === this.inFilter,
+      );
     },
     filtered() {
       return this.sessions.filter(
@@ -142,7 +193,10 @@ const app = createApp({
       return this.edit.spec;
     },
     verified() {
-      return this.lib?.verified.includes(this.modelId + ":" + this.skillId);
+      return (
+        this.lib?.connected.includes(this.modelId) ||
+        this.lib?.verified.includes(this.modelId + ":" + this.skillId)
+      );
     },
     activePair() {
       const a = this.lib?.history[0];
@@ -150,6 +204,149 @@ const app = createApp({
     },
   },
   methods: {
+    async resetAccount() {
+      if (this.newpw !== this.newConfirm) return this.hint("两次密码不一致");
+      await this.api("reset", { token: this.resetToken, password: this.newpw });
+      this.newpw = "";
+      this.newConfirm = "";
+      this.resetToken = "";
+      this.hint("密码已更新，请重新登录");
+    },
+    async resetFor(m) {
+      if (m && !confirm("为 " + m.name + " 生成重置链接？上次链接将失效。"))
+        return;
+      const data = await this.api(
+        m ? "members/" + m.id + "/reset" : "members",
+        m ? {} : { name: this.newUser },
+      );
+      this.resetLink = location.origin + "/#reset=" + data.token;
+      this.targetName = m?.name || this.newUser;
+      this.newUser = "";
+      this.modal = "一次性密码链接";
+      await this.library();
+    },
+    async copyReset() {
+      try {
+        await navigator.clipboard.writeText(this.resetLink);
+        this.hint("链接已复制");
+      } catch {
+        this.$refs.resetfield.select();
+        this.hint("请复制选中的链接");
+      }
+    },
+    async quote(text) {
+      if (this.opened) {
+        this.question = text;
+        await nextTick();
+        document.querySelector('[placeholder="针对报告追问"]')?.focus();
+      } else {
+        this.show = false;
+        this.draft = text;
+        await nextTick();
+        document.querySelector(".composer textarea")?.focus();
+      }
+    },
+    async point(a, compare = false) {
+      const hidden = !this.reading;
+      this.readerOn = true;
+      await nextTick();
+      if (hidden && this.$refs.reader) await this.$refs.reader.ready;
+      if (this.$refs.reader)
+        await (compare
+          ? this.$refs.reader.compare(a)
+          : this.$refs.reader.locate(a));
+    },
+    async reuse() {
+      if (!this.run) return;
+      const job = this.rid;
+      const next = [];
+      for (const f of this.run.files) {
+        const res = await fetch("/v1/papers/" + job + "/" + f.alias);
+        if (!res.ok) throw Error("原文不可用");
+        next.push(new File([await res.blob()], f.name));
+      }
+      if (this.rid !== job) return;
+      this.files = next;
+      this.consent = false;
+      this.show = false;
+      this.uploadKey = "";
+      this.draft = "";
+      this.hint("已添加原材料，请确认本轮模型和核查要求");
+    },
+    async grantExtra(data) {
+      if (
+        !confirm(
+          "确认向该报告的接收管理员补充授权" +
+            (data ? "原始数据" : "论文原文") +
+            "？",
+        )
+      )
+        return;
+      await this.api("submissions/" + this.run.submission + "/grant", {
+        pdf: !data,
+        data,
+      });
+      await this.loadRuns();
+      this.hint("已补充授权");
+    },
+    async connection(mid = this.modelId) {
+      this.testing = true;
+      this.testNote = "正在验证模型连接…";
+      this.lastProbe = null;
+      try {
+        const { id } = await this.api("library/probe/" + mid, {});
+        for (let i = 0; i < 620; i++) {
+          await sleep(1050);
+          const r = await this.api("runs/" + id);
+          if (!terminal(r.state)) continue;
+          if (!r.result) {
+            this.testNote = r.note;
+            return false;
+          }
+          const z = r.result,
+            info = r.traces.at(-1);
+          await this.library();
+          this.lastProbe = mid;
+          this.testNote =
+            "已连接 · 请求 " +
+            z.requested +
+            " / 返回 " +
+            (z.returned || "未提供模型 ID") +
+            " · " +
+            info.ms +
+            " ms\n" +
+            z.reply;
+          return true;
+        }
+        this.testNote = "尚未收到结果，请稍后刷新";
+        return false;
+      } catch (e) {
+        this.testNote = e.message;
+        return false;
+      } finally {
+        this.testing = false;
+      }
+    },
+    async applySelection() {
+      await this.lock(async () => {
+        const pair = this.pair();
+        if (!this.verified) {
+          if (
+            this.models.find((m) => m.id === pair.model_id)?.spec.protocol ===
+            "offline"
+          ) {
+            await this.testPair();
+            if (!this.verified) return;
+          } else if (!(await this.connection(pair.model_id))) return;
+        }
+        if (pair.model_id !== this.modelId || pair.skill_id !== this.skillId)
+          return;
+        await this.api("library/activate", pair);
+        await this.library(true);
+        await this.refresh();
+        this.hint("新审查已切换为 " + this.ws.model);
+      });
+    },
     async api(path, body, method, headers = {}) {
       const options = {
         method: method || (body ? "POST" : "GET"),
@@ -204,12 +401,19 @@ const app = createApp({
         failed: "失败",
         cancelled: "已取消",
       })[s],
-    scopeName: (s) => ({ all: "综合审查", average: "均值复算", statistic: "统计检验" })[s],
+    scopeName: (s) =>
+      ({ all: "综合审查", average: "均值复算", statistic: "统计检验" })[s],
     summary(r) {
       const f = r.findings[0];
       const avg = r.findings.find((x) => x.comparison)?.comparison,
         stat = r.findings.some((x) => x.code === "statistic");
-      if (avg && r.findings.length === 2 && stat && !r.partial && r.basis === "用户确认等权")
+      if (
+        avg &&
+        r.findings.length === 2 &&
+        stat &&
+        !r.partial &&
+        r.basis === "用户确认等权"
+      )
         return (
           "等权均值为 " +
           avg.recomputed +
@@ -222,7 +426,9 @@ const app = createApp({
       return (
         (f
           ? f.observation +
-            (r.findings.length > 1 ? " 另有 " + (r.findings.length - 1) + " 项线索。" : "")
+            (r.findings.length > 1
+              ? " 另有 " + (r.findings.length - 1) + " 项线索。"
+              : "")
           : "本轮未发现可复算的差异，请查看检查范围。") +
         (r.partial ? " 部分检查或模型解读未完成。" : "")
       );
@@ -269,11 +475,18 @@ const app = createApp({
       try {
         const periodic = ++this.tick % 6 === 0;
         if (periodic) await this.refresh();
-        if (this.work && this.sid && (periodic || this.working || this.waiting)) {
+        if (
+          this.work &&
+          this.sid &&
+          (periodic || this.working || this.waiting)
+        ) {
           const active = this.working || this.waiting;
           const old = this.run?.feedback;
           await this.loadRuns();
-          if (this.run?.feedback && this.run.feedback !== old) this.bottom();
+          if (this.run?.feedback && this.run.feedback !== old) {
+            this.bottom();
+            await this.$refs.reader?.reload();
+          }
           if (active && !this.working && !this.waiting) {
             this.bottom();
             await this.refresh();
@@ -286,6 +499,7 @@ const app = createApp({
       }
     },
     async go(page) {
+      this.readerOn = true;
       if (page === "复核收件箱") this.inbox = [];
       this.nav = false;
       this.show = false;
@@ -308,7 +522,8 @@ const app = createApp({
       this.resetRound();
       if (id) await this.loadRuns(true);
       if (latestReport) {
-        this.rid = [...this.runs].reverse().find((r) => r.result)?.id || this.rid;
+        this.rid =
+          [...this.runs].reverse().find((r) => r.result)?.id || this.rid;
         this.show = true;
       }
       this.bottom();
@@ -322,6 +537,10 @@ const app = createApp({
       if (latest || !this.rid) this.rid = data.at(-1)?.id || "";
     },
     resetRound() {
+      this.readerOn = true;
+      this.consent = false;
+      this.sharePdf = false;
+      this.shareData = false;
       this.show = false;
       this.tab = 0;
       this.draft = "";
@@ -370,15 +589,25 @@ const app = createApp({
           const fd = new FormData();
           this.files.forEach((f) => fd.append("files", f));
           fd.append("goal", this.draft);
+          fd.append("consent", String(this.consent || !this.ws.external));
           fd.append("revision", this.ws.rev);
-          this.uploadKey ||= Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
-          const r = await this.api("sessions/" + this.sid + "/batches", fd, "POST", {
-            "Idempotency-Key": this.uploadKey,
-          });
+          this.uploadKey ||= Array.from(
+            crypto.getRandomValues(new Uint32Array(4)),
+          ).join("-");
+          const r = await this.api(
+            "sessions/" + this.sid + "/batches",
+            fd,
+            "POST",
+            {
+              "Idempotency-Key": this.uploadKey,
+            },
+          );
           this.rid = r.id;
           this.resetRound();
         } else {
-          await this.api("runs/" + this.rid + "/questions", { question: this.draft });
+          await this.api("runs/" + this.rid + "/questions", {
+            question: this.draft,
+          });
           this.draft = "";
         }
         await this.loadRuns();
@@ -414,11 +643,25 @@ const app = createApp({
       await this.loadRuns();
     },
     async preview(id) {
+      const ver = ++this.shareSerial;
+      if (!id) {
+        this.sharePdf = this.pdfs.length > 0;
+        this.shareData = false;
+      }
       this.recipient = id || this.ws.recipients[0].id;
       this.snap = null;
-      const body = { job_id: this.rid, recipient: this.recipient },
+      const body = {
+          job_id: this.rid,
+          recipient: this.recipient,
+          pdf: this.sharePdf,
+          data: this.shareData,
+        },
         snap = await this.api("submissions/preview", body);
-      if (this.rid === body.job_id && this.recipient === body.recipient) {
+      if (
+        ver === this.shareSerial &&
+        this.rid === body.job_id &&
+        this.recipient === body.recipient
+      ) {
         this.snap = snap;
         this.modal = "确认提交";
       }
@@ -429,6 +672,8 @@ const app = createApp({
           job_id: this.rid,
           recipient: this.recipient,
           digest: this.snap.digest,
+          pdf: this.sharePdf,
+          data: this.shareData,
         });
         this.modal = "";
         await this.loadRuns();
@@ -441,18 +686,61 @@ const app = createApp({
       await this.loadRuns();
       await this.refresh();
     },
+    writeReport(r) {
+      const lines = [
+        "# 论文审查记录",
+        "",
+        r.scope +
+          " · " +
+          (r.review_mode || "历史报告") +
+          " · " +
+          (r.returned || r.model || "离线"),
+        "",
+      ];
+      for (const f of r.findings)
+        lines.push(
+          "## " + f.id + " " + f.title,
+          "",
+          f.where,
+          "",
+          f.observation,
+          "",
+          f.followup,
+          "",
+        );
+      lines.push(
+        "## 范围与限制",
+        "",
+        ...r.warnings,
+        "",
+        "## 模型复核建议",
+        "",
+        r.interpretation || "无模型解读",
+      );
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(
+        new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" }),
+      );
+      link.download = "facutality-审查报告.md";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 3000);
+    },
     download(r) {
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], { type: "application/json" }));
+      a.href = URL.createObjectURL(
+        new Blob([JSON.stringify(r, null, 2)], { type: "application/json" }),
+      );
       a.download = "facutality-审查报告.json";
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     },
     async openSub(s, reload = false) {
       const row = await this.api("submissions/" + s.id + "/open", {});
-      if (this.page !== "复核收件箱" || (reload && this.opened?.id !== s.id)) return;
+      if (this.page !== "复核收件箱" || (reload && this.opened?.id !== s.id))
+        return;
       this.opened = { ...row, name: s.name };
       if (!reload) {
+        this.readerOn = true;
         this.question = "";
         this.feedback = "";
         document.querySelector(".page")?.scrollTo(0, 0);
@@ -461,7 +749,10 @@ const app = createApp({
     async review(state) {
       await this.lock(async () => {
         const s = this.opened;
-        await this.api("submissions/" + s.id + "/reviews", { state, feedback: this.feedback });
+        await this.api("submissions/" + s.id + "/reviews", {
+          state,
+          feedback: this.feedback,
+        });
         await this.openSub(s);
         await this.refresh();
         this.hint("已发送复核意见");
@@ -470,7 +761,9 @@ const app = createApp({
     async ask() {
       await this.lock(async () => {
         const s = this.opened;
-        await this.api("submissions/" + s.id + "/questions", { question: this.question });
+        await this.api("submissions/" + s.id + "/questions", {
+          question: this.question,
+        });
         this.question = "";
         await this.openSub(s, true);
       });
@@ -486,7 +779,11 @@ const app = createApp({
       document.querySelector(".page")?.scrollTo(0, 0);
     },
     pair() {
-      return { model_id: this.modelId, skill_id: this.skillId, version: this.lib.version };
+      return {
+        model_id: this.modelId,
+        skill_id: this.skillId,
+        version: this.lib.version,
+      };
     },
     async testPair() {
       this.testing = true;
@@ -517,20 +814,16 @@ const app = createApp({
         this.testing = false;
       }
     },
-    async activate() {
-      await this.lock(async () => {
-        await this.api("library/activate", this.pair());
-        await this.library(true);
-        await this.refresh();
-        this.hint("已对新审查生效");
-      });
-    },
     editProfile(p) {
       this.edit = {
         source: p?.id || "",
         key: "",
         name: p ? p.name + " 副本" : "",
-        spec: JSON.parse(JSON.stringify((p || (this.isModel ? this.models[0] : this.skills[0])).spec)),
+        spec: JSON.parse(
+          JSON.stringify(
+            (p || (this.isModel ? this.models[0] : this.skills[0])).spec,
+          ),
+        ),
       };
       if (!p && this.isModel)
         Object.assign(this.edit.spec, {
@@ -540,6 +833,12 @@ const app = createApp({
           no_thinking: false,
           limit: 8192,
         });
+      if (this.isModel) this.edit.spec.timeout ??= 210;
+      else {
+        this.edit.spec.rounds ??= 3;
+        this.edit.spec.disabled_tools ??= [];
+      }
+      this.createAndUse = false;
       this.modal = this.isModel ? "模型配置" : "Skill 配置";
     },
     protocol() {
@@ -557,13 +856,18 @@ const app = createApp({
         else this.skillId = r.id;
         this.testNote = "";
         document.querySelector(".page")?.scrollTo(0, 0);
-        this.hint("已保存，请试跑新组合");
+        this.hint("已保存，尚未启用");
       });
+      if (this.createAndUse) await this.applySelection();
     },
     async member(m, role, disabled) {
       try {
         if (confirm("确认更改 " + m.name + " 的权限？该账号需重新登录。"))
-          await this.api("members/" + m.id, { role, disabled: !!disabled }, "PATCH");
+          await this.api(
+            "members/" + m.id,
+            { role, disabled: !!disabled },
+            "PATCH",
+          );
       } finally {
         await this.library();
       }
@@ -576,11 +880,16 @@ const app = createApp({
     },
   },
   mounted() {
+    if (this.resetToken) {
+      history.replaceState(null, "", location.pathname);
+      return;
+    }
     this.init().catch((e) => {
       if (e.message !== "请登录") this.hint(e.message);
     });
   },
 });
+registerReader(app);
 app.component("ic", {
   props: ["n"],
   computed: {
@@ -589,6 +898,68 @@ app.component("ic", {
     },
   },
   template: '<span aria-hidden="true" class="iconbox" v-html="svg"></span>',
+});
+// Render model output as text nodes only. Evidence buttons resolve against actual anchors.
+app.component("review-text", {
+  props: ["text", "report"],
+  render() {
+    const h = Vue.h;
+    const inline = (line) =>
+      line.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|F\d{3,})/g).map((t) => {
+        if (t.startsWith("**") && t.endsWith("**"))
+          return h("strong", t.slice(2, -2));
+        if (t.startsWith("`") && t.endsWith("`"))
+          return h("code", t.slice(1, -1));
+        const ref =
+          t.startsWith("F") &&
+          this.report?.findings.find((x) => x.id === t)?.anchors?.[0];
+        if (
+          ref &&
+          this.$root.modal !== "确认提交" &&
+          this.$root.pdfs.some((x) => x.alias === ref.file)
+        )
+          return h(
+            "button",
+            { class: "ref-link", onClick: () => this.$root.point(ref) },
+            t,
+          );
+        return t;
+      });
+    const lines = this.text.split("\n"),
+      nodes = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      if (/^---+$/.test(line)) {
+        nodes.push(h("hr"));
+        continue;
+      }
+      if (line.startsWith("|") && lines[i + 1]?.trim().startsWith("|")) {
+        const rows = [];
+        do {
+          const row = lines[i].trim().replace(/^\||\|$/g, "");
+          if (!/^[\s|:\-]+$/.test(row))
+            rows.push(
+              h(
+                "tr",
+                row
+                  .split("|")
+                  .map((x) => h(rows.length ? "td" : "th", inline(x.trim()))),
+              ),
+            );
+        } while (lines[i + 1]?.trim().startsWith("|") && ++i);
+        nodes.push(h("div", { class: "table-wrap" }, [h("table", rows)]));
+        continue;
+      }
+      const title = line.match(/^(#{1,6})\s+(.+)/);
+      nodes.push(
+        title
+          ? h(title[1].length < 3 ? "h3" : "h4", inline(title[2]))
+          : h("p", inline(line.replace(/^[-*]\s+/, "· "))),
+      );
+    }
+    return h("div", { class: "review-text" }, nodes);
+  },
 });
 app.component("audit-report", { props: ["r"], template: "#report" });
 app.config.errorHandler = (err, vm) => {
