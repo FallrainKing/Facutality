@@ -51,6 +51,13 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
 
 
+@app.get("/sessions")
+@app.get("/sessions/{sid}")
+@app.get("/sessions/{sid}/runs/{rid}")
+@app.get("/sessions/{sid}/runs/{rid}/{pane}")
+@app.get("/inbox")
+@app.get("/inbox/{submission}")
+@app.get("/settings/{section}")
 @app.get("/")
 def home():
     return FileResponse(ROOT / "web/index.html")
@@ -1690,6 +1697,32 @@ def download_receipts(j: str, u=Depends(identity)):
             "Content-Disposition": 'attachment; filename="receipts-' + j[:8] + '.csv"'
         },
     )
+
+
+def pdf_response(payload):
+    from .report_pdf import render_report
+
+    return Response(
+        render_report(json.loads(payload)),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="facutality-review.pdf"'},
+    )
+
+
+@app.get("/v1/runs/{j}/report.pdf")
+def owner_pdf(j: str, u=Depends(identity)):
+    with db() as c:
+        row = own(c, j, u)
+        require(row["kind"] == "audit" and row["state"] == "done" and row["result"], "审查尚未完成", 409)
+    return pdf_response(row["result"])
+
+
+@app.get("/v1/submissions/{sid}/report.pdf")
+def submission_pdf(sid: str, u=Depends(admin)):
+    with db() as c:
+        row = authorized(c, sid, u)
+        require(row["opened"], "请先接收提交", 409)
+    return pdf_response(row["report"])
 
 
 @app.get("/v1/runs/{j}/artifacts")

@@ -248,7 +248,7 @@ def init():
             protocol="chat",
             url="http://127.0.0.1:8000/v1",
             auth="bearer",
-            model="Qwen4-35B-A3B",
+            model=os.getenv("FAC_INITIAL_MODEL", "local-model"),
             stream=True,
             no_thinking=True,
             token_field="max_tokens",

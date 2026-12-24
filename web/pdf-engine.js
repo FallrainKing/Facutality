@@ -314,7 +314,7 @@ class PDFReader extends EventTarget {
   }
 
   async locate(context) {
-    const generation = this.generation;
+    const generation = this.generation, request = this.locating = {};
     this.jump(context.page);
     const holder = this.holders?.[context.page - 1];
     if (!holder) return;
@@ -323,6 +323,7 @@ class PDFReader extends EventTarget {
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
     if (this.generation !== generation) return;
+    if (request !== this.locating) return;
     const boxes = context.rects || [];
     if (!boxes.length) {
       this.jump(context.page, true);
@@ -414,7 +415,7 @@ class PDFReader extends EventTarget {
           );
       }
     }
-    let markerIndex = 0;
+    const used = new Set();
     for (const a of this.annotations.filter(
       (a) =>
         a.origin === "ai" &&
@@ -422,10 +423,11 @@ class PDFReader extends EventTarget {
         a.page === Number(holder.dataset.page) &&
         a.file_version === this.info.file_version,
     )) {
-      const cy = Math.min(
-        0.96,
-        Math.max(0.035, a.rects?.[0]?.[1] ?? 0.07 + markerIndex * 0.045),
-      );
+      const preferred = Math.max(1, Math.min(28, Math.round((a.rects?.[0]?.[1] || 0.06)*29)));
+      let slot = preferred;
+      while (used.has(slot)) slot = slot % 28 + 1;
+      used.add(slot);
+      const cy = slot / 29;
       const marker = svg("circle", {
         cx: 0.975,
         cy,
@@ -433,9 +435,12 @@ class PDFReader extends EventTarget {
         class: "ai-marker",
         "data-annotation-id": a.id,
         role: "button",
-        "aria-label": "查看 AI 批注解释",
+        "aria-label": "查看报告 · " + a.title,
         tabindex: 0,
       });
+      const title = svg("title");
+      title.textContent = a.title;
+      marker.append(title);
       const activate = () => this.emit("guide-annotation", a.guide_item_id);
       marker.addEventListener("click", (e) => {
         if (this.mode === "erase") return;
@@ -449,7 +454,7 @@ class PDFReader extends EventTarget {
         }
       });
       overlay.append(marker);
-      markerIndex++;
+      if (used.size === 28) break;
     }
     overlay.querySelectorAll("[data-annotation-id]").forEach((marker) => {
       marker.style.pointerEvents = "auto";
@@ -458,7 +463,10 @@ class PDFReader extends EventTarget {
         const a = this.annotations.find(
           (a) => a.id === marker.getAttribute("data-annotation-id"),
         );
-        if (a && a.origin !== "ai") {
+        if (a?.origin === "ai") {
+          event.stopPropagation();
+          this.emit("guide-annotation", a.guide_item_id);
+        } else if (a) {
           event.stopPropagation();
           this.emit("annotation", a);
         }

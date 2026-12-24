@@ -23,6 +23,18 @@ Use the selectors beside the send button to switch the API connection or type `/
 
 Administrators can create, copy, edit, and delete profiles in Settings. New profiles are private to administrators until shared or set as the default. Test an external connection before sharing it. Editing the default creates a new version. Switch to a different default before removing the old one.
 
+Administrators can enter an internal HTTPS model endpoint directly in Settings. No server-side allowlist is required. The runner must be able to reach the endpoint and verify its TLS certificate. The gateway blocks loopback, link-local, multicast and reserved destinations except for the built-in local model connections.
+
+New models use capacity presets for recognized IDs. Custom gateways can have different limits. A saved key is shown as a mask. Leave the field blank to keep the key when the URL, protocol and authentication method are unchanged.
+
+### Read and export a report
+
+Open a review and select the report tab. The local markdown-it renderer formats the final report. Click a linked page or finding to navigate to the corresponding PDF. Margin markers jump back to the report. Highlights indicate known evidence rectangles. A page-only marker identifies a citation without claiming a precise text match. Automatic markers are separate from private notes.
+
+Download the PDF for a typeset report with findings and coverage. Markdown includes intermediate records and JSON preserves the structured data. Administrators download the submitted snapshot after accepting it. Export runs locally on the server and requires Pango and Chinese fonts (for example, Noto Sans CJK SC).
+
+Session, round, inbox and settings pages have independent URLs. A reverse proxy must forward these paths to the web service. Existing authorization still applies to every linked resource.
+
 ### Import and download a Skill package
 
 Administrators can select **Load Skill** in the Skill library and upload a ZIP containing `SKILL.md` at the root or inside a folder. Each directory with its own `SKILL.md` (case-insensitive) defines one Skill. Files belong to the nearest enclosing Skill directory. Check the preview, inspect the attachment paths, rename or deselect entries as needed, and confirm. Markdown, TXT, and JSON files are also accepted.
@@ -79,6 +91,8 @@ Each full review records the character ranges processed and checks returned exce
 The Vue interface combines a PDF.js reader with session-based chat. A FastAPI application queues reviews for a separate Python worker. The worker runs [ai-gengtongxue](https://github.com/DEAlden/ai-gengtongxue) in an isolated environment, records evidence, and combines section reviews into a report. Each round keeps its selected model and skill configuration.
 
 ## Development
+
+Set `FAC_INITIAL_MODEL` before initializing a new database to match your local server's model alias. Set `FAC_TEST_MODEL` when running live integration tests. Both default to `local-model`. Existing model profiles are stored separately and remain unchanged.
 
 The worker requires Linux, Python 3.12, Bubblewrap, and `prlimit`. To run the focused tests from the repository root, create a virtual environment and install the pinned dependencies.
 

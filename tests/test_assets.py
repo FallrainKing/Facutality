@@ -38,3 +38,11 @@ def test_inline_vue_expressions():
     assert not [e for e in expressions if "\n" in e]
     assert 'id="report"' in page
     assert "交给老师" not in page
+
+
+def test_history_routes_and_api_separation():
+    with TestClient(app) as client:
+        for path in ("/settings/models", "/sessions", "/sessions/a/runs/b/report",
+                     "/sessions/a/runs/b/files", "/inbox/x"):
+            assert client.get(path).text == client.get("/").text
+        assert client.get("/v1/missing").status_code == 404

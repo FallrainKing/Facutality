@@ -75,7 +75,7 @@ def test_course(env):
     cfg.pop("has_key")
     cfg.update(
         url="http://127.0.0.1:18611/v1",
-        model="Qwen2.5-1.5B-Instruct",
+        model=os.getenv("FAC_TEST_MODEL", "local-model"),
         no_thinking=False,
         context=24576,
     )
@@ -268,6 +268,10 @@ def test_profiles_and_permissions(env):
     mid = t.post("/v1/library", json=third).json()["id"]
     assert "example-key" not in t.get("/v1/library").text
     third.update(source=mid, key="")
+    mid = t.put("/v1/library/" + mid, json=third).json()["id"]
+    row = next(p for p in t.get("/v1/library").json()["profiles"] if p["id"] == mid)
+    assert row["has_key"] and "key" not in row["spec"]
+    third["source"] = mid
     third["spec"]["url"] = "https://other.example.com/v1"
     assert t.post("/v1/library", json=third).status_code == 422
     member = o.get("/v1/me").json()
@@ -555,3 +559,32 @@ def test_active_profile_guard_and_visibility(env):
         == 422
     )
     assert t.delete("/v1/library/" + updated).status_code == 200
+
+
+def test_pdf_permissions_and_snapshot(env):
+    from app.db import db, job, uid
+    t, s, _ = env
+    user = s.get("/v1/me").json()["id"]
+    teacher = t.get("/v1/me").json()["id"]
+    sub = uid()
+    with db(True) as c:
+        j = job(c, user, "audit", {}, 1)
+        c.execute("UPDATE jobs SET state='done',result=? WHERE id=?",
+                  (json.dumps({"formal": "# 论文审查\n\nPrivateVersion", "validated": True}), j))
+        c.execute("INSERT INTO submissions(id,job,teacher,report,ts) VALUES(?,?,?,?,1)",
+                  (sub, j, teacher, json.dumps({"interpretation": "SharedSnapshot"})))
+    path = "/v1/runs/" + j + "/report.pdf"
+    shared = "/v1/submissions/" + sub + "/report.pdf"
+    assert TestClient(t.app).get(path).status_code == 401
+    assert t.get(path).status_code == 404
+    assert s.get(shared).status_code == 403
+    assert t.get(shared).status_code == 409
+    with db(True) as c:
+        c.execute("UPDATE submissions SET opened=1 WHERE id=?", (sub,))
+    for client, url, expected, hidden in [(s, path, "PrivateVersion", "SharedSnapshot"),
+                                           (t, shared, "SharedSnapshot", "PrivateVersion")]:
+        response = client.get(url)
+        assert response.headers["content-type"] == "application/pdf"
+        with pymupdf.open(stream=response.content, filetype="pdf") as pdf:
+            text = "".join(p.get_text() for p in pdf)
+            assert expected in text and hidden not in text

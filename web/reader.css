@@ -541,3 +541,29 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+/* Report typography and Firework evidence overlays */
+.formal { margin-block: 16px 24px; }
+.formal > summary { cursor:pointer; font-weight:600; padding-block:12px; border-block:1px solid var(--edge); }
+.report-actions { gap: 10px; margin-top: 8px; }
+.review-text { font-size:14px; color:#262a32; min-width:0; max-width:100%; }
+.review-text h1 { font-size:21px; line-height:1.45; margin:20px 0 14px; letter-spacing:-.025em; }
+.review-text h2 { font-size:17px; line-height:1.5; margin:26px 0 10px; border-bottom:1px solid #e5e7eb; padding-bottom:7px; }
+.review-text :is(h5,h6) { font-size:14px; margin-block:14px 6px; }
+.review-text :is(ol,ul) { padding-inline-start:1.65em; margin-block:8px; }
+.review-text li { margin:5px 0; }
+.review-text li::marker { color:#687184; font-weight:600; }
+.review-text blockquote { margin:14px 0; border-left:3px solid #bcc5d3; padding:4px 14px; background:#f6f8fa; }
+.review-text pre { white-space:pre; overflow:auto; border-radius:9px; padding:12px; background:#f5f6f8; }
+.review-text pre code { background:none; padding:0; }
+.review-text :is(a,.ref-link) { color:#1e538f; text-decoration:underline; text-underline-offset:3px; }
+.review-text .ref-link { display:inline; padding:0 4px; background:#edf4fd; border-radius:4px; font:inherit; font-weight:550; line-height:1.55; }
+.review-text .ref-link:hover { background:#dceafd; }
+.review-text tr:nth-child(even) { background:#fafbfc; }
+.annotation-overlay .ai-marker { fill:#285b9d; stroke:white; stroke-width: .003; cursor:pointer; }
+.annotation-overlay .ai-marker:is(:focus,:hover) { fill:#d97706; }
+.annotation-overlay .ai-highlight { cursor:pointer; }
+.reader-bar .guide-button { background:#edf4fd; color:#204e89; font-weight:550; }
+.guide-list > button { text-align:left; width:100%; display:flex; align-items:baseline; gap:12px; padding:10px 6px; border-top:1px solid var(--edge); border-radius:0; line-height:1.55; }
+.guide-list b { white-space:nowrap; color:#285b9d; font-size:12px; }
+.guide-list span { overflow-wrap:anywhere; white-space:normal; font-size:13px; }

@@ -37,3 +37,15 @@ uvicorn==0.58.0
 
 olefile==0.47
 xlrd==2.0.2
+weasyprint==70.0
+markdown-it-py==4.4.0
+mdurl==0.1.2
+brotli==1.2.1
+cssselect2==0.10.1
+fonttools==4.69.1
+pydyf==0.13.0
+pyphen==0.19.0
+tinycss2==1.5.1
+tinyhtml5==2.1.0
+webencodings==0.6.1
+zopfli==0.4.3

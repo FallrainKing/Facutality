@@ -1,4 +1,5 @@
 import asyncio
+import socket
 
 import httpx
 import pytest
@@ -38,6 +39,41 @@ def test_reject(url):
 
     with pytest.raises(GatewayError):
         endpoint("messages", url)
+
+
+def resolve_model(monkeypatch, *addresses):
+    from app.gateway import resolve
+
+    def records(host, port, *args, **kwargs):
+        assert (host, port) == ("model.example", 8443)
+        return [(None, None, None, "", (ip, port)) for ip in addresses]
+
+    monkeypatch.setattr(socket, "getaddrinfo", records)
+    return asyncio.run(resolve("https://model.example:8443/v1/chat/completions"))
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["10.20.1.2", "172.16.1.2", "192.168.1.2", "100.64.1.2", "fd00::9", "1.1.1.1"],
+)
+def test_model_endpoints_need_no_allowlist(monkeypatch, address):
+    monkeypatch.delenv("FAC_PRIVATE_MODELS", raising=False)
+    assert resolve_model(monkeypatch, address) == address
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1", "::1", "::ffff:127.0.0.1", "169.254.169.254", "fe80::1",
+        "0.0.0.0", "::", "224.0.0.1", "240.0.0.1", "192.0.2.1",
+    ],
+)
+def test_reject_unsafe_mixed_dns(monkeypatch, address):
+    from app.gateway import GatewayError
+
+    with pytest.raises(GatewayError) as exc:
+        resolve_model(monkeypatch, "10.2.3.4", address)
+    assert exc.value.code == "blocked"
 
 
 @pytest.mark.parametrize(

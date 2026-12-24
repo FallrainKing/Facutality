@@ -3,6 +3,7 @@ const { createApp, nextTick } = Vue;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const terminal = (s) => ["done", "failed", "cancelled"].includes(s);
 const app = createApp({
+  mixins: [navigation],
   data: () => ({
     me: null,
     readerOn: localStorage.getItem("facReader") !== "off",
@@ -27,6 +28,7 @@ const app = createApp({
     picker: "",
     pickerQuery: "",
     editingId: "",
+    autoBudget: false,
     pendingDelete: null,
     bulk: [],
     skillUploads: [],
@@ -101,7 +103,11 @@ const app = createApp({
     uploadKey: "",
   }),
   watch: {
+    "edit.spec.model"() {
+      if (this.autoBudget && this.modal === "模型配置") this.applyBudget();
+    },
     modal(value) {
+      if (value !== "模型配置" && this.edit.key) this.edit.key = "";
       if (value !== "载入 Skill") {
         this.skillUploads = [];
         this.bulk = [];
@@ -114,6 +120,27 @@ const app = createApp({
     },
     exportSkills() {
       return this.skills.filter((p) => this.exportIds.includes(p.id));
+    },
+    sourceModel() {
+      return this.models.find(p => p.id === this.edit.source);
+    },
+    reuseKey() {
+      const p = this.sourceModel;
+      return p?.has_key && ["protocol","auth","url"].every(k => p.spec[k] === this.spec[k]);
+    },
+    budget() {
+      const id = (this.spec?.model || "").toLowerCase().split("/").at(-1);
+      // Provider presets. An OpenAI-compatible gateway may impose a lower cap.
+      if (/^deepseek-(flash|v4(?:\.1)?-flash|v4-pro)$/.test(id))
+        return [1000000, 384000, "DeepSeek"];
+      if (/^gpt-5\.4(-pro)?$/.test(id)) return [1050000, 128000, "OpenAI"];
+      if (id === "gpt-4.1") return [1047576, 32768, "OpenAI"];
+      if (/^claude-(fable-5-2|opus-5-6|sonnet-5-6|haiku-5-5)$/.test(id))
+        return [1000000, 128000, "Anthropic"];
+      if (id === "gpt-4o") return [128000, 16384, "OpenAI"];
+      const prev = id && this.models.find(p => p.spec.url === this.spec?.url &&
+        p.spec.model === this.spec.model && p.spec.protocol === this.spec.protocol);
+      return prev ? [prev.spec.context, prev.spec.limit, "同一接口的已保存值"] : [131072, 16384, "通用预设"];
     },
     editingDefault() {
       return (
@@ -203,6 +230,9 @@ const app = createApp({
         (this.work && this.run?.files) ||
         []
       ).filter((f) => f.alias.endsWith(".pdf"));
+    },
+    guide() {
+      return Vue.markRaw(Reports.index(this.opened?.report || this.report, this.pdfs));
     },
     reading() {
       return !!(this.readerOn && this.pdfs.length);
@@ -573,11 +603,35 @@ const app = createApp({
         document.querySelector(".composer textarea")?.focus();
       }
     },
+    async focusGuide(a, fromPaper = false) {
+      if (!a) return;
+      if (!fromPaper) return this.point(a);
+      this.tab = 0;
+      this.show = true;
+      await nextTick();
+      const scope = document.querySelector(this.opened ? ".reviewing .sheet" : ".panel .scroll");
+      const target = scope?.querySelector('[data-ref="' + CSS.escape(a.id) + '"]');
+      if (!target) return;
+      const details = target.closest("details");
+      if (details) details.open = true;
+      target.scrollIntoView({block:"center"});
+      target.animate([{backgroundColor:"#ffe7a7"}, {backgroundColor:"transparent"}], 2300);
+    },
+    async downloadPDF() {
+      const src = this.opened ? "submissions/" + this.opened.id : "runs/" + this.rid;
+      await this.lock(async () => {
+        const pdf = await this.api(src + "/report.pdf", null, "GET", {}, true);
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(pdf);
+        link.download = "Facutality-审查报告-" + src.split("/")[1].slice(0,8) + ".pdf";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      });
+    },
     async point(a, compare = false) {
-      const hidden = !this.reading;
       this.readerOn = true;
       await nextTick();
-      if (hidden && this.$refs.reader) await this.$refs.reader.ready;
+      if (this.$refs.reader) await this.$refs.reader.ready;
       if (this.$refs.reader)
         await (compare
           ? this.$refs.reader.compare(a)
@@ -822,6 +876,7 @@ const app = createApp({
     },
     async logout() {
       await this.api("logout", {});
+      history.replaceState(null, "", "/");
       location.reload();
     },
     async change() {
@@ -831,6 +886,7 @@ const app = createApp({
     async init() {
       this.me = await this.api("me");
       await this.refresh();
+      await this.restorePath();
       clearInterval(this.loop);
       this.loop = setInterval(() => this.poll().catch(() => {}), 1600);
     },
@@ -885,6 +941,7 @@ const app = createApp({
     },
     async go(page) {
       this.readerOn = this.autoReader;
+      this.serial++;
       if (page === "复核收件箱") this.inbox = [];
       this.nav = false;
       this.show = false;
@@ -896,6 +953,12 @@ const app = createApp({
       if (["审查配置", "成员管理"].includes(page)) await this.library(true);
     },
     async enter(id = "", latestReport = false) {
+      this.drafts ||= new Map();
+      if (id !== this.sid) {
+        if (this.draft) this.drafts.set(this.sid, this.draft);
+        else this.drafts.delete(this.sid);
+      }
+      const draft = id === this.sid ? this.draft : this.drafts.get(id);
       this.picker = "";
       this.serial++;
       this.sid = id;
@@ -906,7 +969,9 @@ const app = createApp({
       this.modal = "";
       this.nav = false;
       this.resetRound();
+      this.draft = draft || "";
       if (id) await this.loadRuns(true);
+      if (this.sid !== id) return;
       if (latestReport) {
         this.rid =
           [...this.runs].reverse().find((r) => r.result)?.id || this.rid;
@@ -972,6 +1037,7 @@ const app = createApp({
       await this.lock(async () => {
         if (!this.sid) {
           const s = await this.api("sessions", {});
+          this.drafts?.delete("");
           this.sid = s.id;
         }
         const openDialog = !this.files.length && !this.report;
@@ -1178,9 +1244,12 @@ const app = createApp({
       setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     },
     async openSub(s, reload = false) {
+      const ticket = ++this.serial;
       const row = await this.api("submissions/" + s.id + "/open", {});
+      if (ticket !== this.serial) return;
       if (this.page !== "复核收件箱" || (reload && this.opened?.id !== s.id))
         return;
+      s.opened = true;
       this.opened = { ...row, name: s.name };
       if (!reload) {
         this.readerOn = true;
@@ -1260,7 +1329,13 @@ const app = createApp({
         this.testing = false;
       }
     },
+    applyBudget() {
+      this.autoBudget = true;
+      const [context, limit] = this.budget;
+      Object.assign(this.spec, {context, limit, tool_limit: limit, unit_limit: limit});
+    },
     editProfile(p, copy = false) {
+      this.autoBudget = this.isModel && !p;
       this.editingId = p && !copy ? p.id : "";
       this.edit = {
         source: p?.id || "",
@@ -1268,14 +1343,14 @@ const app = createApp({
         name: p ? p.name + (copy ? " 副本" : "") : "",
         spec: JSON.parse(
           JSON.stringify(
-            (p || (this.isModel ? this.models[0] : this.skills[0]))?.spec ||
+            (p || (this.isModel ? null : this.skills[0]))?.spec ||
               (this.isModel
                 ? {
                     protocol: "chat",
                     timeout: 210,
                     auth: "bearer",
                     stream: true,
-                    context: 32768,
+                    token_field: "max_tokens",
                   }
                 : { rng: true, images: true, deep: false }),
           ),
@@ -1288,14 +1363,15 @@ const app = createApp({
           disabled_tools: [],
           format: "列出证据位置、影响和复核建议。",
         });
-      if (!p && this.isModel)
+      if (!p && this.isModel) {
         Object.assign(this.edit.spec, {
           model: "",
           url: "",
           protocol: "chat",
           no_thinking: false,
-          limit: 8192,
         });
+        this.applyBudget();
+      }
       if (this.isModel) {
         const m=this.edit.spec;
         m.timeout ??= 210;
@@ -1316,6 +1392,7 @@ const app = createApp({
       this.spec.auth = this.spec.protocol === "messages" ? "api_key" : "bearer";
       this.spec.no_thinking = false;
       this.spec.token_field = "max_tokens";
+      if (this.autoBudget) this.applyBudget();
     },
     async saveProfile() {
       if(this.isModel){
@@ -1401,67 +1478,9 @@ app.component("ic", {
   },
   template: '<span aria-hidden="true" class="iconbox" v-html="svg"></span>',
 });
-// Render model output as text nodes only. Evidence buttons resolve against actual anchors.
 app.component("review-text", {
   props: ["text", "report"],
-  render() {
-    const h = Vue.h;
-    const inline = (line) =>
-      line.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|F\d{3,})/g).map((t) => {
-        if (t.startsWith("**") && t.endsWith("**"))
-          return h("strong", t.slice(2, -2));
-        if (t.startsWith("`") && t.endsWith("`"))
-          return h("code", t.slice(1, -1));
-        const ref =
-          t.startsWith("F") &&
-          this.report?.findings.find((x) => x.id === t)?.anchors?.[0];
-        if (
-          ref &&
-          this.$root.modal !== "确认提交" &&
-          this.$root.pdfs.some((x) => x.alias === ref.file)
-        )
-          return h(
-            "button",
-            { class: "ref-link", onClick: () => this.$root.point(ref) },
-            t,
-          );
-        return t;
-      });
-    const lines = this.text.split("\n"),
-      nodes = [];
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      if (/^---+$/.test(line)) {
-        nodes.push(h("hr"));
-        continue;
-      }
-      if (line.startsWith("|") && lines[i + 1]?.trim().startsWith("|")) {
-        const rows = [];
-        do {
-          const row = lines[i].trim().replace(/^\||\|$/g, "");
-          if (!/^[\s|:\-]+$/.test(row))
-            rows.push(
-              h(
-                "tr",
-                row
-                  .split("|")
-                  .map((x) => h(rows.length ? "td" : "th", inline(x.trim()))),
-              ),
-            );
-        } while (lines[i + 1]?.trim().startsWith("|") && ++i);
-        nodes.push(h("div", { class: "table-wrap" }, [h("table", rows)]));
-        continue;
-      }
-      const title = line.match(/^(#{1,6})\s+(.+)/);
-      nodes.push(
-        title
-          ? h(title[1].length < 3 ? "h3" : "h4", inline(title[2]))
-          : h("p", inline(line.replace(/^[-*]\s+/, "· "))),
-      );
-    }
-    return h("div", { class: "review-text" }, nodes);
-  },
+  render() { return Reports.render(this); },
 });
 app.component("audit-report", { props: ["r"], template: "#report" });
 app.config.errorHandler = (err, vm) => {

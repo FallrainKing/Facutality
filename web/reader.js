@@ -1,7 +1,7 @@
 "use strict";
 function registerReader(app) {
   app.component("paper-view", {
-    props: ["job", "submission", "files"],
+    props: ["job", "submission", "files", "guides"],
     emits: ["quote"],
     data: () => ({
       engine: null,
@@ -10,6 +10,7 @@ function registerReader(app) {
       alias: "",
       selection: null,
       notes: [],
+      visibleNotes: true,
       page: 1,
       count: 0,
       zoom: "fit",
@@ -25,7 +26,17 @@ function registerReader(app) {
       searching: false,
       metrics: null,
     }),
+    watch: {
+      markers() { this.paint(); },
+    },
     computed: {
+      autoNotes() {
+        return this.guides.filter(n => n.file === this.alias && n.page <= this.count)
+          .sort((a,b) => a.page - b.page);
+      },
+      markers() {
+        return JSON.stringify([this.visibleNotes, this.autoNotes.map(n => [n.id,n.page,n.rects])]);
+      },
       path() {
         return "papers/" + this.job + "/" + this.alias;
       },
@@ -47,9 +58,12 @@ function registerReader(app) {
     },
     methods: {
       async open(alias) {
+        this.comment = "";
         this.engine?.destroy();
         this.alias = alias;
         this.page = 1;
+        this.count = 0;
+        this.notes = [];
         this.selection = null;
         this.panel = "";
         this.loading = true;
@@ -66,6 +80,10 @@ function registerReader(app) {
             this.selection = e.detail;
             this.panel = "selection";
           }
+        });
+        engine.addEventListener("guide-annotation", e => {
+          const a = this.autoNotes.find(n => n.id === e.detail);
+          if (a) this.follow(a);
         });
         engine.addEventListener("annotation", (e) => {
           this.panel = "notes";
@@ -86,23 +104,37 @@ function registerReader(app) {
         } catch (e) {
           this.error = "原文暂时无法打开，请检查文件与授权。";
         } finally {
-          this.loading = false;
+          if (engine === this.engine) this.loading = false;
         }
       },
       async reload() {
-        this.notes = await this.$root.api(this.path + "/notes" + this.suffix);
-        this.engine.setAnnotations(
-          this.notes.map((n) => ({
-            ...n,
-            color: n.mine ? "#e5c43b" : "#79bdb4",
-            file_version: this.active.sha256,
-          })),
-        );
+        const engine = this.engine;
+        const notes = await this.$root.api(this.path + "/notes" + this.suffix);
+        if (engine !== this.engine) return;
+        this.notes = notes;
+        this.paint();
+      },
+      paint() {
+        if (!this.engine?.pdf || !this.active) return;
+        const file_version = this.active.sha256;
+        const guides = this.visibleNotes ? this.autoNotes.map(n => ({
+          ...n, origin: "ai", guide_item_id: n.id, color: "#f6b535", file_version,
+        })) : [];
+        this.engine.setAnnotations([...guides, ...this.notes.map(n => ({
+          ...n, color: n.mine ? "#e5c43b" : "#79bdb4", file_version,
+        }))]);
+      },
+      async follow(a) {
+        await this.$root.focusGuide(a, true);
+        await this.locate(a);
       },
       async locate(a) {
         if (!this.files.some((f) => f.alias === a.file))
           return this.$root.hint("未授权该原文");
-        if (this.alias !== a.file) await this.open(a.file);
+        if (this.alias !== a.file) this.ready = this.open(a.file);
+        await this.ready;
+        if (this.alias !== a.file || this.error || a.page < 1 || a.page > this.count)
+          return this.$root.hint("该位置无法在原文中定位");
         this.$refs.root.parentElement.scrollIntoView({ block: "nearest" });
         this.panel = "";
         await this.engine.locate({ page: a.page, rects: a.rects || [] });
@@ -113,7 +145,7 @@ function registerReader(app) {
         this.metrics = f.metrics;
         const crops = [];
         for (const ref of f.anchors.slice(0, 2)) {
-          if (ref.file !== this.alias) await this.open(ref.file);
+          if (ref.file !== this.alias) await (this.ready = this.open(ref.file));
           const page = await this.engine.pdf.getPage(ref.page);
           const [x, y, w, h] = ref.rects[0],
             v0 = page.getViewport({ scale: 1 }),

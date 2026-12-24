@@ -3,7 +3,6 @@
 import asyncio
 import ipaddress
 import json
-import os
 import re
 import socket
 from urllib.parse import urlsplit
@@ -82,25 +81,42 @@ def endpoint(protocol, raw):
     return "https://" + u.netloc + p
 
 
+# Administrators can configure LAN, shared-address and IPv6 ULA endpoints.
+# is_private also covers special-purpose addresses that are not LANs.
+_INTRANET = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "100.64.0.0/10", "fc00::/7",
+    )
+)
+
+
+def _model_address(ip):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    ):
+        return False
+    return ip.is_global or any(ip in net for net in _INTRANET)
+
+
 async def resolve(url):
     if local(url):
         return "127.0.0.1"
     u = urlsplit(url)
     port = u.port or 443
-    allowed = os.getenv("FAC_PRIVATE_MODELS", "").lower().split(",")
     records = await asyncio.get_running_loop().getaddrinfo(
         u.hostname, port, type=socket.SOCK_STREAM
     )
     ips = [ipaddress.ip_address(x[4][0]) for x in records]
-    if not ips or any(
-        i.is_loopback or i.is_link_local or i.is_multicast or i.is_unspecified
-        for i in ips
-    ):
+    if not ips or not all(map(_model_address, ips)):
         raise GatewayError("blocked", "不能使用本机、链路本地或保留地址。")
-    if any(not i.is_global for i in ips) and f"{u.hostname}:{port}" not in allowed:
-        raise GatewayError(
-            "private", "内网服务需在 FAC_PRIVATE_MODELS 中按域名和端口单独授权。"
-        )
     return str(next((i for i in ips if i.version == 4), ips[0]))
 
 
