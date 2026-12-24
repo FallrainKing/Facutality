@@ -7,7 +7,6 @@ const app = createApp({
     me: null,
     readerOn: localStorage.getItem("facReader") !== "off",
     autoReader: localStorage.getItem("facReader") !== "off",
-    consent: false,
     quick: false,
     sessionFilter: "全部",
     sharePdf: false,
@@ -27,7 +26,6 @@ const app = createApp({
     skillPicks: [],
     picker: "",
     pickerQuery: "",
-    followConsent: false,
     editingId: "",
     pendingDelete: null,
     bulk: [],
@@ -145,7 +143,7 @@ const app = createApp({
       return !!(this.apiPick || this.skillPicks.length);
     },
     baseChoice() {
-      return !this.files.length && this.run && !this.custom
+      return !this.files.length && this.report && !this.custom
         ? this.run
         : this.ws;
     },
@@ -178,14 +176,12 @@ const app = createApp({
         "API"
       );
     },
-    externalChange() {
-      return (
-        !this.files.length &&
-        this.report &&
-        this.custom &&
-        this.selectedApi.external &&
-        (this.apiPick || this.ws.model_id) !== this.run.model_id
-      );
+    dialog() {
+      return this.run?.kind === "dialog";
+    },
+    sendLabel() {
+      if (!this.files.length) return "发送";
+      return this.fullMode && !this.draft.trim() ? "开始全文审查" : "生成计划";
     },
     picks() {
       return (this.ws.options || []).filter(
@@ -275,7 +271,7 @@ const app = createApp({
             : this.report
               ? "追问证据，或添加新一轮材料…"
               : this.ended
-                ? "输入审查要求，/ 选择 Skill，@ 引用文件，↑ 查看上条消息"
+                ? "输入消息，/ 选择 Skill，@ 引用文件，↑ 查看上条消息"
                 : "审查中…";
     },
     fullAvailable() {
@@ -288,13 +284,9 @@ const app = createApp({
       return this.fullAvailable && !this.quick;
     },
     canSend() {
-      return this.files.length
-        ? this.ended &&
-            (!this.fullMode || !this.selectedApi.external || this.consent)
-        : !!this.draft.trim() &&
-            !this.waiting &&
-            (!this.externalChange || this.followConsent) &&
-            (this.ended || this.run?.state === "planned");
+      if (this.waiting || this.session?.archived) return false;
+      if (this.files.length) return this.ended;
+      return !!this.draft.trim() && (this.ended || this.run?.state === "planned");
     },
     pending() {
       return this.inbox.filter((x) => x.state === "待复核").length;
@@ -376,15 +368,10 @@ const app = createApp({
       this.apiPick = "";
       this.skillPicks = [];
       this.picker = "";
-      this.resetConsent();
-    },
-    resetConsent() {
-      this.followConsent = false;
-      this.consent = false;
       this.uploadKey = "";
     },
     selectChoice(p) {
-      if (!this.custom && this.run && !this.files.length) {
+      if (!this.custom && this.report && !this.files.length) {
         const opts = this.ws.options || [];
         this.apiPick = opts.some((x) => x.id === this.run.model_id)
           ? this.run.model_id
@@ -409,7 +396,7 @@ const app = createApp({
           this.hint("审查范围不同，已切换为当前 Skill");
         } else this.skillPicks.push(p.id);
       }
-      this.resetConsent();
+      this.uploadKey = "";
     },
     composerKey(e) {
       if (e.isComposing) return;
@@ -600,7 +587,6 @@ const app = createApp({
       }
       if (this.rid !== job) return;
       this.files = next;
-      this.consent = false;
       this.quick = false;
       this.show = false;
       this.uploadKey = "";
@@ -814,7 +800,7 @@ const app = createApp({
         this.admin ? this.api("inbox") : [],
       ]);
       this.sessions = s;
-      if (this.ws.rev && this.ws.rev !== w.rev) this.resetConsent();
+      if (this.ws.rev && this.ws.rev !== w.rev) this.uploadKey = "";
       if (
         this.custom &&
         [this.apiPick, ...this.skillPicks].some(
@@ -898,7 +884,6 @@ const app = createApp({
     resetRound() {
       this.clearChoice();
       this.readerOn = this.autoReader;
-      this.consent = false;
       this.quick = false;
       this.sharePdf = false;
       this.shareData = false;
@@ -933,8 +918,8 @@ const app = createApp({
         return this.hint("最多 10 份，共 50 MB");
       if (all.some((f) => !f.size || !/\.(csv|pdf|xlsx|tsv)$/i.test(f.name)))
         return this.hint("请添加非空的 PDF、CSV、TSV 或 XLSX 文件");
+      if (!this.files.length) this.quick = false;
       this.files = all;
-      this.resetConsent();
       this.uploadKey = "";
     },
     async send() {
@@ -942,20 +927,16 @@ const app = createApp({
       this.picker = "";
       if (!this.files.length && this.run?.state === "planned")
         return this.action("revise", { goal: this.draft });
-      if (!this.files.length && !this.report) return this.$refs.file.click();
       await this.lock(async () => {
+        if (!this.sid) {
+          const s = await this.api("sessions", {});
+          this.sid = s.id;
+        }
+        const openDialog = !this.files.length && !this.report;
         if (this.files.length) {
-          if (!this.sid) {
-            const s = await this.api("sessions", {});
-            this.sid = s.id;
-          }
           const fd = new FormData();
           this.files.forEach((f) => fd.append("files", f));
           fd.append("goal", this.draft);
-          fd.append(
-            "consent",
-            String(this.consent || !this.selectedApi.external),
-          );
           fd.append("mode", this.fullMode ? "full" : "quick");
           fd.append("revision", this.ws.rev);
           if (this.apiPick) fd.append("model_id", this.apiPick);
@@ -974,13 +955,15 @@ const app = createApp({
           this.rid = r.id;
           this.resetRound();
         } else {
-          await this.api("runs/" + this.rid + "/questions", {
+          const target = this.report
+            ? "runs/" + this.rid + "/questions"
+            : "sessions/" + this.sid + "/messages";
+          await this.api(target, {
             question: this.draft,
-            ...(this.custom
+            ...(!this.report || this.custom
               ? {
                   model_id: this.apiPick,
                   skill_ids: this.skillPicks,
-                  consent: this.followConsent,
                   revision: this.ws.rev,
                 }
               : {}),
@@ -988,6 +971,10 @@ const app = createApp({
           this.draft = "";
         }
         await this.loadRuns();
+        if (openDialog) {
+          this.show = false;
+          this.rid = this.runs.find((r) => r.kind === "dialog")?.id || "";
+        }
         this.bottom();
         await this.refresh();
       });

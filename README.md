@@ -1,11 +1,11 @@
 # Facutality
 
-Facutality helps researchers check papers against the evidence they report. Upload a manuscript and optional data, review the proposed checks, then follow each finding back to the source page. You can keep a review private or send a report to an administrator for a second opinion.
+Facutality helps researchers check papers against the evidence they report. Ask a question or upload a manuscript and optional data, then follow each finding back to the source page. You can keep a review private or send a report to an administrator for a second opinion.
 
 ## Review a paper
 
-1. **Start a session.** Upload a PDF and any supporting CSV, TSV, or XLSX files. Each round accepts up to 10 files totaling 50 MB.
-2. **Choose the scope.** Use a quick check for targeted questions or a full review for page-by-page coverage. Add your questions and confirm the plan.
+1. **Start a session.** Send a message for a private conversation, or upload a PDF and any supporting CSV, TSV, or XLSX files. Each round accepts up to 10 files totaling 50 MB.
+2. **Choose the scope.** With a model connection and a comprehensive Skill, sending files without instructions starts full review automatically. Include instructions to preview and adjust the plan first. Choose Quick for a targeted check. Offline calculation and specialized Skills retain their own scope.
 3. **Inspect the evidence.** Open a finding in the PDF reader, compare reported values with recalculations, and ask follow-up questions in the same session.
 4. **Export or share.** Download a Markdown report or a JSON record with review receipts. Preview the report and choose which original files to share before submitting it.
 
@@ -57,7 +57,7 @@ Each full review records the character ranges processed and checks returned exce
 ## Privacy and collaboration
 
 - Users and administrators share the same review workspace. Administrators can also manage members, configure models and review skills, and respond to submitted reports.
-- Full review with an external provider requires consent for that round. The provider may receive extracted manuscript text, reference entries, table contents, and supporting data. Reference checks run locally even when the model reads the bibliography pages.
+- Sending a message or starting a review uses the selected model without a separate confirmation. An external provider may receive conversation history, extracted manuscript text, reference entries, table contents, and supporting data. Reference checks run locally even when the model reads the bibliography pages.
 - A shared report can contain excerpts, numerical results, and model comments. Private chat history and personal annotations stay out of the submission. Review the attachment choices before sharing.
 
 ## Architecture

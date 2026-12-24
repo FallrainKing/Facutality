@@ -106,16 +106,16 @@
             >
             <span class="sp"></span>
             <button class="outline mini" v-if="pdfs.length" @click="readerOn=!readerOn">{{reading?'收起原文':'阅读原文'}}</button>
-            <small class="desk short" v-if="work">{{run?.model||selectedApi.model}}</small>
+            <small class="desk short" v-if="work">{{dialog?selectedApi.model:run?.model||selectedApi.model}}</small>
             <select v-if="work&&runs.length>1" v-model="rid" aria-label="选择轮次" @change="resetRound">
-              <option v-for="(r,i) in runs" :value="r.id">第 {{i+1}} 轮</option>
+              <option v-for="(r,i) in runs" :value="r.id">{{r.kind==='dialog'?'对话':'第 '+(i+(runs[0].kind==='dialog'?0:1))+' 轮'}}</option>
             </select>
-            <small v-else-if="work&&run" class="desk">第 1 轮</small>
-            <button v-if="work&&run" class="mobile outline" @click="show=!show">
+            <small v-else-if="work&&run&&!dialog" class="desk">第 1 轮</small>
+            <button v-if="work&&run&&!dialog" class="mobile outline" @click="show=!show">
               {{show?'对话':'报告'}}
             </button>
             <span class="row desk" v-if="work"
-              ><i class="dot"></i><small>{{run?(run.result?.partial?'部分完成':state(run.state)):skillTitle}}</small></span
+              ><i class="dot"></i><small>{{dialog?(waiting?'回答中':skillTitle):run?(run.result?.partial?'部分完成':state(run.state)):skillTitle}}</small></span
             >
             <button v-if="!work" aria-label="刷新" class="quiet" @click="go(page)">
               <ic n="RefreshCw"></ic>
@@ -124,7 +124,7 @@
           <div
             v-if="work"
             class="work"
-            :class="{solo:!run,show,reading}"
+            :class="{solo:!run||dialog,dialog,show,reading}"
             @dragover.prevent
             @drop.prevent="add($event.dataTransfer.files)"
           >
@@ -133,6 +133,7 @@
             <div class="thread">
               <div class="feed" ref="feed">
                 <div class="flow" v-if="run" :key="run.id">
+                  <template v-if="!dialog">
                   <div class="user">
                     {{plan?.initial||'请核对上传的材料。'}}
                     <div class="row wrap">
@@ -235,6 +236,7 @@
                       管理员 · {{run.review}}<br />{{run.feedback}}
                     </p>
                   </div>
+                  </template>
                   <template v-for="m in run.messages" :key="m.id"
                     ><div class="user spaced">{{m.question}}</div>
                     <div class="agent">
@@ -245,7 +247,7 @@
                 </div>
                 <div v-else class="hero">
                   <img src="/assets/mark.svg" class="logo" alt="" />
-                  <h1>审查哪份材料？</h1>
+                  <h1>想核查什么？</h1>
                   <p class="muted sm">PDF、CSV、TSV、XLSX　最多 10 份，共 50 MB</p>
                   <button class="outline" @click="$refs.file.click()">
                     <ic n="FileUp"></ic>选择论文或数据
@@ -297,10 +299,10 @@
                   <div class="composerBar">
                     <button class="attach" title="添加材料" aria-label="添加材料" @click="$refs.file.click()" :disabled="!ended"><ic n="Paperclip"></ic></button>
                     <span class="grow"></span>
-                    <button v-if="files.length&&fullAvailable" class="modeSwitch" @click="quick=!quick;resetConsent()">{{quick?'快速':'全文'}}<ic n="Chevrons"></ic></button>
+                    <button v-if="files.length&&fullAvailable" class="modeSwitch" @click="quick=!quick;uploadKey=''">{{quick?'快速':'全文'}}<ic n="Chevrons"></ic></button>
                     <button class="pickTrigger" aria-label="选择 Skill" :title="skillTitle" :disabled="!ended" @click="togglePicker('skill')"><ic n="Workflow"></ic><span>{{selectedSkills.length>1?'Skill × '+selectedSkills.length:skillTitle}}</span><ic n="Chevrons"></ic></button>
                     <button class="pickTrigger" aria-label="切换 API" :title="modelTitle+' · '+selectedApi.model" :disabled="!ended" @click="togglePicker('model')"><ic n="Orbit"></ic><span>{{modelTitle}}</span><ic n="Chevrons"></ic></button>
-                    <button class="main sendRound" :title="files.length?'生成计划':'发送'" :aria-label="files.length?'生成计划':'发送'" :disabled="busy||!canSend" @click="send"><ic n="ArrowUp"></ic></button>
+                    <button class="main sendRound" :title="sendLabel" :aria-label="sendLabel" :disabled="busy||!canSend" @click="send"><ic n="ArrowUp"></ic></button>
                   </div>
                   <div v-if="picker" class="pickMenu">
                     <template v-if="picker==='file'"><strong>引用文件</strong>
@@ -318,14 +320,10 @@
                   </div>
                 </div>
                 <div v-if="selectedSkills.length>1" class="row wrap"><button class="mini tag" v-for="p in selectedSkills" @click="selectChoice(p)">{{p.name}} <ic n="X"></ic></button></div>
-                <label v-if="files.length&&selectedApi.external&&fullMode" class="disclose"><input type="checkbox" v-model="consent">允许 {{selectedApi.model}} 分批读取全文、图表文字、题录与数据。文献仅在本地核对。</label>
-                <label v-else-if="files.length&&selectedApi.external" class="disclose"><input type="checkbox" v-model="consent">允许 {{selectedApi.model}} 读取原文片段及证据。未选时仅发送审查要求和分类计数。</label>
-                <label v-else-if="externalChange" class="disclose"><input type="checkbox" v-model="followConsent">允许 {{selectedApi.model}} 读取对话及本轮已授权的证据片段。</label>
-                <small v-else-if="selectedApi.mode!=='offline'&&run">{{selectedApi.model}} · {{run?.plan?.context&&!files.length?'追问将引用本轮授权片段':'审查要求与追问会发送至模型'}}</small>
               </div>
               <button class="outline" v-else @click="saveSession(false)">恢复会话</button>
             </div>
-            <section class="panel" v-if="run">
+            <section class="panel" v-if="run&&!dialog">
               <div class="tabs" v-if="!reading">
                 <button
                   v-for="(t,i) in ['审查报告','材料','运行记录']"
@@ -386,7 +384,7 @@
                 <div class="item between" v-for="s in filtered">
                   <div class="grow">
                     <button class="short" @click="enter(s.id,sessionFilter==='有报告')">{{s.name}}</button
-                    ><small>{{s.archived?'已归档 · ':''}}{{s.rounds}} 轮 · {{time(s.updated)}}</small>
+                    ><small>{{s.archived?'已归档 · ':''}}{{s.rounds?s.rounds+' 轮':'对话'}} · {{time(s.updated)}}</small>
                   </div>
                   <button class="outline" @click="enter(s.id,sessionFilter==='有报告')">
                     {{sessionFilter==='有报告'?s.completed+' 份报告':s.review||state(s.latest)||'打开'}}

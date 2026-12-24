@@ -427,7 +427,8 @@ def sessions(u=Depends(identity)):
         return many(
             c,
             """WITH activity AS (
-                 SELECT s.id, count(j.id) AS rounds,sum(CASE WHEN j.state='done' THEN 1 ELSE 0 END) AS completed, max(j.rowid) AS last_job,
+                 SELECT s.id, count(CASE WHEN j.kind='audit' THEN 1 END) AS rounds,
+                 count(CASE WHEN j.kind='audit' AND j.state='done' THEN 1 END) AS completed, max(j.rowid) AS last_job,
                         count(b.id) AS sent, count(nullif(b.feedback,'')) AS replies,
                         coalesce(sum(b.opened),0) AS opened,
                         sum(CASE WHEN j.state IN ('queued','running','audit','model','deep','planning') THEN 1 ELSE 0 END) AS pending
@@ -535,17 +536,43 @@ def reports(sid: str, u=Depends(identity)):
         valid_session(c, sid, u)
         rows = many(
             c,
-            """SELECT j.id,j.rev,j.created,j.state,j.files,j.result,s.id AS submission,s.state AS review,s.feedback,s.opened,
+            """SELECT j.id,j.kind,j.rev,j.created,j.state,j.files,j.result,s.id AS submission,s.state AS review,s.feedback,s.opened,
     (SELECT note FROM events WHERE job=j.id ORDER BY seq DESC LIMIT 1) AS note
     FROM jobs j LEFT JOIN submissions s ON s.job=j.id WHERE j.session=? AND j.owner=? ORDER BY j.rowid""",
             sid,
             u["id"],
         )
+        reviews, messages = [], []
         for r in rows:
+            r["result"] = json.loads(r["result"]) if r["state"] == "done" else None
+            if r["kind"] == "message":
+                cfg = frozen(c, r["id"])[1]
+                messages.append({
+                    "id": r["id"], "question": cfg["message"], "state": r["state"],
+                    "result": r["result"], "note": r["note"],
+                    "traces": traces(c, r["id"]), **labels(cfg),
+                })
+                continue
             r["files"] = json.loads(r["files"])
             r.update(details(c, r["id"]))
-            r["result"] = json.loads(r["result"]) if r["state"] == "done" else None
-        return rows
+            reviews.append(r)
+        if messages:
+            # One private conversation alongside the review rounds, never a report.
+            reviews.insert(0, dict(
+                id=messages[0]["id"], kind="dialog", files=[], messages=messages,
+                state=messages[-1]["state"], model=messages[-1]["model"],
+            ))
+        return reviews
+
+
+def require_capacity(c, u):
+    row = one(
+        c,
+        """SELECT count(*) AS n FROM jobs WHERE owner=?
+           AND state IN ('running','queued','audit','model','deep','planning')""",
+        u["id"],
+    )
+    require(row["n"] < 4, "已有四轮任务，请稍候", 429)
 
 
 @app.post("/v1/sessions/{sid}/batches", status_code=202)
@@ -554,10 +581,10 @@ async def upload(
     req: Request,
     files: list[UploadFile] = File(...),
     goal: str = Form("", max_length=1200),
-    consent: bool = Form(False),
+    consent: bool | None = Form(None),  # Legacy quick reviews may explicitly withhold excerpts.
     model_id: str = Form("", max_length=64),
     skill_ids: list[str] = Form([]),
-    mode: Literal["full", "quick"] = Form("quick"),
+    mode: Literal["full", "quick"] | None = Form(None),
     revision: int | None = Form(None),
     dedupe: str = Header(alias="Idempotency-Key", min_length=10, max_length=100),
     u=Depends(identity),
@@ -633,16 +660,7 @@ async def upload(
                 shutil.rmtree(folder)
                 return {"id": prev["id"]}
             require(not s["archived"], "请先恢复会话", 409)
-            require(
-                one(
-                    c,
-                    "SELECT count(*) AS n FROM jobs WHERE owner=? AND state IN ('running','queued','audit','model','deep','planning')",
-                    u["id"],
-                )["n"]
-                < 4,
-                "已有四轮任务，请稍候",
-                429,
-            )
+            require_capacity(c, u)
             rev, cfg = plan(c, u["course"])
             require(
                 revision is None or revision == rev,
@@ -650,6 +668,9 @@ async def upload(
                 409,
             )
             cfg = chosen(c, u, cfg, model_id, skill_ids)
+            supports_full = cfg["protocol"] != "offline" and cfg.get("scope", "all") == "all"
+            full = (supports_full and consent is not False) if mode is None else mode == "full"
+            require(not full or supports_full, "全文审查需要综合审查 Skill 和模型连接", 422)
             job(
                 c,
                 u["id"],
@@ -661,19 +682,12 @@ async def upload(
                 files=manifest,
                 dedupe=dedupe,
             )
-            require(
-                mode != "full"
-                or consent
-                and cfg["protocol"] != "offline"
-                and cfg.get("scope", "all") == "all",
-                "全文审查需授权读取全文并选择综合在线 Skill",
-                422,
-            )
             data = dict(
                 choice=[model_id, skill_ids, mode, consent],
-                depth=mode == "full",
+                depth=full,
+                auto_start=full and not goal.strip(),
                 initial=goal.strip(),
-                consent=consent,
+                use_evidence=full or consent is not False,
                 goal=goal.strip(),
                 history=[],
                 focus=cfg.get("scope", "all"),
@@ -1386,8 +1400,36 @@ def action(j: str, b: Action, u=Depends(identity)):
 class Follow(Ask):
     model_id: str = ""
     skill_ids: list[str] = Field(default_factory=list, max_length=8)
-    consent: bool = False
     revision: int | None = None
+
+
+@app.post("/v1/sessions/{sid}/messages", status_code=202)
+def message(sid: str, b: Follow, u=Depends(identity)):
+    """Ask a question before uploading materials, without creating an audit."""
+    with db(True) as c:
+        session = valid_session(c, sid, u)
+        require(not session["archived"], "请先恢复会话", 409)
+        require(
+            not one(
+                c,
+                """SELECT 1 FROM jobs WHERE session=? AND kind='message'
+                   AND state NOT IN ('done','failed','cancelled')""",
+                sid,
+            ),
+            "上一条仍在回答",
+            409,
+        )
+        require_capacity(c, u)
+        rev, cfg = plan(c, u["course"])
+        require(b.revision is None or b.revision == rev, "配置已更新，请重新选择", 409)
+        cfg = chosen(c, u, cfg, b.model_id, b.skill_ids)
+        i = job(c, u["id"], "message", cfg | {"message": b.question}, rev, session=sid)
+        c.execute(
+            """UPDATE sessions SET name=CASE WHEN name='新会话' THEN ? ELSE name END,
+               updated=? WHERE id=?""",
+            (" ".join(b.question.split())[:40], now(), sid),
+        )
+        return {"id": i}
 
 
 @app.post("/v1/runs/{j}/questions", status_code=202)
@@ -1408,13 +1450,7 @@ def follow(j: str, b: Follow, u=Depends(identity)):
         if b.model_id or b.skill_ids:
             current, base = plan(c, u["course"])
             require(current == b.revision, "配置已更新，请重新选择", 409)
-            selected = chosen(c, u, base, b.model_id, b.skill_ids)
-            if (
-                selected.get("model_id") != cfg.get("model_id")
-                and labels(selected)["external"]
-            ):
-                require(b.consent, "请确认向新模型发送对话及本轮证据", 422)
-            rev, cfg = current, selected
+            rev, cfg = current, chosen(c, u, base, b.model_id, b.skill_ids)
         i = job(c, u["id"], "follow", cfg, rev)
         c.execute("INSERT INTO chats VALUES(?,?,?)", (i, j, b.question))
         c.execute(

@@ -132,10 +132,10 @@ def test_lifecycle(env):
     )
     for batch in [[pdf], [csv], [pdf, csv]]:
         h = {"Idempotency-Key": uuid.uuid4().hex}
-        resp = s.post(base + "/batches", files=batch, headers=h)
+        resp = s.post(base + "/batches", files=batch, headers=h, data={"mode": "quick"})
         assert resp.status_code == 202, resp.text
         j = resp.json()["id"]
-        assert s.post(base + "/batches", files=batch, headers=h).json()["id"] == j
+        assert s.post(base + "/batches", files=batch, headers=h, data={"mode": "quick"}).json()["id"] == j
         assert t.get("/v1/runs/" + j).status_code == 404
         assert o.get("/v1/runs/" + j + "/events").status_code == 404
         result = wait(s, j)
@@ -190,7 +190,7 @@ def test_lifecycle(env):
     assert finding["comparison"] == {"recomputed": 86, "reported": 87.5}
     # A private round does not increment the teacher's submission number.
     resp = s.post(
-        base + "/batches", files=[csv], headers={"Idempotency-Key": uuid.uuid4().hex}
+        base + "/batches", files=[csv], data={"mode": "quick"}, headers={"Idempotency-Key": uuid.uuid4().hex}
     )
     j = resp.json()["id"]
     wait(s, j)
@@ -310,7 +310,7 @@ def test_agent(env):
         == 409
     )
     run = t.post(
-        p + "/batches", headers=h, files=f, data={"goal": "仅核查均值"}
+        p + "/batches", headers=h, files=f, data={"mode": "quick", "goal": "仅核查均值"}
     ).json()["id"]
     path = "/v1/runs/" + run
 
@@ -511,7 +511,7 @@ def test_composer_and_delete(env):
         assert not c.execute("pragma foreign_key_check").fetchall()
 
 
-def test_active_profile_guard_and_consent(env):
+def test_active_profile_guard_and_visibility(env):
     t, s, _ = env
     lib = t.get("/v1/library").json()
     cfg = next(

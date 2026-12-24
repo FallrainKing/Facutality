@@ -876,10 +876,10 @@ a:focus-visible {
 .solo .thread {
   justify-content: center;
 }
-.solo .feed {
+.solo:not(.dialog) .feed {
   flex: 0 1 auto;
 }
-.solo .dock {
+.solo:not(.dialog) .dock {
   margin: 0 auto 9vh;
 }
 .hero .logo {
@@ -940,7 +940,7 @@ details summary {
   padding: 7px 14px;
 }
 @media (max-width: 980px) {
-  .solo .dock {
+  .solo:not(.dialog) .dock {
     margin-bottom: 0;
   }
   .hero {

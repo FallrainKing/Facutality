@@ -319,12 +319,17 @@ async def planning(j, cfg, a):
     idx = await agent.index(j["id"], args_for(DATA / "runs" / j["id"], cfg))
     a["indexed"] = sum(len(x) for x in idx.values())
     a["incomplete"] = any(not idx.get(f["alias"]) for f in json.loads(j["files"]))
-    a["context"] = bool(a.get("consent") and a["indexed"])
+    # Keep the original evidence policy for jobs queued before the upgrade.
+    a["context"] = bool(a.get("use_evidence", a.get("consent")) and a["indexed"])
     if a.get("depth"):
         if not a["context"] or a["incomplete"]:
             raise Failed("材料未完整建立索引，请检查文件或拆分过大附件。")
         a.update(inventory.plan(idx))
-        checkpoint(j, a, "planned", "已生成全文计划，请确认")
+        if a.get("auto_start"):
+            a["stage"] = "execute"
+            checkpoint(j, a, "queued", "已生成计划，开始全文审查")
+        else:
+            checkpoint(j, a, "planned", "已生成全文计划，请确认")
         return
     types = Counter(f["alias"].split(".")[-1].upper() for f in json.loads(j["files"]))
     material = "、".join(f"{n} 份 {typ}" for typ, n in types.items())
@@ -443,6 +448,31 @@ def apply_basis(i, a, report):
         for f in report["findings"]:
             if f["code"] == "average":
                 f["level"] = "等权对照 · 待核口径"
+
+
+async def message(j, cfg):
+    if cfg["protocol"] == "offline":
+        return {"text": "当前为离线复算。请上传材料进行复算，或切换到可对话的模型后提问。"}
+    step(j["id"], "model", "正在回答")
+    with db() as c:
+        history = many(
+            c,
+            """SELECT json_extract(config,'$.message') question,
+                      substr(json_extract(result,'$.text'),1,800) answer
+               FROM jobs WHERE session=? AND owner=? AND kind='message' AND state='done'
+               ORDER BY rowid DESC LIMIT 4""",
+            j["session"], j["owner"],
+        )
+    prompt = (
+        agent.GUARD
+        + "\n你是论文审查助手。直接回答用户的问题，可以分析用户粘贴的文本。"
+        "当前对话未提供附件，不要假称已读论文或已完成核查。需要原文时说明需要哪些材料。"
+        "\n审查指令：" + cfg["prompt"]
+        + "\n前序对话：" + dump(list(reversed(history)))
+        + "\n用户消息：" + cfg["message"]
+    )
+    reply = await agent.call(j["id"], cfg, "审查对话", prompt)
+    return {"text": reply["text"]}
 
 
 async def chat(j, cfg):
@@ -584,6 +614,8 @@ async def chat(j, cfg):
 
 async def process(j):
     cfg = json.loads(j["config"])
+    if j["kind"] == "message":
+        return await message(j, cfg)
     if j["kind"] == "probe":
         step(j["id"], "model", "正在向所选模型发送测试请求")
         result = await agent.call(
