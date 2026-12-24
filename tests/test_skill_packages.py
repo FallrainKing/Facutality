@@ -293,3 +293,16 @@ def test_evidence_keys_are_bounded():
         coverage_rows(rows, {"N01": ["已核验", "K00010", "some"]}, keys)[0]["state"]
         == "未执行"
     )
+
+
+def test_recover_individual_rule_lines():
+    from app.runtime import line_decisions
+
+    values = line_decisions(
+        "| N01 | 部分核验 | K0011 | 对照原文 |\nbroken\nN02|未执行|无|缺数据\nX01|已核验|K0004|ignored",
+        {"N01", "N02"},
+    )
+    assert values == {
+        "N01": ["部分核验", "K0011", "对照原文"],
+        "N02": ["未执行", "无", "缺数据"],
+    }

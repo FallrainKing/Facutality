@@ -668,6 +668,17 @@ def coverage_rows(rows, decisions, evidence):
     return result
 
 
+def line_decisions(text, ids):
+    result = {}
+    for line in text.splitlines():
+        parts = [
+            v.strip() for v in re.split(r"[|｜]", line.strip().strip("|｜"), maxsplit=3)
+        ]
+        if len(parts) == 4 and parts[0] in ids:
+            result[parts[0]] = parts[1:]
+    return result
+
+
 async def assess(j, cfg, files, report):
     import csv
 
@@ -700,36 +711,60 @@ async def assess(j, cfg, files, report):
         f"[{k}] {r['unit']} {r['file']} {r['pages']} {r['answer'][:280]}"
         for k, r in evidence.items()
     )
+    save(
+        j,
+        "evidence-index.json",
+        dump(
+            {
+                k: {
+                    field: r[field]
+                    for field in ("unit", "file", "pages", "answer", "digest")
+                }
+                for k, r in evidence.items()
+            }
+        ).encode(),
+    )
     decisions = {}
-    for pos in range(0, len(rows), 9):
-        batch = rows[pos : pos + 9]
-        prompt = (
-            agent.GUARD
-            + '\n按下列规则逐项审查。只返回JSON对象，例如 {"N01":["部分核验","K0001","对照页码、具体数字、动作和剩余缺口"]}。'
-            "每个编号必须单列。状态仅已核验、部分核验、未执行、不适用。严守证据，前两者第二字段只填一个证据清单中真实存在的 K 加四位数字编号，禁止填页码、文件名或自造编号，"
-            "没有适用对象或依据不足要写原因。仅本地文献核对，无外查和像素语义判读。不得将机器候选自动标为已核验。\n"
-            + dump([r[:6] for r in batch])
-            + "\n综合意见："
-            + report["interpretation"][-2000:]
-            + "\n证据清单："
-            + basis
-        )
-        text = (
-            await agent.call(
-                j,
-                cfg,
-                "规则核对 · " + batch[0][0] + "–" + batch[-1][0],
-                context(cfg, prompt),
-                cfg.get("tool_limit"),
+    pending = rows
+    for size in (9, 3, 1):
+        for pos in range(0, len(pending), size):
+            batch = pending[pos : pos + size]
+            prompt = (
+                agent.GUARD
+                + "\n只核对下列编号。每条一行，严格使用四列管道符分隔纯文本，不要表头、Markdown 或 JSON。"
+                "格式为 编号|状态|证据编号|具体动作及依据与缺口（80字内）。状态只能是已核验、部分核验、未执行、不适用。"
+                "前两者必须从清单复制一个实际 K 加四位数字编号作为第三列，其他可填无。"
+                "无外查、无像素语义判读、无独立实验数据。不可把初筛候选直接记为已核验。"
+                "以实际记录为准，不推断当前稿件之外的材料。未执行也要说明具体原因。\n"
+                + dump([r[:6] for r in batch])
+                + "\n综合意见："
+                + report["interpretation"][-2000:]
+                + "\n证据清单："
+                + basis
             )
-        )["text"]
-        try:
-            data = json.loads(text[text.index("{") : text.rindex("}") + 1])
-            if isinstance(data, dict):
-                decisions.update({r[0]: data.get(r[0]) for r in batch})
-        except ValueError:
-            agent.trace(j, "规则登记格式无效", error="rule_format")
-    rules = coverage_rows(rows, decisions, evidence)
+            text = (
+                await agent.call(
+                    j,
+                    cfg,
+                    ("规则核对" if size == 9 else "补核规则")
+                    + " · "
+                    + batch[0][0]
+                    + "–"
+                    + batch[-1][0],
+                    context(cfg, prompt),
+                    cfg.get("tool_limit"),
+                )
+            )["text"]
+            decisions.update(line_decisions(text, {r[0] for r in batch}))
+        rules = coverage_rows(rows, decisions, evidence)
+        pending = [
+            row
+            for row, item in zip(rows, rules)
+            if item["reason"].startswith(("未能关联", "缺少可解析", "状态或依据无效"))
+        ]
+        if not pending:
+            break
+        agent.trace(j, "规则登记需补核", hits=len(pending))
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(header)
@@ -796,7 +831,7 @@ async def finalize(j, cfg, report, full):
             agent.GUARD
             + "\n仅本地核对。按模板写审查报告，不写标题和日期，由系统生成。只写正文和证据卡，停止在核验附录之前，不要代码围栏。"
             "只给有具体回查依据的问题列卡，标明页码、来源、证据边界和合理解释。"
-            "无实质问题时写‘本次实查范围未发现需列出的 Concern’。严禁编造来源、检验、覆盖或认定造假。"
+            "无实质问题时写‘本次实查范围未发现需列出的 Concern’。请在正文列出具体复算、已排除的误报和最重要的待补材料，不可推断文档之外还有其他页。严禁编造来源、检验、覆盖或认定造假。"
             "\n模板："
             + template
             + "\n已知材料页数或数据块数："
