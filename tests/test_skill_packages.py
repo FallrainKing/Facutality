@@ -253,3 +253,26 @@ def test_large_context_validation(clients):
     response = admin.post("/v1/library", json=body)
     assert response.is_success
     assert admin.delete("/v1/library/" + response.json()["id"]).is_success
+
+
+def test_receipts_owner_only(clients):
+    from app.db import event, job
+    from app.investigate import trace
+    import csv
+
+    admin, member = clients
+    with db(True) as c:
+        j = job(c, admin.get("/v1/me").json()["id"], "probe", {}, 0)
+        event(c, j, "done", "ok")
+    trace(j, "probe · 发送", call_id="12", requested="example")
+    trace(
+        j, "probe · 完成", call_id="12", request_id="r3", input_tokens=42, reply_chars=5
+    )
+    url = "/v1/runs/" + j + "/receipts"
+    assert member.get(url).status_code == 404
+    (row,) = csv.DictReader(io.StringIO(admin.get(url).content.decode("utf-8-sig")))
+    assert (row["input_tokens"], row["request_id"], row["state"]) == (
+        "42",
+        "r3",
+        "success",
+    )

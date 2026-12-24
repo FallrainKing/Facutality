@@ -353,8 +353,10 @@
                     <div class="receiptBox" v-for="v in [usage(run.traces)]">
                       <b>收到 {{v.good}} 次模型响应 · {{v.failed}} 次失败</b>
                       <p>返回 {{v.models||'暂无型号回执'}}</p>
-                      <p>输入 {{v.input}} / 输出 {{v.output}} tokens</p>
+                      <p v-if="v.metered">输入 {{v.input}} / 输出 {{v.output}} tokens</p>
+                      <p v-else>暂无完整用量回执</p>
                       <small>{{v.metered}} / {{v.good}} 次返回完整用量 · 仅统计成功响应</small>
+                      <div v-if="run.traces?.some(x=>x.call_id)"><a class="artLink" :href="'/v1/runs/'+run.id+'/receipts'" download>导出调用明细 CSV</a></div>
                     </div>
                     <details open v-if="run.traces?.some(e=>e.rc!=null)"><summary>沙箱工具</summary><p v-for="e in run.traces.filter(x=>x.rc!=null)">{{e.stage.replace(' · 退出','')}} · 退出码 {{e.rc}} · {{e.ms}} ms</p></details>
                   </div>
@@ -579,6 +581,7 @@
                     </div>
                     <div class="receiptBox" v-if="!isModel&&p.runtime">
                       <div class="between"><b>{{p.runtime.enabled?'沙箱脚本已启用':'沙箱脚本未启用'}}</b><button v-if="p.runtime.tools.some(x=>['audit','check'].includes(x))" class="outline mini" :disabled="testing" @click="doctor(p)">{{p.runtime.enabled?'停用脚本':'自检并启用脚本'}}</button></div>
+                      <small v-if="!p.runtime.enabled">仅启用已审阅的代码。脚本离线执行，关联规程和结果会交给所选模型。</small>
                       <p>工具 · {{p.runtime.tools.join(' / ')||'无兼容入口'}}</p>
                       <details><summary>{{p.runtime.refs.length}} 份参考资料 · 查看包文件</summary><p v-for="f in p.runtime.paths">{{f}}</p></details>
                       <p v-if="doctorLog[p.id]" class="pre">{{doctorLog[p.id]}}</p>
@@ -848,6 +851,7 @@
 <p v-if="e.reply_chars">响应 {{e.returned||'未提供模型标识'}} · {{e.ms}} ms · {{e.reply_chars}} 字符</p>
 <p v-if="e.input_tokens!=null||e.output_tokens!=null">输入 {{e.input_tokens??'—'}} / 输出 {{e.output_tokens??'—'}} tokens</p>
 <p v-if="e.http">HTTP {{e.http}} · 上游 ID {{e.request_id||e.response_id||'未提供'}}</p>
+<p v-if="e.cache_read_input_tokens">缓存读取 {{e.cache_read_input_tokens.toLocaleString()}} tokens</p>
 <p v-if="e.identity" class="warnText">{{e.identity}}</p>
 <p v-if="e.rc!=null">退出码 {{e.rc}} · {{e.artifacts}} 个文件 · {{e.ms}} ms</p>
 <details v-if="e.call_id||e.args||e.digest"><summary>执行详情</summary><p class="mono" v-if="e.call_id">调用 {{e.call_id}}</p><p class="mono">{{e.prompt_hash||e.output_hash||e.digest||e.args?.join(' ')}}</p></details>

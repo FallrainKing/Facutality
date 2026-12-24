@@ -691,6 +691,7 @@ async def upload(
                 409,
             )
             cfg = chosen(c, u, cfg, model_id, skill_ids)
+            require_runnable(c, cfg)
             supports_full = (
                 cfg["protocol"] != "offline" and cfg.get("scope", "all") == "all"
             )
@@ -1280,7 +1281,23 @@ def combine(c, u, b):
             engine_rev=COMMIT,
         )
     )
+    require_runnable(c, cfg)
     return t, cfg
+
+
+def require_runnable(c, cfg):
+    for pid in cfg.get("skill_ids") or [cfg.get("skill_id")]:
+        if one(
+            c,
+            """select 1 from skill_files where profile=? and
+            path in ('scripts/audit.py','scripts/check.py')""",
+            pid,
+        ):
+            require(
+                one(c, "select 1 from enabled_tools where profile=?", pid),
+                "此 Skill 的脚本尚未启用，请管理员在 Skill 库完成自检并启用。",
+                409,
+            )
 
 
 @app.post("/v1/library/test", status_code=202)
@@ -1574,6 +1591,74 @@ def enable_tools(pid: str, u=Depends(admin), test: str = ""):
             (u["id"], u["id"], ("启用" if test else "禁用") + "脚本 " + pid[:8], now()),
         )
         return {"enabled": bool(test)}
+
+
+@app.get("/v1/runs/{j}/receipts")
+def download_receipts(j: str, u=Depends(identity)):
+    import csv
+    import io
+    from datetime import datetime, timezone
+
+    with db() as c:
+        own(c, j, u)
+        rows = traces(c, j)
+    merged = {}
+    for row in rows:
+        if row.get("call_id"):
+            item = merged.setdefault(
+                row["call_id"],
+                dict(start=row["ts"], stage_name=row["stage"].rsplit(" · ", 1)[0]),
+            )
+            item.update(row)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    keys = (
+        "profile",
+        "stage_name",
+        "call_id",
+        "protocol",
+        "requested",
+        "returned",
+        "http",
+        "request_id",
+        "response_id",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "budget",
+        "ms",
+        "error",
+        "prompt_hash",
+        "output_hash",
+    )
+    writer.writerow(["started_utc", "state", *keys])
+    for item in merged.values():
+        cells = [str(item.get(k, "")) for k in keys]
+        state = (
+            "error"
+            if item.get("error")
+            else "success"
+            if item.get("reply_chars")
+            else "unconfirmed"
+        )
+        writer.writerow(
+            [
+                datetime.fromtimestamp(item["start"], timezone.utc).isoformat(),
+                state,
+                *[
+                    "'" + s if s.lstrip().startswith(("+", "-", "@", "=")) else s
+                    for s in cells
+                ],
+            ]
+        )
+    return Response(
+        buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="receipts-' + j[:8] + '.csv"'
+        },
+    )
 
 
 @app.get("/v1/runs/{j}/artifacts")

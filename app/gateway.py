@@ -298,6 +298,19 @@ async def complete(cfg, prompt, transport=None):
                     extensions={"sni_hostname": u.hostname},
                 ) as resp:
                     code = resp.status_code
+                    meta = {"http": code}
+                    for header in (
+                        "x-request-id",
+                        "request-id",
+                        "x-ds-trace-id",
+                        "x-trace-id",
+                    ):
+                        ident = resp.headers.get(header, "")
+                        if re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}", ident) and (
+                            not token or token not in ident
+                        ):
+                            meta["request_id"] = ident
+                            break
                     if code != 200:
                         hints = {
                             400: "请求参数不兼容，请核对输出参数名、流式开关和模型。",
@@ -307,31 +320,23 @@ async def complete(cfg, prompt, transport=None):
                             422: "请求字段与服务商协议不一致。",
                             429: "服务商限流或额度不足。",
                         }
-                        raise GatewayError(
+                        error = GatewayError(
                             "http_" + str(code),
                             f"HTTP {code} · "
                             + hints.get(code, "服务商响应异常或发生重定向。"),
                         )
-                    meta = {"http": code}
-                    for header in (
-                        "x-request-id",
-                        "request-id",
-                        "x-ds-trace-id",
-                        "x-trace-id",
-                    ):
-                        ident = resp.headers.get(header, "")
-                        if re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}", ident):
-                            meta["request_id"] = ident
-                            break
+                        error.meta = meta
+                        raise error
                     try:
                         text, stream = await parse(resp, cfg["protocol"], meta)
                     except GatewayError as exc:
                         exc.meta = meta
                         raise
-                    if token:
-                        for k, v in list(meta.items()):
-                            if isinstance(v, str) and token in v:
-                                del meta[k]
+                    finally:
+                        if token:
+                            for k, v in list(meta.items()):
+                                if isinstance(v, str) and token in v:
+                                    del meta[k]
                     return {
                         "text": (text.replace(token, "[已隐藏]") if token else text),
                         "stream": stream,
