@@ -755,11 +755,12 @@
                   <h3>审查执行</h3>
                   <div class="two">
                     <label>分项输出上限<input type="number" min="128" max="32000000" required v-model.number="spec.unit_limit"></label>
+                    <label>规程与工具输出上限<input type="number" min="128" max="32000000" required v-model.number="spec.tool_limit"></label>
                     <label>全文并发数<input type="number" min="1" max="8" required v-model.number="spec.parallel"></label>
                     <label>分块字节数<input type="number" min="4096" max="128000" required v-model.number="spec.chunk_bytes"></label>
                     <label>温度 · 可选<input type="number" min="0" max="1" step="0.01" placeholder="服务商默认" v-model.number="spec.temperature"></label>
                   </div>
-                  <small>单项最多 {{Math.min(spec.unit_limit,spec.limit).toLocaleString()}} tokens，汇总使用最大输出。上下文不足时自动缩小请求预算。</small>
+                  <small>单项最多 {{Math.min(spec.unit_limit,spec.limit).toLocaleString()}}，工具最多 {{Math.min(spec.tool_limit,spec.limit).toLocaleString()}} tokens，汇总使用最大输出。上下文不足时自动缩小请求预算。</small>
                   <label>超时秒数<input type="number" required v-model.number="spec.timeout" min="10" max="1800"></label><label v-if="spec.protocol==='chat'"
                     >输出参数<select v-model="spec.token_field">
                       <option>max_tokens</option>

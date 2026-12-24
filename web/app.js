@@ -1289,7 +1289,8 @@ const app = createApp({
         m.timeout ??= 210;
         m.parallel ??= 4;
         m.chunk_bytes ??= 21000;
-        m.unit_limit ??= 2200;
+        m.unit_limit ??= m.limit;
+        m.tool_limit ??= m.limit;
         m.temperature ??= null;
       }
       else {

@@ -258,7 +258,7 @@ async def run(job, cfg, a, report, idx):
                     cfg,
                     label,
                     prompt,
-                    None if kind == "汇总" else cfg.get("unit_limit", 2200),
+                    None if kind == "汇总" else cfg.get("unit_limit"),
                 )
             except GatewayError as e:
                 return e.code

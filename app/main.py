@@ -238,7 +238,8 @@ class ModelSpec(Body):
     timeout: int = Field(210, ge=10, le=1800)
     parallel: int = Field(4, ge=1, le=8)
     chunk_bytes: int = Field(21000, ge=4096, le=128000)
-    unit_limit: int = Field(2200, ge=128, le=32000000)
+    tool_limit: int | None = Field(None, ge=128, le=32000000)
+    unit_limit: int | None = Field(None, ge=128, le=32000000)
     temperature: float | None = Field(None, ge=0, le=1)
     strict_model: bool = False
     require_usage: bool = False

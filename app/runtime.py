@@ -278,7 +278,7 @@ async def consult(pkg, files, paths, cfg):
                 "提取本段具体可执行检查、触发条件与交付约束，保留编号，限350字。\n"
                 + part
             )
-            res = await agent.call(pkg["job"], cfg, label, prompt, 1300)
+            res = await agent.call(pkg["job"], cfg, label, prompt, cfg.get('tool_limit'))
             notes.append(res["text"])
             agent.trace(
                 pkg["job"],
@@ -404,7 +404,7 @@ async def explore(pkg, files, cfg, idx, initial, prefix, folder):
         )
         reply = (
             await agent.call(
-                j, cfg, "Skill 工具选择 " + str(n + 1), context(cfg, prompt), 1200
+                j, cfg, "Skill 工具选择 " + str(n + 1), context(cfg, prompt), cfg.get('tool_limit')
             )
         )["text"]
         try:
@@ -453,7 +453,7 @@ async def explore(pkg, files, cfg, idx, initial, prefix, folder):
             + dump(history)
             + initial[:1500],
         ),
-        1100,
+        cfg.get('tool_limit'),
     )
     return reply["text"]
 
@@ -507,7 +507,7 @@ async def screen(j, cfg, a, folder):
             )
             prediction = (
                 await agent.call(
-                    j["id"], cfg, "初读 · 封存预测", context(cfg, prompt), 1600
+                    j["id"], cfg, "初读 · 封存预测", context(cfg, prompt), cfg.get('tool_limit')
                 )
             )["text"]
             save(j["id"], prefix + "/prediction.md", prediction.encode())
@@ -693,7 +693,7 @@ async def assess(j, cfg, files, report):
                 cfg,
                 "规则核对 · " + batch[0][0] + "–" + batch[-1][0],
                 context(cfg, prompt),
-                4200,
+                cfg.get('tool_limit'),
             )
         )["text"]
         try:
