@@ -24,7 +24,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .db import (
     COMMIT,
@@ -40,11 +40,12 @@ from .db import (
     now,
     one,
     password,
-    secret,
     profile,
+    secret,
     uid,
 )
 from .gateway import GatewayError, endpoint, local
+from .skill_packages import LIMIT, Package, export_zip, parse_uploads
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
@@ -1068,7 +1069,9 @@ def library(u=Depends(admin)):
         t = one(c, "SELECT active,version,invite FROM courses WHERE id=?", u["course"])
         t["profiles"] = many(
             c,
-            "SELECT *,id IN (SELECT id FROM shared_profiles) shared FROM profiles WHERE course=? ORDER BY rowid",
+            """SELECT *,id IN (SELECT id FROM shared_profiles) shared,
+            (SELECT count(*) FROM skill_files f WHERE f.profile=profiles.id AND path!='SKILL.md') attachments
+            FROM profiles WHERE course=? ORDER BY rowid""",
             u["course"],
         )
         for row in t["profiles"]:
@@ -1171,6 +1174,12 @@ def store_profile(b, u, pid=""):
             require(not cfg["deep"] or cfg["rng"], "深度图形检查需要随机模板检查", 422)
         # Rotate identifiers so a previous connection test cannot authorize a changed endpoint.
         new = profile(c, u["course"], kind, b.name, cfg)
+        if kind == "skill" and b.source:
+            getprofile(c, u, b.source, "skill")
+            c.execute(
+                "INSERT INTO skill_files SELECT ?,path,content,mode FROM skill_files WHERE profile=?",
+                (new, b.source),
+            )
         if pid:
             c.execute("DELETE FROM profiles WHERE id=?", (pid,))
         return {"id": new}
@@ -1796,3 +1805,96 @@ def import_skills(b: SkillFiles, u=Depends(admin)):
                 profile(c, u["course"], "skill", item.name, item.spec.model_dump())
             )
     return dict(ids=ids)
+
+
+class Selection(Body):
+    index: int = Field(ge=0, lt=20)
+    name: str = Field(min_length=1, max_length=64)
+
+
+class PackageImport(Body):
+    items: list[Selection] = Field(min_length=1, max_length=20)
+
+
+@app.post("/v1/skills/packages")
+def skill_packages(
+    files: list[UploadFile] = File(...),
+    selection: str = Form(""),
+    u=Depends(admin),
+):
+    """Preview without writing. Re-parse the same files on confirmation, never trust browser paths."""
+    require(1 <= len(files) <= 20, "每次最多选择 20 个文件", 422)
+    try:
+        packages = parse_uploads(files)
+        for p in packages:
+            require(isinstance(p.name, str), "请检查 Skill 名称", 422)
+            p.spec = SkillSpec.model_validate(p.spec).model_dump()
+            require(not p.spec["deep"] or p.spec["rng"], "请先启用随机模板检查", 422)
+        choices = (
+            PackageImport.model_validate_json(selection).items if selection else []
+        )
+    except ValidationError as e:
+        raise HTTPException(422, "请检查名称和审查选项，指令须为 1 至 24000 字") from e
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    if not choices:
+        return {
+            "items": [
+                dict(
+                    source=p.source,
+                    name=p.name,
+                    spec=p.spec,
+                    attachments=[path for path in p.files if path != "SKILL.md"],
+                )
+                for p in packages
+            ]
+        }
+    require(
+        len({x.index for x in choices}) == len(choices)
+        and all(x.index < len(packages) for x in choices),
+        "请重新选择 Skill",
+        422,
+    )
+    ids = []
+    with db(True) as c:
+        for item in choices:
+            p = packages[item.index]
+            pid = profile(c, u["course"], "skill", item.name, p.spec)
+            c.executemany(
+                "INSERT INTO skill_files VALUES(?,?,?,?)",
+                [(pid, path, data, mode) for path, (data, mode) in p.files.items()],
+            )
+            ids.append(pid)
+    return dict(ids=ids)
+
+
+class PackageExport(Body):
+    ids: list[str] = Field(min_length=1, max_length=20)
+
+
+@app.post("/v1/skills/export")
+def download_skills(b: PackageExport, u=Depends(admin)):
+    require(len(set(b.ids)) == len(b.ids), "不能重复选择同一 Skill", 422)
+    packages = []
+    remaining = LIMIT
+    with db() as c:
+        c.execute("BEGIN")
+        for pid in b.ids:
+            row = getprofile(c, u, pid, "skill")
+            files = {}
+            for path, data, mode in c.execute(
+                "SELECT path,content,mode FROM skill_files WHERE profile=?", (pid,)
+            ):
+                remaining -= len(data)
+                require(remaining >= 0, "导出超过 40 MB，请拆分下载", 422)
+                files[path] = (data, mode)
+            packages.append(Package("", row["name"], json.loads(row["payload"]), files))
+    try:
+        data = export_zip(packages)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    return Response(
+        data,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="skills.zip"'},
+    )

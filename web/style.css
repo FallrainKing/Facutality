@@ -2024,3 +2024,20 @@ details,
     font-size: 14px;
   }
 }
+
+.skillPreview .item {
+  overflow-wrap: anywhere;
+}
+.skillPreview .item > input {
+  margin: 8px 0;
+}
+.skillPreview details small {
+  display: block;
+  padding-left: 14px;
+}
+.skillPreview .btns {
+  position: sticky;
+  bottom: -1px;
+  padding: 12px 0 0;
+  background: white;
+}

@@ -552,18 +552,27 @@
                 </template>
                 <template v-else>
                   <div class="row wrap libraryHead"><h2 class="grow">{{isModel?'API 连接':'审查 Skill'}}</h2>
-                  <template v-if="!isModel"><input type="file" multiple accept=".md,.txt,.json" hidden ref="skillFiles" style="display:none" @change="loadSkills"><button class="outline" @click="$refs.skillFiles.click()"><ic n="FileUp"></ic>载入 Skill</button></template>
+                  <template v-if="!isModel">
+                    <input type="file" multiple accept=".zip,.md,.txt,.json" hidden ref="skillFiles" style="display:none" @change="loadSkills">
+                    <button v-if="exportSkills.length" class="outline" :disabled="busy" @click="downloadSkills(exportSkills)"><ic n="Download"></ic>打包下载（{{exportSkills.length}}）</button>
+                    <button class="outline" :disabled="busy" @click="$refs.skillFiles.click()"><ic n="FileUp"></ic>载入 Skill</button>
+                  </template>
                   <button class="main" :disabled="busy" @click="editProfile()"><ic n="Plus"></ic>{{isModel?'新增 API':'新增 Skill'}}</button></div>
-                  <small v-if="!isModel">支持批量载入 SKILL.md、TXT 或 JSON 指令文件。</small>
+                  <small v-if="!isModel">支持 ZIP、Markdown、TXT、JSON。每个 SKILL.md 所在目录为一个 Skill。上传前请移除密钥等私密文件。</small>
                   <div class="profileLine" :inert="busy" v-for="p in isModel?models:skills" :key="p.id">
-                    <div class="row wrap"><b>{{p.name}}</b><span v-if="isDefault(p)" class="tag">默认</span><small v-else>{{p.shared?'用户可选':'仅管理员'}}</small></div>
+                    <div class="row wrap">
+                      <input v-if="!isModel" type="checkbox" v-model="exportIds" :value="p.id" :aria-label="'打包 '+p.name">
+                      <b>{{p.name}}</b><small v-if="p.attachments">{{p.attachments}} 个附件</small>
+                      <span v-if="isDefault(p)" class="tag">默认</span><small v-else>{{p.shared?'用户可选':'仅管理员'}}</small></div>
                     <p v-if="isModel">{{p.spec.protocol==='offline'?'离线复算':p.spec.model+' · '+p.spec.protocol+' · 输出 '+p.spec.limit+' / 上下文 '+p.spec.context}}</p>
                     <p v-else class="clamp">{{scopeName(p.spec.scope)}} · {{p.spec.prompt}}</p>
                     <div class="row wrap">
                       <button class="outline mini" @click="isModel?modelId=p.id:skillId=p.id;testNote=''">{{p.id===(isModel?modelId:skillId)?'已选中':'选择'}}</button>
                       <button v-if="isModel&&p.spec.protocol!=='offline'" class="mini" :disabled="testing" @click="connection(p.id)">测试</button>
                       <button class="mini" v-if="!isDefault(p)" :disabled="busy" @click="toggleShare(p)">{{p.shared?'取消共享':'开放给用户'}}</button>
-                      <span class="grow"></span><button class="mini" :disabled="busy" @click="editProfile(p,true)">复制</button><button class="mini" :disabled="busy" @click="editProfile(p)">编辑</button>
+                      <span class="grow"></span>
+                      <button v-if="!isModel" class="mini" :disabled="busy" @click="downloadSkills([p])"><ic n="Download"></ic>下载 ZIP</button>
+                      <button class="mini" :disabled="busy" @click="editProfile(p,true)">复制</button><button class="mini" :disabled="busy" @click="editProfile(p)">编辑</button>
                       <button class="mini danger" :disabled="busy" @click="isDefault(p)?hint('请先将其他配置设为默认'): (pendingDelete=p,modal='删除配置')">删除</button>
                     </div>
                   </div>
@@ -584,7 +593,20 @@
 <template v-if="modal==='删除会话'"><p>删除「{{dialogSession.name}}」及其私人对话、未提交的报告和附件？此操作无法撤销。</p><p class="notice" v-if="dialogSession.sent">已提交的报告与关联审查材料仍会保留，管理员的复核记录不受影响。</p>
 <div class="btns"><button class="outline" @click="modal=''">取消</button><button class="dangerFill" :disabled="busy" @click="deleteSession">确认删除</button></div></template>
 <template v-if="modal==='删除配置'"><p>删除「{{pendingDelete.name}}」？历史报告和已开始的审查保留原配置快照。</p><div class="btns"><button class="outline" @click="modal=''">取消</button><button class="dangerFill" :disabled="busy" @click="deleteProfile">确认删除</button></div></template>
-<form v-if="modal==='载入 Skill'" @submit.prevent="importSkills"><small>仅载入指令和检查选项，不执行文件中的脚本。</small><div v-for="b in bulk" class="item"><label>Skill 名称<input v-model.trim="b.name" maxlength="64" required></label><details><summary>预览指令 · {{b.spec.prompt.length}} 字符</summary><p class="pre">{{b.spec.prompt}}</p></details></div><button class="main" :disabled="busy">确认载入 {{bulk.length}} 个 Skill</button></form>
+            <form v-if="modal==='载入 Skill'" class="skillPreview" @submit.prevent="importSkills">
+              <small>识别到 {{bulk.length}} 个 Skill。脚本与资源随包保存，不会自动执行或发给模型。</small>
+              <div v-for="b in bulk" :key="b.index" class="item">
+                <label class="row"><input type="checkbox" v-model="b.checked" :aria-label="'载入 '+b.name"><b>{{b.source}}</b></label>
+                <input v-model.trim="b.name" aria-label="Skill 名称" required maxlength="64" :disabled="!b.checked">
+                <details><summary>预览指令 · {{b.spec.prompt.length}} 字符</summary><p class="pre">{{b.spec.prompt}}</p></details>
+                <details v-if="b.attachments.length"><summary>附件 · {{b.attachments.length}} 个文件</summary>
+                  <small v-for="path in b.attachments" :key="path">{{path}}</small>
+                </details>
+              </div>
+              <div class="btns"><button type="button" @click="modal=''">取消</button>
+                <button class="main" :disabled="busy||!importCount">确认载入 {{importCount}} 个 Skill</button>
+              </div>
+            </form>
 <template v-if="modal==='邀请用户'"><p>普通用户邀请码</p><code>{{lib.invite}}</code><div class="btns"><button @click="resetInvite">更换邀请码</button><button class="main" @click="copyInvite">复制邀请码</button></div></template>
 <template v-if="modal==='账号设置'"
               ><p>{{me.name}} · {{admin?'管理员':'普通用户'}}</p>

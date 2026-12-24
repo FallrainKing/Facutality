@@ -31,6 +31,8 @@ const app = createApp({
     editingId: "",
     pendingDelete: null,
     bulk: [],
+    skillUploads: [],
+    exportIds: [],
     density: localStorage.getItem("facDensity") || "标准",
     sendKey: localStorage.getItem("facSend") || "Enter",
     targetName: "",
@@ -99,7 +101,21 @@ const app = createApp({
     serial: 0,
     uploadKey: "",
   }),
+  watch: {
+    modal(value) {
+      if (value !== "载入 Skill") {
+        this.skillUploads = [];
+        this.bulk = [];
+      }
+    },
+  },
   computed: {
+    importCount() {
+      return this.bulk.filter((p) => p.checked).length;
+    },
+    exportSkills() {
+      return this.skills.filter((p) => this.exportIds.includes(p.id));
+    },
     editingDefault() {
       return (
         this.editingId &&
@@ -467,65 +483,58 @@ const app = createApp({
       const files = Array.from(e.target.files);
       e.target.value = "";
       if (!files.length) return;
-      if (files.length > 20) return this.hint("每次最多载入 20 个文件");
-      const specs = [];
-      for (const file of files) {
-        if (file.size > 150000) throw Error("文件过大，请仅载入指令文件");
-        const text = (await file.text())
-          .replace(/^\uFEFF/, "")
-          .replace(/\r\n/g, "\n");
-        let name = file.name.replace(/\.(md|txt|json)$/i, ""),
-          prompt = text;
-        let spec = {
-          scope: "all",
-          rounds: 3,
-          disabled_tools: [],
-          format: "按原文位置列出依据、影响与待核项。",
-          rng: true,
-          deep: false,
-          images: true,
-        };
-        if (/\.json$/i.test(file.name)) {
-          let obj;
-          try {
-            obj = JSON.parse(text);
-          } catch {
-            throw Error(file.name + " 不是有效 JSON");
+      if (files.length > 20) return this.hint("每次最多选择 20 个文件");
+      if (files.reduce((n, f) => n + f.size, 0) > 50 * 1024 * 1024)
+        return this.hint("上传文件合计不能超过 50 MB");
+      await this.lock(async () => {
+        const form = new FormData();
+        files.forEach((f) => form.append("files", f));
+        const { items } = await this.api("skills/packages", form);
+        if (this.prefs !== "Skill 库") return;
+        const used = new Set(this.skills.map((p) => p.name));
+        this.bulk = items.map((p, index) => {
+          const base = p.name.trim().slice(0, 64) || "Skill";
+          let name = base;
+          for (let n = 2; used.has(name); ++n) {
+            const suffix = " (" + n + ")";
+            name = base.slice(0, 64 - suffix.length) + suffix;
           }
-          name = obj.name || name;
-          Object.assign(spec, obj.spec || obj);
-          delete spec.name;
-          prompt = spec.prompt;
-        } else {
-          const header = text.match(/^---\n([\s\S]*?)\n---\s*(?:\n|$)/);
-          if (header) {
-            name =
-              header[1]
-                .match(/^name:\s*(.+)$/m)?.[1]
-                ?.trim()
-                .replace(/^['"]|['"]$/g, "") || name;
-            prompt = text.slice(header[0].length);
-          }
-        }
-        if (
-          typeof prompt !== "string" ||
-          !prompt.trim() ||
-          prompt.length > 24000
-        )
-          throw Error(file.name + " 指令为空或超过 24000 字");
-        specs.push({ name, spec: { ...spec, prompt: prompt.trim() } });
-      }
-      this.bulk = specs;
-      this.modal = "载入 Skill";
+          used.add(name);
+          return { ...p, index, name, checked: true };
+        });
+        this.skillUploads = files;
+        this.modal = "载入 Skill";
+      });
     },
     async importSkills() {
       await this.lock(async () => {
-        await this.api("skills/import", { items: this.bulk });
-        this.bulk = [];
+        const items = this.bulk.filter((p) => p.checked)
+          .map(({index, name}) => ({index, name: name.trim()}));
+        if (!items.length || items.some((p) => !p.name))
+          return this.hint("请选择 Skill 并填写名称");
+        if (new Set(items.map((p) => p.name)).size !== items.length)
+          return this.hint("请为每个 Skill 填写不同的名称");
+        const form = new FormData();
+        this.skillUploads.forEach((f) => form.append("files", f));
+        form.append("selection", JSON.stringify({items}));
+        await this.api("skills/packages", form);
         this.modal = "";
         await this.library();
         await this.refresh();
-        this.hint("已载入，可在对话框选择");
+        this.hint("已载入 " + items.length + " 个 Skill，可在对话框选择");
+      });
+    },
+    async downloadSkills(profiles) {
+      if (!profiles.length || profiles.length > 20) return this.hint("请选择 1 至 20 个 Skill");
+      await this.lock(async () => {
+        const blob = await this.api("skills/export", {ids: profiles.map((p) => p.id)}, "POST", {}, true);
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        const title = profiles.length === 1 ? profiles[0].name : "facutality-skills";
+        link.download = (title.replace(/[^\p{L}\p{N}_-]+/gu, "-") || "skill") + ".zip";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        if (profiles.length > 1) this.exportIds = [];
       });
     },
     async resetAccount() {
@@ -672,7 +681,7 @@ const app = createApp({
         this.hint("新审查已切换为 " + this.ws.model);
       });
     },
-    async api(path, body, method, headers = {}) {
+    async api(path, body, method, headers = {}, asBlob = false) {
       const options = {
         method: method || (body ? "POST" : "GET"),
         headers: { "X-Facutality": "1", ...headers },
@@ -687,6 +696,7 @@ const app = createApp({
         location.reload();
         throw Error("登录已过期");
       }
+      if (asBlob && res.ok) return res.blob();
       const obj = await res.json().catch(() => ({}));
       if (!res.ok) throw Error(obj.detail || "请求失败 · " + res.status);
       return obj;
@@ -1172,6 +1182,7 @@ const app = createApp({
     },
     async library(reset = false) {
       this.lib = await this.api("library");
+      this.exportIds = this.exportSkills.map((p) => p.id);
       if (reset) this.choose(this.lib.history[0]);
     },
     choose(h) {

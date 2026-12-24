@@ -1,0 +1,177 @@
+"""Package boundaries, admin visibility, attachment persistence and round trips."""
+
+import io
+import json
+import stat
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.db import DATA, db, init, one
+from app.main import app
+
+
+@pytest.fixture(scope="module")
+def clients():
+    init()
+    creds = dict(
+        line.split() for line in (DATA / "initial.txt").read_text().splitlines()
+    )
+    users = []
+    for name in ("teacher", "student"):
+        c = TestClient(app, headers={"X-Facutality": "1"})
+        assert c.post(
+            "/v1/login", json={"name": name, "password": creds[name]}
+        ).is_success
+        users.append(c)
+    yield users
+    for c in users:
+        c.close()
+
+
+def archive(files):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for path, body in files.items():
+            z.writestr(path, body)
+    return out.getvalue()
+
+
+def upload(client, payload, names=(), filename="tools.zip"):
+    data = {}
+    if names:
+        data["selection"] = json.dumps(
+            {"items": [dict(index=i, name=name) for i, name in enumerate(names)]}
+        )
+    return client.post(
+        "/v1/skills/packages", files={"files": (filename, payload)}, data=data
+    )
+
+
+def export(client, *ids):
+    return client.post("/v1/skills/export", json={"ids": ids})
+
+
+def unpack(res):
+    assert res.status_code == 200, res.text[:120]
+    return zipfile.ZipFile(io.BytesIO(res.content))
+
+
+def test_zip_lifecycle(clients):
+    admin, member = clients
+    script = zipfile.ZipInfo("bundle/scripts/run.py")
+    script.external_attr = (stat.S_IFREG | 0o755) << 16
+    md = '---\r\nname: "数据复算"\r\ndescription: 读取表格\r\n---\r\n核对表 2。\r\n'.encode()
+    data = archive(
+        {
+            "bundle/skill.md": md,
+            script: b"raise RuntimeError('must never run')",
+            "bundle/assets/raw.bin": b"\x00\xff",
+            "bundle/refs/README.md": b"inner",
+            "bundle/.facutality.json": '{"rounds":5,"disabled_tools":["read_page"]}',
+            "sibling/SKILL.md": "second instruction",
+            "sibling/scripts/check.py": "sibling-secret",
+            "__MACOSX/x/SKILL.md": "ignored",
+            "outside.txt": "outside",
+        }
+    )
+    assert upload(member, data).status_code == 403
+    preview = upload(admin, data).json()["items"]
+    assert [p["name"] for p in preview] == ["数据复算", "sibling"]
+    assert preview[0]["spec"]["prompt"] == "核对表 2。"
+    assert len(preview[0]["attachments"]) == 3
+    ids = upload(admin, data, ["数据复算", "sibling"]).json()["ids"]
+    pid = ids[0]
+    assert export(member, pid).status_code == 403
+    assert pid not in member.get("/v1/workspace").text
+    packet = unpack(export(admin, pid))
+    assert packet.read("SKILL.md") == md
+    assert packet.read("assets/raw.bin") == b"\x00\xff"
+    assert packet.getinfo("scripts/run.py").external_attr >> 16 & 0o777 == 0o755
+    assert set(packet.namelist()) == {
+        "SKILL.md",
+        "scripts/run.py",
+        "refs/README.md",
+        "assets/raw.bin",
+        ".facutality.json",
+    }
+    batch = export(admin, *ids)
+    reloaded = upload(admin, batch.content).json()["items"]
+    assert [p["spec"] for p in preview] == [p["spec"] for p in reloaded]
+    assert [p["name"] for p in reloaded] == ["数据复算", "sibling"]
+    edited = {
+        "source": pid,
+        "name": "复制版",
+        "spec": preview[0]["spec"] | {"prompt": "新版指令"},
+    }
+    copied = admin.post("/v1/library", json=edited).json()["id"]
+    edited["name"] = "编辑版"
+    new = admin.put("/v1/library/" + pid, json=edited).json()["id"]
+    assert export(admin, pid).status_code == 404
+    for sid, name in [(new, "编辑版"), (copied, "复制版")]:
+        packet = unpack(export(admin, sid))
+        text = packet.read("SKILL.md").decode()
+        assert "新版指令" in text and name in text and "description: 读取表格" in text
+        assert packet.read("scripts/run.py").startswith(b"raise RuntimeError")
+        assert admin.delete("/v1/library/" + sid).is_success
+    with db() as c:
+        assert not one(
+            c, "SELECT 1 FROM skill_files WHERE profile IN (?,?,?)", pid, new, copied
+        )
+
+
+def test_existing_and_loose_files(clients):
+    admin, _ = clients
+    profiles = admin.get("/v1/library").json()["profiles"]
+    model = next(p for p in profiles if p["kind"] == "model")
+    assert export(admin, model["id"]).status_code == 404
+    existing = next(p for p in profiles if p["kind"] == "skill")
+    packet = export(admin, existing["id"])
+    assert (
+        upload(admin, packet.content).json()["items"][0]["spec"]["prompt"]
+        == existing["spec"]["prompt"]
+    )
+    for name, raw in [
+        ("a.md", "body"),
+        ("b.txt", "body"),
+        ("c.json", '{"prompt":"body"}'),
+    ]:
+        assert (
+            upload(admin, raw, filename=name).json()["items"][0]["spec"]["prompt"]
+            == "body"
+        )
+
+
+def test_invalid_zip(clients):
+    admin, _ = clients
+    link = zipfile.ZipInfo("scripts/link")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    for bad in [
+        b"bad zip",
+        archive({"readme.md": "missing"}),
+        archive({"SKILL.md": "x", "scripts/../../outside": "bad"}),
+        archive({"SKILL.md": "x", link: "target"}),
+        archive({"SKILL.md": "x", "skill.MD": "duplicate"}),
+        archive({"SKILL.md": " "}),
+        archive({"SKILL.md": b"\xff"}),
+        archive({"SKILL.md": "x", ".facutality.json": '{"key":"private"}'}),
+        archive({f"{i}/skill.md": "x" for i in range(21)}),
+    ]:
+        assert upload(admin, bad, ["should-not-save"]).status_code == 422
+    assert "should-not-save" not in admin.get("/v1/library").text
+
+
+def test_nested_skill_is_independent(clients):
+    admin, _ = clients
+    data = archive({
+        "./": "",
+        "./SKILL.md": "parent",
+        "./scripts/parent.py": "# parent",
+        "./child/SKILL.md": "child",
+        "./child/scripts/child.py": "# child",
+    })
+    preview = upload(admin, data).json()["items"]
+    files = {p["spec"]["prompt"]: p["attachments"] for p in preview}
+    assert files == {"parent": ["scripts/parent.py"], "child": ["scripts/child.py"]}
+    assert upload(admin, archive({"SKILL.md": "a", "file": "b", "file/x": "x"})).status_code == 422

@@ -15,7 +15,25 @@ Use the selectors beside the send button to switch the API connection or type `/
 
 Administrators can create, copy, edit, and delete profiles in Settings. New profiles are private to administrators until shared or set as the default. Test an external connection before sharing it. Editing the default creates a new version. Switch to a different default before removing the old one.
 
-To import several skills together, select Markdown, plain text, or JSON files in the skill library. Markdown can include a front matter `name` field. Imported files provide instructions and review options only. They cannot install code or add executables.
+### Import and download a Skill package
+
+Administrators can select **Load Skill** in the Skill library and upload a ZIP containing `SKILL.md` at the root or inside a folder. Each directory with its own `SKILL.md` (case-insensitive) defines one Skill. Files belong to the nearest enclosing Skill directory. Check the preview, inspect the attachment paths, rename or deselect entries as needed, and confirm. Markdown, TXT, and JSON files are also accepted.
+
+For example, a single package might contain:
+
+```text
+table-check/
+  SKILL.md
+  scripts/check.py
+  references/rules.md
+  assets/example.csv
+```
+
+**Download ZIP** exports one Skill. Select several checkboxes to export a collection with a separate folder for each Skill. Downloads contain the current instructions, the review options in the reserved file `.facutality.json`, and any stored attachments with their relative paths. Older text-only profiles export the instructions and options available in the library. Editing or copying a profile retains its attachments.
+
+The runner uses the instructions and configured checks. Uploaded scripts and resources are stored for reuse and never executed or sent to the model as attachments. Only include files you intend to store and redistribute. Review third-party code before running it elsewhere.
+
+A batch accepts up to 20 Skills and 50 MB of uploads, with a 40 MB unpacked limit and up to 2,000 entries. Use stored or deflated ZIP files without encryption, symlinks, or unsafe paths. Each instruction body has a 24,000-character limit.
 
 ### Delete a session
 
