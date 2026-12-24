@@ -9,3 +9,21 @@ skills/
 *.local
 .DS_Store
 
+# Private deployment files and local data
+.env.*
+!.env.example
+*.env
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite*
+*.db
+*.db-*
+*.log
+ops/*.conf
+!ops/*.example.conf
+ops/*.service.d/
+backups/
+uploads/
+reports/

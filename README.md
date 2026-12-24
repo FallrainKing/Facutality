@@ -1,11 +1,50 @@
 # Facutality
 
-Facutality reviews papers and supporting data. Each review runs in a separate worker and produces a report for the author.
+Facutality helps researchers check papers against the evidence they report. Upload a manuscript and optional data, review the proposed checks, then follow each finding back to the source page. You can keep a review private or send a report to an administrator for a second opinion.
 
-The [example reverse proxy](ops/nginx.example.conf) illustrates how to connect the web service to a TLS endpoint. Replace sample values with your own settings outside version control.
+## Review a paper
 
-Keep review rounds together, compare reports, and choose which findings to submit for a second opinion.
+1. **Start a session.** Upload a PDF and any supporting CSV, TSV, or XLSX files. Each round accepts up to 10 files totaling 50 MB.
+2. **Choose the scope.** Use a quick check for targeted questions or a full review for page-by-page coverage. Add your questions and confirm the plan.
+3. **Inspect the evidence.** Open a finding in the PDF reader, compare reported values with recalculations, and ask follow-up questions in the same session.
+4. **Export or share.** Download a Markdown report or a JSON record with review receipts. Preview the report and choose which original files to share before submitting it.
 
-Administrators and users share the same workspace. Administrators can configure review skills and model connections.
+### Try a small example
 
-The PDF reader links findings to source pages. Ask follow-up questions in the review session or share a report with an administrator.
+Upload [the sample CSV](examples/average.csv) and ask whether the reported averages use equal weights. The four values in the `Test` row are 86, 88, 84, and 86. Their arithmetic mean is 86, while the table reports 87.5. A reviewer should check the weighting rule before deciding whether the reported value is wrong.
+
+## What a full review covers
+
+| Material | Checks | Limits |
+| --- | --- | --- |
+| Manuscript | Page text, section structure, source excerpts, and consistency across sections | Scanned pages may need OCR. Extracted text can lose layout. |
+| Figures and tables | Captions, labels, embedded image features, table regions, totals, and percentages | Image matches need visual inspection. A match alone cannot establish manipulation. |
+| Experiments | Reported methods, comparisons, denominators, and supporting data | Independent reproduction requires the original data and analysis procedure. |
+| References | Numbering, citation links, years, and DOI formatting | Local checks cannot confirm publication status, retractions, or what a cited paper says. |
+
+Each full review records the character ranges processed and checks returned excerpts against the source. The report distinguishes local calculations from model observations. **Coverage measures how much extractable material was processed.** A complete reading record cannot establish that every conclusion is correct or that misconduct occurred.
+
+## Privacy and collaboration
+
+- Users and administrators share the same review workspace. Administrators can also manage members, configure models and review skills, and respond to submitted reports.
+- Full review with an external provider requires consent for that round. The provider may receive extracted manuscript text, reference entries, table contents, and supporting data. Reference checks run locally even when the model reads the bibliography pages.
+- A shared report can contain excerpts, numerical results, and model comments. Private chat history and personal annotations stay out of the submission. Review the attachment choices before sharing.
+
+## Architecture
+
+The Vue interface combines a PDF.js reader with session-based chat. A FastAPI application queues reviews for a separate Python worker. The worker runs [ai-gengtongxue](https://github.com/DEAlden/ai-gengtongxue) in an isolated environment, records evidence, and combines section reviews into a report. Each round keeps its selected model and skill configuration.
+
+## Development
+
+The worker requires Linux, Python 3.12, Bubblewrap, and `prlimit`. To run the focused tests from the repository root, create a virtual environment and install the pinned dependencies.
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.lock
+python -m pytest -q tests/test_depth.py tests/test_gateway.py tests/test_assets.py
+```
+
+These tests cover document processing, model adapters, and web assets. The integration suite additionally needs the review skill and a configured model service. The [setup script](ops/setup.sh) installs user services on a fresh Linux host. Review the [example proxy configuration](ops/nginx.example.conf) and service templates before deploying.
+
+Keep credentials, original files, generated reports, and environment-specific settings outside version control.

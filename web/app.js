@@ -7,6 +7,8 @@ const app = createApp({
     me: null,
     readerOn: true,
     consent: false,
+    quick: false,
+    sessionFilter: "全部",
     sharePdf: false,
     shareData: false,
     shareSerial: 0,
@@ -158,9 +160,15 @@ const app = createApp({
                 ? "添加论文或数据，描述审查目标…"
                 : "审查中…";
     },
+    fullAvailable() {
+      return this.ws?.mode !== "offline" && this.ws?.scope === "all";
+    },
+    fullMode() {
+      return this.fullAvailable && !this.quick;
+    },
     canSend() {
       return this.files.length
-        ? this.ended
+        ? this.ended && (!this.fullMode || !this.ws.external || this.consent)
         : !!this.draft.trim() &&
             !this.waiting &&
             (this.ended || this.run?.state === "planned");
@@ -177,7 +185,14 @@ const app = createApp({
       return this.sessions.filter(
         (s) =>
           s.name.toLowerCase().includes(this.filter.toLowerCase()) &&
-          (this.page !== "我的报告" || s.completed),
+          {
+            全部: true,
+            进行中:
+              s.pending || ["planned", "paused", "clarify"].includes(s.latest),
+            有报告: s.completed,
+            已提交: s.sent,
+            已归档: s.archived,
+          }[this.sessionFilter],
       );
     },
     models() {
@@ -268,6 +283,7 @@ const app = createApp({
       if (this.rid !== job) return;
       this.files = next;
       this.consent = false;
+      this.quick = false;
       this.show = false;
       this.uploadKey = "";
       this.draft = "";
@@ -390,6 +406,7 @@ const app = createApp({
     state: (s) =>
       ({
         planned: "待确认",
+        deep: "全文审查中",
         planning: "规划中",
         queued: "排队中",
         running: "准备中",
@@ -404,6 +421,18 @@ const app = createApp({
     scopeName: (s) =>
       ({ all: "综合审查", average: "均值复算", statistic: "统计检验" })[s],
     summary(r) {
+      if (r.coverage)
+        return (
+          "已核读 " +
+          r.coverage.read +
+          " / " +
+          r.coverage.total +
+          " 页或数据块，" +
+          r.coverage.verified.toLocaleString() +
+          " 个字符。" +
+          r.findings.length +
+          " 条脚本线索已单独复核。"
+        );
       const f = r.findings[0];
       const avg = r.findings.find((x) => x.comparison)?.comparison,
         stat = r.findings.some((x) => x.code === "statistic");
@@ -539,6 +568,7 @@ const app = createApp({
     resetRound() {
       this.readerOn = true;
       this.consent = false;
+      this.quick = false;
       this.sharePdf = false;
       this.shareData = false;
       this.show = false;
@@ -590,6 +620,7 @@ const app = createApp({
           this.files.forEach((f) => fd.append("files", f));
           fd.append("goal", this.draft);
           fd.append("consent", String(this.consent || !this.ws.external));
+          fd.append("mode", this.fullMode ? "full" : "quick");
           fd.append("revision", this.ws.rev);
           this.uploadKey ||= Array.from(
             crypto.getRandomValues(new Uint32Array(4)),
@@ -717,6 +748,41 @@ const app = createApp({
         "",
         r.interpretation || "无模型解读",
       );
+      if (r.coverage) {
+        const c = r.coverage;
+        lines.push(
+          "",
+          "## 覆盖范围",
+          c.read +
+            "/" +
+            c.total +
+            " 页或数据块 · " +
+            c.verified +
+            "/" +
+            c.chars +
+            " 字符",
+          ...c.groups.map((g) => g.kind + " " + g.done + "/" + g.total),
+        );
+        lines.push(
+          "",
+          "## 逐项记录",
+          "早期的逐项记录含待验证推测。如有出入，请优先查看原页回查和综合结论。",
+        );
+        for (const x of c.items)
+          lines.push(
+            "",
+            "### " +
+              x.kind +
+              " · " +
+              x.title +
+              " · " +
+              x.file +
+              " 页/块 " +
+              x.pages.join(", "),
+            "",
+            x.answer,
+          );
+      }
       const link = document.createElement("a");
       link.href = URL.createObjectURL(
         new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" }),

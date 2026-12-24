@@ -188,6 +188,7 @@ def init():
   CREATE TABLE IF NOT EXISTS plans(course TEXT REFERENCES courses(id),rev INTEGER,config TEXT,ts INTEGER,PRIMARY KEY(course,rev));
   CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,owner TEXT REFERENCES users(id),name TEXT,archived INTEGER DEFAULT 0,updated INTEGER);
   CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,owner TEXT REFERENCES users(id),kind TEXT,session TEXT REFERENCES sessions(id),rev INTEGER,config TEXT,files TEXT,dedupe TEXT,created INTEGER,state TEXT,updated INTEGER,result TEXT,UNIQUE(owner,dedupe));
+  CREATE TABLE IF NOT EXISTS reads(job TEXT REFERENCES jobs(id) ON DELETE CASCADE,unit TEXT,kind TEXT,title TEXT,file TEXT,pages TEXT,lo INTEGER,hi INTEGER,digest TEXT,answer TEXT,receipt TEXT,PRIMARY KEY(job,unit));
   CREATE INDEX IF NOT EXISTS queue ON jobs(state,created);
   CREATE INDEX IF NOT EXISTS rounds ON jobs(session);
   CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,job TEXT REFERENCES jobs(id),status TEXT,note TEXT,ts INTEGER);

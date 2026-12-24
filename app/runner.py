@@ -10,7 +10,7 @@ from collections import Counter
 
 from .db import many, COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
 from .gateway import GatewayError, complete
-from . import investigate as agent
+from . import investigate as agent, inventory, depth
 
 FIXTURE = "method,A↑,B↑,C↑,D↑,avg\nBase,83.0,85.0,82.0,86.0,84.0\nTest,86.0,88.0,84.0,86.0,87.5\n"
 
@@ -320,6 +320,12 @@ async def planning(j, cfg, a):
     a["indexed"] = sum(len(x) for x in idx.values())
     a["incomplete"] = any(not idx.get(f["alias"]) for f in json.loads(j["files"]))
     a["context"] = bool(a.get("consent") and a["indexed"])
+    if a.get("depth"):
+        if not a["context"] or a["incomplete"]:
+            raise Failed("材料未完整建立索引，请检查文件或拆分过大附件。")
+        a.update(inventory.plan(idx))
+        checkpoint(j, a, "planned", "已生成全文计划，请确认")
+        return
     types = Counter(f["alias"].split(".")[-1].upper() for f in json.loads(j["files"]))
     material = "、".join(f"{n} 份 {typ}" for typ, n in types.items())
     scopes = {"average": "均值|平均|加权", "statistic": "统计|显著|[pP] ?值|[tT] ?检验"}
@@ -642,6 +648,8 @@ async def process(j):
                 return None
     if a and a.get("basis"):
         apply_basis(j["id"], a, report)
+    if a and a.get("depth"):
+        return await depth.run(j, cfg, a, report, agent.pages(j["id"]))
     if cfg["protocol"] != "offline":
         if j["kind"] == "audit":
             backup = report | {
@@ -752,9 +760,11 @@ async def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with db(True) as c:
             for row in c.execute(
-                "SELECT id,state FROM jobs WHERE state in ('running','audit','model','planning')"
+                "SELECT id,state FROM jobs WHERE state in ('running','audit','model','planning','deep')"
             ).fetchall():
-                if row["state"] == "planning":
+                if row["state"] == "deep":
+                    event(c, row["id"], "paused", "服务重启，继续后补跑未完成项")
+                elif row["state"] == "planning":
                     event(c, row["id"], "failed", "计划生成中断，请重新上传")
                 elif row["state"] == "model":
                     saved = one(c, "SELECT result FROM jobs WHERE id=?", row["id"])

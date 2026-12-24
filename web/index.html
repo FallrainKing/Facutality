@@ -52,10 +52,7 @@
         <aside>
           <div class="brand"><img class="logo" src="/assets/mark.svg" alt="" />facutality</div>
           <button class="new" @click="enter()"><ic n="SquarePen"></ic>新建审查</button>
-          <button @click="go('搜索会话')"><ic n="Search"></ic>搜索会话</button>
-          <button @click="go('我的报告')" :class="{active:page==='我的报告'}">
-            <ic n="Files"></ic>我的报告
-          </button>
+          <button @click="go('我的会话')" :class="{active:page==='我的会话'}"><ic n="Files"></ic>我的会话</button>
           <template v-if="admin"
             ><div class="eyebrow">管理</div>
             <button
@@ -168,6 +165,10 @@
                     <p v-else aria-live="polite">{{working&&run.traces?.length?run.traces.at(-1).stage:run.note}}</p>
                     <p v-if="run.traces?.some(x=>x.error==='truncated')" class="notice sm">模型输出触及上限。请检查运行记录，调高输出预算或关闭额外推理后重审。</p>
                     <p v-if="report?.review_mode" class="sm muted">{{report.review_mode}} · {{report.returned||run.model}}</p>
+                    <div v-if="run.progress?.length&&!report" class="coverage">
+                      <div class="meter" v-for="g in run.progress"><b>{{g.kind}}</b><progress :max="g.total" :value="g.done"></progress><small>{{g.done}} / {{g.total}}</small></div>
+                    </div>
+                    <p v-for="w in plan?.limits" v-if="!report" class="notice sm">{{w}}</p>
                     <details class="plan" v-if="plan?.steps" :open="!report">
                       <summary class="cap">
                         <ic n="ListChecks"></ic><span class="grow">审查计划</span
@@ -316,7 +317,9 @@
                     </button>
                   </div>
                 </div>
-                <label v-if="files.length&&ws.external" class="disclose"><input type="checkbox" v-model="consent">允许 {{ws.model}} 读取原文及表格片段、证据数值，进行多轮审查。未选时仅发送审查要求和分类计数。</label>
+                <div class="row wrap" v-if="files.length&&fullAvailable"><button class="mini" :class="!quick?'main':'outline'" @click="quick=false;consent=false">全文审查</button><button class="mini" :class="quick?'main':'outline'" @click="quick=true;consent=false">快速检查</button></div>
+                <label v-if="files.length&&ws.external&&fullMode" class="disclose"><input type="checkbox" v-model="consent">允许 {{ws.model}} 分批读取全文、图表文字、题录与数据。文献仅在本地核对。</label>
+                <label v-else-if="files.length&&ws.external" class="disclose"><input type="checkbox" v-model="consent">允许 {{ws.model}} 读取原文及表格片段、证据数值，进行多轮审查。未选时仅发送审查要求和分类计数。</label>
                 <small v-else-if="(files.length||!run?ws:run).mode!=='offline'">{{(files.length||!run?ws:run).model}} · {{run?.plan?.context&&!files.length?'追问将引用本轮授权片段':'审查要求与追问会发送至模型'}}</small>
               </div>
               <button class="outline" v-else @click="saveSession(false)">恢复会话</button>
@@ -375,16 +378,17 @@
           <div v-else class="page" :key="page" :class="{reviewing:opened&&reading}">
 <paper-view v-if="opened&&reading" ref="reader" :key="opened.id" :job="opened.job" :submission="opened.id" :files="pdfs" @quote="quote"></paper-view>
             <section class="sheet" :class="{settings:page==='审查配置',wide:opened}">
-              <template v-if="page==='搜索会话'||page==='我的报告'"
+              <template v-if="page==='我的会话'"
                 ><h1>{{page}}</h1>
                 <input type="search" placeholder="按会话名称搜索" v-model.trim="filter" />
+                <div class="row wrap spaced"><button v-for="k in ['全部','进行中','有报告','已提交','已归档']" class="mini" :class="sessionFilter===k?'main':'outline'" @click="sessionFilter=k">{{k}}</button></div>
                 <div class="item between" v-for="s in filtered">
                   <div class="grow">
-                    <button class="short" @click="enter(s.id,page==='我的报告')">{{s.name}}</button
+                    <button class="short" @click="enter(s.id,sessionFilter==='有报告')">{{s.name}}</button
                     ><small>{{s.archived?'已归档 · ':''}}{{s.rounds}} 轮 · {{time(s.updated)}}</small>
                   </div>
-                  <button class="outline" @click="enter(s.id,page==='我的报告')">
-                    {{page==='我的报告'?s.completed+' 份报告':s.review||state(s.latest)||'打开'}}
+                  <button class="outline" @click="enter(s.id,sessionFilter==='有报告')">
+                    {{sessionFilter==='有报告'?s.completed+' 份报告':s.review||state(s.latest)||'打开'}}
                   </button>
                 </div>
                 <p v-if="!filtered.length" class="muted spaced">暂无匹配记录</p></template
@@ -637,7 +641,7 @@
             >
             <template v-if="modal==='调整计划'"
               ><label
-                >核查范围<select v-model="focus" :disabled="run.scope!=='all'">
+                >核查范围<select v-model="focus" :disabled="run.scope!=='all'||plan.depth">
                   <option v-for="k in ['all','average','statistic']" :value="k">{{scopeName(k)}}</option>
                 </select></label
               ><label>修改要求<textarea v-model="draft" maxlength="1200"></textarea></label
@@ -818,10 +822,24 @@
     <template id="report">
       <div>
         <div class="banner">
-          <strong><span class="big">{{r.findings.length}}</span>项待复核</strong
+          <strong><span class="big">{{r.findings.length}}</span>{{r.coverage?" 条脚本线索":" 项待复核"}}</strong
           ><small>{{r.partial?'部分完成':'本轮结束'}} {{r.revision?' · V'+r.revision:''}}</small>
         </div>
         <small>{{r.review_mode||'历史报告'}} · {{r.requested||r.model}}<template v-if="r.returned"> · 响应 {{r.returned}}</template></small>
+<section class="coverage" v-if="r.coverage">
+<div class="between"><h3>核读 {{r.coverage.read}} / {{r.coverage.total}} 页或数据块</h3><button class="outline mini" @click="$root.writeReport(r)">导出完整报告</button></div>
+<small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份模型回执</small>
+<p class="sm">文献仅本地核对。图片检查图注、可读文字和位图特征，未做像素语义判读。</p>
+<details open class="item"><summary>综合结论</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
+<h3>逐项记录</h3><p class="sm muted">各阶段记录保留初步推测。请优先查看回查与综合结论。</p>
+<details class="item" v-for="g in r.coverage.groups.filter(x=>!['汇总','交叉'].includes(x.kind)).sort((a,b)=>Number(b.kind==='回查')-Number(a.kind==='回查'))">
+<summary>{{g.kind}} · {{g.done}} / {{g.total}} {{['复算','核算','位图','文献'].includes(g.kind)?'本地检查':'模型核读'}}</summary>
+<article v-for="x in r.coverage.items.filter(x=>x.kind===g.kind)" class="record">
+<b>{{x.title}}</b>
+<div class="row wrap"><small>{{x.file}}</small><button class="mini outline" v-for="n in x.pages" v-if="$root.modal!=='确认提交'&&$root.pdfs.some(f=>f.alias===x.file)" @click="$root.point({file:x.file,page:n,rects:[]})">第 {{n}} 页</button><small v-else>页/块 {{x.pages.join('、')}}</small></div>
+<p class="sm">{{x.answer}}</p>
+</article></details>
+<h3>脚本原始线索</h3></section>
 <div class="evidence-head" v-if="r.sources_read?.length">
 <small>模型取证范围 · 仅核对所列页的片段</small>
 <div class="row wrap"><template v-for="a in r.sources_read">
@@ -864,7 +882,7 @@
           <p v-for="f in r.failed">{{f}}</p>
           <small>{{r.engine}} {{r.version}} · {{r.commit.slice(0,8)}}</small>
         </details>
-        <details class="item review-body" v-if="r.interpretation" :open="r.review_mode==='原文取证'">
+        <details class="item review-body" v-if="r.interpretation&&!r.coverage" :open="r.review_mode==='原文取证'">
           <summary>模型建议 · {{r.model}}</summary>
           <review-text :text="r.interpretation" :report="r"></review-text>
         </details>

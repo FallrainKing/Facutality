@@ -429,7 +429,7 @@ def sessions(u=Depends(identity)):
                  SELECT s.id, count(j.id) AS rounds,sum(CASE WHEN j.state='done' THEN 1 ELSE 0 END) AS completed, max(j.rowid) AS last_job,
                         count(b.id) AS sent, count(nullif(b.feedback,'')) AS replies,
                         coalesce(sum(b.opened),0) AS opened,
-                        sum(CASE WHEN j.state IN ('queued','running','audit','model') THEN 1 ELSE 0 END) AS pending
+                        sum(CASE WHEN j.state IN ('queued','running','audit','model','deep','planning') THEN 1 ELSE 0 END) AS pending
                  FROM sessions s LEFT JOIN jobs j ON j.session=s.id
                  LEFT JOIN submissions b ON b.job=j.id
                  WHERE s.owner=? GROUP BY s.id
@@ -500,12 +500,14 @@ async def upload(
     files: list[UploadFile] = File(...),
     goal: str = Form("", max_length=1200),
     consent: bool = Form(False),
+    mode: Literal["full", "quick"] = Form("quick"),
     revision: int | None = Form(None),
     dedupe: str = Header(alias="Idempotency-Key", min_length=10, max_length=100),
     u=Depends(identity),
 ):
     require(
-        set((await req.form()).keys()) <= {"files", "goal", "revision", "consent"}
+        set((await req.form()).keys())
+        <= {"files", "goal", "revision", "consent", "mode"}
         and not req.query_params,
         "仅接受审查要求和文件",
         422,
@@ -570,7 +572,7 @@ async def upload(
             require(
                 one(
                     c,
-                    "SELECT count(*) AS n FROM jobs WHERE owner=? AND state IN ('running','queued','audit','model')",
+                    "SELECT count(*) AS n FROM jobs WHERE owner=? AND state IN ('running','queued','audit','model','deep','planning')",
                     u["id"],
                 )["n"]
                 < 4,
@@ -594,7 +596,16 @@ async def upload(
                 files=manifest,
                 dedupe=dedupe,
             )
+            require(
+                mode != "full"
+                or consent
+                and cfg["protocol"] != "offline"
+                and cfg.get("scope", "all") == "all",
+                "全文审查需授权读取全文并选择综合在线 Skill",
+                422,
+            )
             data = dict(
+                depth=mode == "full",
                 initial=goal.strip(),
                 consent=consent,
                 goal=goal.strip(),
@@ -689,6 +700,7 @@ def cancel(j: str, u=Depends(identity)):
                 "running",
                 "audit",
                 "model",
+                "deep",
                 "planned",
                 "clarify",
                 "paused",
@@ -1152,6 +1164,8 @@ def frozen(c, j):
 
 
 def details(c, j):
+    from .depth import progress
+
     a = one(c, "SELECT plan FROM agents WHERE job=?", j)
     turns = many(
         c,
@@ -1162,6 +1176,7 @@ def details(c, j):
         m["result"] = json.loads(m["result"]) if m["state"] == "done" else None
         m["traces"] = traces(c, m["id"])
     return dict(
+        progress=progress(c, j),
         plan=json.loads(a["plan"]) if a else None,
         grants=one(
             c,
@@ -1197,11 +1212,19 @@ def action(j: str, b: Action, u=Depends(identity)):
         if b.action == "pause":
             require(
                 state
-                in ("queued", "planned", "clarify", "audit", "running", "planning"),
+                in (
+                    "queued",
+                    "planned",
+                    "clarify",
+                    "audit",
+                    "running",
+                    "planning",
+                    "deep",
+                ),
                 "当前阶段无法暂停",
                 409,
             )
-            if state in ("audit", "running", "planning"):
+            if state in ("audit", "running", "planning", "deep"):
                 a["pause"] = True
                 note = "将在本步骤结束后暂停"
             else:
@@ -1229,6 +1252,11 @@ def action(j: str, b: Action, u=Depends(identity)):
         else:
             require(state == "planned", "计划已变化，请刷新", 409)
             if b.action == "revise":
+                require(
+                    not a.get("depth") or b.focus in (None, "all"),
+                    "全文模式须保留全部范围",
+                    422,
+                )
                 scope = frozen(c, j)[1].get("scope", "all")
                 require(
                     not b.focus or scope == "all" or b.focus == scope,
