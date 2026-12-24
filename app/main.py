@@ -1391,7 +1391,7 @@ def details(c, j):
 
 
 class Action(Body):
-    action: Literal["confirm", "revise", "answer", "pause", "resume"]
+    action: Literal["confirm", "revise", "answer", "pause", "resume", "rebuild"]
     goal: str = Field("", max_length=1200)
     focus: Literal["all", "average", "statistic"] | None = None
     basis: Literal["", "equal", "weighted", "unknown"] = ""
@@ -1409,7 +1409,36 @@ def action(j: str, b: Action, u=Depends(identity)):
         )
         a = json.loads(row["plan"])
         state = r["state"]
-        if b.action == "pause":
+        if b.action == "rebuild":
+            require(
+                state == "done"
+                and a.get("depth")
+                and json.loads(r["result"]).get("packages"),
+                "仅支持带 Skill 包的全文报告",
+                409,
+            )
+            require(
+                not one(c, "select 1 from submissions where job=?", j),
+                "已提交的报告不能重写",
+                409,
+            )
+            cfg = frozen(c, j)[1]
+            allowed = {p["id"] for p in options(c, u, plan(c, u["course"])[1])}
+            require(
+                cfg.get("model_id") in allowed
+                and set(cfg.get("skill_ids") or [cfg.get("skill_id")]) <= allowed
+            )
+            require_runnable(c, cfg)
+            require_capacity(c, u)
+            # Keep the previous revision available until the replacement has been generated.
+            c.execute("delete from reads where job=? and kind='汇总'", (j,))
+            c.execute(
+                "update artifacts set name='previous-'||?||'/'||name where job=? and instr(name,'/')=0",
+                (uid()[:8], j),
+            )
+            a.pop("pause", None)
+            state, note = "queued", "复用已核读内容，重新汇总报告和规则依据"
+        elif b.action == "pause":
             require(
                 state
                 in (

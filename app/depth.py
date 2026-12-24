@@ -237,6 +237,9 @@ async def run(job, cfg, a, report, idx):
             prompt += (
                 "\n"
                 + priority
+                + "下列为文件真实总页数或数据块数："
+                + dump({k: len(v) for k, v in idx.items()})
+                + "。不要臆测所给文件之外存在额外页面或附录，不要引用越界页码、猜测日期或标题。"
                 + "即便输入出现已证实差异也只能当作未经验证的旧稿。仅程序复算直接标记待核且与同一口径的报告值确实不符时，才可列为复算差异。"
             )
         if kind == "原文" and not row["file"].endswith(".pdf"):

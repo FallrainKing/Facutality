@@ -430,6 +430,8 @@ async def explore(pkg, files, cfg, idx, initial, prefix, folder):
             if tool not in tools:
                 raise ValueError()
             args = params(cmd, idx, cfg)
+            if tool == "extract_pdf":
+                args[2] = ",".join(sorted(args[2].split(","), key=int))
             if (tool, *args) in seen:
                 break
             seen.add((tool, *args))
@@ -652,6 +654,11 @@ def coverage_rows(rows, decisions, evidence):
         state, unit, why = decision
         if state not in ("已核验", "部分核验", "未执行", "不适用") or not why.strip():
             state, why = "未执行", "状态或依据无效"
+        if unit not in evidence and evidence:
+            # A model may quote multiple keys or append a page label. Only accept exact,
+            # explicitly cited keys. Never approximate a numeric page or a missing key.
+            refs = re.findall(r"(?<![A-Za-z0-9])K[0-9]{4}(?![0-9])", unit)
+            unit = next((k for k in refs if k in evidence), "")
         if state in ("已核验", "部分核验") and unit not in evidence:
             state, why = "未执行", "未能关联实际核读记录，需人工回查"
         if unit not in evidence:
@@ -688,16 +695,18 @@ async def assess(j, cfg, files, report):
             "图片",
         )
     }
+    evidence = {f"K{i:04}": v for i, v in enumerate(evidence.values(), 1)}
     basis = "\n".join(
-        f"{k} {r['file']} {r['pages']} {r['answer'][:280]}" for k, r in evidence.items()
+        f"[{k}] {r['unit']} {r['file']} {r['pages']} {r['answer'][:280]}"
+        for k, r in evidence.items()
     )
     decisions = {}
     for pos in range(0, len(rows), 9):
         batch = rows[pos : pos + 9]
         prompt = (
             agent.GUARD
-            + '\n按下列规则逐项审查。只返回JSON对象，例如 {"N01":["部分核验","原文1","对照页码、具体数字、动作和剩余缺口"]}。'
-            "每个编号必须单列。状态仅已核验、部分核验、未执行、不适用。严守证据，前两者必须引用一个实际记录键，"
+            + '\n按下列规则逐项审查。只返回JSON对象，例如 {"N01":["部分核验","K0001","对照页码、具体数字、动作和剩余缺口"]}。'
+            "每个编号必须单列。状态仅已核验、部分核验、未执行、不适用。严守证据，前两者第二字段只填一个证据清单中真实存在的 K 加四位数字编号，禁止填页码、文件名或自造编号，"
             "没有适用对象或依据不足要写原因。仅本地文献核对，无外查和像素语义判读。不得将机器候选自动标为已核验。\n"
             + dump([r[:6] for r in batch])
             + "\n综合意见："
@@ -729,7 +738,7 @@ async def assess(j, cfg, files, report):
         link = r["unit"]
         if link:
             e = evidence[link]
-            link += f" {e['file']} 页/块 {e['pages']}"
+            link += f" {e['unit']} {e['file']} 页/块 {e['pages']}"
         r["link"] = link
         log.append(f"|{r['id']}|{r['state']}|{r['title']}|{link}|{r['reason']}|")
         cells = row[:6] + [r["state"], r["title"], r["reason"], link or r["reason"], ""]
@@ -741,6 +750,13 @@ async def assess(j, cfg, files, report):
         )
     save(j, "coverage.csv", buf.getvalue().encode("utf-8-sig"))
     report["rules"] = rules
+    invalid = sum(
+        x["reason"].startswith(("未能关联", "缺少可解析", "状态或依据无效"))
+        for x in rules
+    )
+    if invalid:
+        report["partial"] = True
+        report["warnings"].append(f"{invalid} 项规则登记无法关联依据，请人工补核。")
     return "\n".join(log)
 
 
@@ -757,6 +773,18 @@ async def finalize(j, cfg, report, full):
     if not spec["preflight"] or not report.get("interpretation"):
         return report
     try:
+        from datetime import datetime, timezone
+
+        with db() as c:
+            source = one(c, "select files,created from jobs where id=?", j)
+        names = [Path(f["name"]).stem for f in json.loads(source["files"])]
+        title = re.sub(r"[^\w .-]", " ", names[0])[:100] if names else "论文"
+        date = (
+            datetime.fromtimestamp(source["created"], timezone.utc).date().isoformat()
+        )
+        heading = f"# {title} · 审查报告\n\n任务日期 {date} UTC\n\n"
+        index = agent.pages(j)
+        bounds = dump({k: len(v) for k, v in index.items()})
         table = (
             await assess(j, cfg, files, report)
             if full and report.get("coverage")
@@ -766,11 +794,15 @@ async def finalize(j, cfg, report, full):
         agent.trace(j, "读取模板 · " + TEMPLATE, chars=len(template))
         prompt = (
             agent.GUARD
-            + "\n仅本地核对。按模板写审查报告，从一级标题起，只写正文和证据卡，停止在核验附录之前，不要代码围栏。"
+            + "\n仅本地核对。按模板写审查报告，不写标题和日期，由系统生成。只写正文和证据卡，停止在核验附录之前，不要代码围栏。"
             "只给有具体回查依据的问题列卡，标明页码、来源、证据边界和合理解释。"
             "无实质问题时写‘本次实查范围未发现需列出的 Concern’。严禁编造来源、检验、覆盖或认定造假。"
             "\n模板："
             + template
+            + "\n已知材料页数或数据块数："
+            + bounds
+            + "。不能假设存在更多页。不要引用范围外页码。只审查以下实际稿件，忽略示例。首屏原文："
+            + dump(agent.outline(index))[:1200]
             + "\n最终复核意见（优先）："
             + report["interpretation"][-4000:]
             + "\n规则登记："
@@ -796,7 +828,8 @@ async def finalize(j, cfg, report, full):
         with TemporaryDirectory(dir=DATA) as tmp:
             src = Path(tmp) / "report.md"
             for n in range(2):
-                src.write_text(text + appendix)
+                text = re.sub(r"^# [^\n]*\n*", "", text).strip()
+                src.write_text(heading + text + appendix)
                 rc, log, _ = await invoke(
                     pkg,
                     files,
@@ -822,7 +855,7 @@ async def finalize(j, cfg, report, full):
                     .strip()
                 )
             report["validated"] = not rc
-            report["formal"] = text
+            report["formal"] = heading + text
             save(j, "report.md", src.read_bytes())
             if rc:
                 fail("报告结构校验未通过，保留草稿及校验日志")

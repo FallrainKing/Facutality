@@ -219,7 +219,7 @@
                       ><button class="quiet" @click="cancelRun">取消本轮</button>
                     </div>
                     <template v-if="report">
-                      <div class="btns"><button class="main" @click="show=true;tab=0" v-if="reading">查看报告</button><button class="outline" @click="reuse">用当前配置重审</button></div>
+                      <div class="btns"><button class="main" @click="show=true;tab=0" v-if="reading">查看报告</button><button class="outline" @click="reuse">用当前配置重审</button><button class="outline" v-if="report.packages?.length&&report.coverage&&!run.submission" @click="action('rebuild')" :disabled="busy">复用核读记录重新汇总</button></div>
                       <p class="spaced" v-if="report.basis">{{report.basis}}</p>
                       <details v-if="report.interpretation" class="spaced">
                         <summary>模型复核建议</summary>

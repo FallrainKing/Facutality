@@ -276,3 +276,20 @@ def test_receipts_owner_only(clients):
         "r3",
         "success",
     )
+
+
+def test_evidence_keys_are_bounded():
+    from app.runtime import coverage_rows
+
+    rows = [["N01", "mean"]]
+    keys = {"K0001": {}}
+    assert (
+        coverage_rows(rows, {"N01": ["部分核验", "[K0001], K0002", "some"]}, keys)[0][
+            "unit"
+        ]
+        == "K0001"
+    )
+    assert (
+        coverage_rows(rows, {"N01": ["已核验", "K00010", "some"]}, keys)[0]["state"]
+        == "未执行"
+    )
