@@ -432,7 +432,7 @@ def sessions(u=Depends(identity)):
                         sum(CASE WHEN j.state IN ('queued','running','audit','model','deep','planning') THEN 1 ELSE 0 END) AS pending
                  FROM sessions s LEFT JOIN jobs j ON j.session=s.id
                  LEFT JOIN submissions b ON b.job=j.id
-                 WHERE s.owner=? GROUP BY s.id
+                 WHERE s.owner=? AND s.id NOT IN (SELECT id FROM removed_sessions) GROUP BY s.id
                )
                SELECT s.*, a.rounds,a.completed,a.sent,a.replies,a.opened,a.pending,
                       j.state AS latest, b.state AS review
@@ -459,7 +459,7 @@ def patch(sid: str, b: Session, u=Depends(identity)):
     with db(True) as c:
         require(
             c.execute(
-                "UPDATE sessions SET name=?,archived=?,updated=? WHERE id=? AND owner=?",
+                "UPDATE sessions SET name=?,archived=?,updated=? WHERE id=? AND owner=? AND id NOT IN (SELECT id FROM removed_sessions)",
                 (b.name, b.archived, now(), sid, u["id"]),
             ).rowcount
         )
@@ -468,10 +468,64 @@ def patch(sid: str, b: Session, u=Depends(identity)):
 
 def valid_session(c, sid, u):
     return require(
-        one(c, "SELECT * FROM sessions WHERE id=? AND owner=?", sid, u["id"]),
+        one(
+            c,
+            "SELECT * FROM sessions WHERE id=? AND owner=? AND id NOT IN (SELECT id FROM removed_sessions)",
+            sid,
+            u["id"],
+        ),
         "会话不可用",
         404,
     )
+
+
+@app.delete("/v1/sessions/{sid}")
+def delete_session(sid: str, u=Depends(identity)):
+    with db(True) as c:
+        valid_session(c, sid, u)
+        # A submission has its own immutable report and attachment grants.
+        runs = many(
+            c,
+            "SELECT j.id,j.state,s.id shared FROM jobs j LEFT JOIN submissions s ON j.id=s.job WHERE j.session=?",
+            sid,
+        )
+        chats = many(
+            c,
+            "SELECT j.id,j.state FROM chats t JOIN jobs j ON t.id=j.id JOIN jobs r ON t.run=r.id WHERE r.session=?",
+            sid,
+        )
+        require(
+            all(
+                x["state"]
+                in ("done", "failed", "cancelled", "planned", "clarify", "paused")
+                for x in runs + chats
+            ),
+            "请先结束正在执行的审查或追问",
+            409,
+        )
+        private = [r["id"] for r in runs if not r["shared"]] + [t["id"] for t in chats]
+        for r in runs:
+            c.execute("DELETE FROM chats WHERE run=?", (r["id"],))
+            c.execute(
+                "DELETE FROM annotations WHERE job=? AND submission IS NULL", (r["id"],)
+            )
+        for j in private:
+            for table in ("traces", "events", "agents", "annotations"):
+                c.execute(f"DELETE FROM {table} WHERE job=?", (j,))
+            c.execute("DELETE FROM jobs WHERE id=?", (j,))
+        kept = sum(bool(r["shared"]) for r in runs)
+        if kept:
+            c.execute(
+                "UPDATE sessions SET archived=1,name='已删除会话' WHERE id=?", (sid,)
+            )
+            c.execute("INSERT INTO removed_sessions VALUES(?)", (sid,))
+        else:
+            c.execute("DELETE FROM sessions WHERE id=?", (sid,))
+    for j in private:
+        folder = DATA / "runs" / j
+        if folder.is_dir():
+            shutil.rmtree(folder)
+    return dict(retained=kept)
 
 
 @app.get("/v1/sessions/{sid}/reports")
@@ -500,6 +554,8 @@ async def upload(
     files: list[UploadFile] = File(...),
     goal: str = Form("", max_length=1200),
     consent: bool = Form(False),
+    model_id: str = Form("", max_length=64),
+    skill_ids: list[str] = Form([]),
     mode: Literal["full", "quick"] = Form("quick"),
     revision: int | None = Form(None),
     dedupe: str = Header(alias="Idempotency-Key", min_length=10, max_length=100),
@@ -507,7 +563,7 @@ async def upload(
 ):
     require(
         set((await req.form()).keys())
-        <= {"files", "goal", "revision", "consent", "mode"}
+        <= {"files", "goal", "revision", "consent", "mode", "model_id", "skill_ids"}
         and not req.query_params,
         "仅接受审查要求和文件",
         422,
@@ -566,6 +622,13 @@ async def upload(
                     "审查要求不同",
                     409,
                 )
+                if old and "choice" in json.loads(old["plan"]):
+                    require(
+                        json.loads(old["plan"])["choice"]
+                        == [model_id, skill_ids, mode, consent],
+                        "本轮选择已更改",
+                        409,
+                    )
                 shutil.rmtree(folder)
                 return {"id": prev["id"]}
             require(not s["archived"], "请先恢复会话", 409)
@@ -585,6 +648,7 @@ async def upload(
                 "模型或 Skill 已切换，请确认配置后重新发送",
                 409,
             )
+            cfg = chosen(c, u, cfg, model_id, skill_ids)
             job(
                 c,
                 u["id"],
@@ -605,6 +669,7 @@ async def upload(
                 422,
             )
             data = dict(
+                choice=[model_id, skill_ids, mode, consent],
                 depth=mode == "full",
                 initial=goal.strip(),
                 consent=consent,
@@ -631,7 +696,7 @@ def own(c, j, u):
     return require(
         one(
             c,
-            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (kind NOT IN ('question','test','probe') OR ?='admin')",
+            "SELECT id,state,kind,result FROM jobs WHERE id=? AND owner=? AND (session IS NULL OR session NOT IN (SELECT id FROM removed_sessions)) AND (kind NOT IN ('question','test','probe') OR ?='admin')",
             j,
             u["id"],
             u["role"],
@@ -795,7 +860,7 @@ def withdraw(sid: str, u=Depends(identity)):
     with db(True) as c:
         require(
             c.execute(
-                "DELETE FROM submissions WHERE id=? AND opened=0 AND job IN (SELECT id FROM jobs WHERE owner=?)",
+                "DELETE FROM submissions WHERE id=? AND opened=0 AND job IN (SELECT id FROM jobs WHERE owner=? AND session NOT IN (SELECT id FROM removed_sessions))",
                 (sid, u["id"]),
             ).rowcount,
             "管理员已读或提交不可用",
@@ -915,11 +980,19 @@ def recipients(c, u):
 def workspace(u=Depends(identity)):
     with db() as c:
         rev, cfg = plan(c, u["course"])
-        return dict(rev=rev, recipients=recipients(c, u), **labels(cfg))
+        return dict(
+            rev=rev,
+            recipients=recipients(c, u),
+            options=options(c, u, cfg),
+            **labels(cfg),
+        )
 
 
 def labels(cfg):
     return dict(
+        model_id=cfg.get("model_id", ""),
+        skill_ids=cfg.get("skill_ids")
+        or ([cfg["skill_id"]] if cfg.get("skill_id") else []),
         model=cfg.get("model") or "离线复算",
         display=cfg.get("model_name", ""),
         skill=cfg.get("skill_name", "综合审查"),
@@ -994,7 +1067,9 @@ def library(u=Depends(admin)):
     with db() as c:
         t = one(c, "SELECT active,version,invite FROM courses WHERE id=?", u["course"])
         t["profiles"] = many(
-            c, "SELECT * FROM profiles WHERE course=? ORDER BY rowid", u["course"]
+            c,
+            "SELECT *,id IN (SELECT id FROM shared_profiles) shared FROM profiles WHERE course=? ORDER BY rowid",
+            u["course"],
         )
         for row in t["profiles"]:
             cfg = json.loads(row.pop("payload"))
@@ -1003,6 +1078,7 @@ def library(u=Depends(admin)):
         t["members"] = many(
             c,
             """SELECT u.id,u.name,u.role,u.id IN (SELECT user FROM disabled) AS disabled,m.created,m.last_login,
+        (SELECT count(*) FROM sessions s WHERE s.owner=u.id AND s.id NOT IN (SELECT id FROM removed_sessions)) as sessions,
         (SELECT count(*) from jobs j where j.owner=u.id and j.kind='audit') as audits,
         (SELECT count(*) from jobs j join submissions s on s.job=j.id where j.owner=u.id) as submitted
         FROM users u left join member_info m on m.user=u.id WHERE u.course=? ORDER BY u.name""",
@@ -1017,7 +1093,6 @@ def library(u=Depends(admin)):
             x = json.loads(h.pop("config"))
             h.update(
                 labels(x),
-                model_id=x.get("model_id"),
                 skill_id=x.get("skill_id"),
                 limit=x["limit"],
             )
@@ -1050,8 +1125,23 @@ def library(u=Depends(admin)):
 
 @app.post("/v1/library")
 def create_profile(b: Profile, u=Depends(admin)):
+    return store_profile(b, u)
+
+
+@app.put("/v1/library/{pid}")
+def update_profile(pid: str, b: Profile, u=Depends(admin)):
+    return store_profile(b, u, pid)
+
+
+def store_profile(b, u, pid=""):
     cfg = b.spec.model_dump()
     with db(True) as c:
+        if pid:
+            require(not b.source or b.source == pid, "不能借用其他配置的密钥", 422)
+            b.source = pid
+            kind = "model" if isinstance(b.spec, ModelSpec) else "skill"
+            getprofile(c, u, pid, kind)
+            ensure_mutable(c, u, pid)
         if isinstance(b.spec, ModelSpec):
             kind = "model"
             require(cfg["limit"] < cfg["context"], "输出上限应低于上下文长度", 422)
@@ -1079,7 +1169,11 @@ def create_profile(b: Profile, u=Depends(admin)):
         else:
             kind = "skill"
             require(not cfg["deep"] or cfg["rng"], "深度图形检查需要随机模板检查", 422)
-        return {"id": profile(c, u["course"], kind, b.name, cfg)}
+        # Rotate identifiers so a previous connection test cannot authorize a changed endpoint.
+        new = profile(c, u["course"], kind, b.name, cfg)
+        if pid:
+            c.execute("DELETE FROM profiles WHERE id=?", (pid,))
+        return {"id": new}
 
 
 class Pair(Version):
@@ -1173,6 +1267,7 @@ def details(c, j):
         j,
     )
     for m in turns:
+        m.update(labels(frozen(c, m["id"])[1]))
         m["result"] = json.loads(m["result"]) if m["state"] == "done" else None
         m["traces"] = traces(c, m["id"])
     return dict(
@@ -1279,8 +1374,15 @@ def action(j: str, b: Action, u=Depends(identity)):
     return {}
 
 
+class Follow(Ask):
+    model_id: str = ""
+    skill_ids: list[str] = Field(default_factory=list, max_length=8)
+    consent: bool = False
+    revision: int | None = None
+
+
 @app.post("/v1/runs/{j}/questions", status_code=202)
-def follow(j: str, b: Ask, u=Depends(identity)):
+def follow(j: str, b: Follow, u=Depends(identity)):
     with db(True) as c:
         r = own(c, j, u)
         require(r["kind"] == "audit" and r["state"] == "done", "请等待报告完成", 409)
@@ -1294,6 +1396,16 @@ def follow(j: str, b: Ask, u=Depends(identity)):
             409,
         )
         rev, cfg = frozen(c, j)
+        if b.model_id or b.skill_ids:
+            current, base = plan(c, u["course"])
+            require(current == b.revision, "配置已更新，请重新选择", 409)
+            selected = chosen(c, u, base, b.model_id, b.skill_ids)
+            if (
+                selected.get("model_id") != cfg.get("model_id")
+                and labels(selected)["external"]
+            ):
+                require(b.consent, "请确认向新模型发送对话及本轮证据", 422)
+            rev, cfg = current, selected
         i = job(c, u["id"], "follow", cfg, rev)
         c.execute("INSERT INTO chats VALUES(?,?,?)", (i, j, b.question))
         c.execute(
@@ -1425,7 +1537,7 @@ def grant(sid: str, b: Grant, u=Depends(identity)):
         require(
             one(
                 c,
-                "select 1 from submissions s join jobs j on s.job=j.id where s.id=? and j.owner=?",
+                "select 1 from submissions s join jobs j on s.job=j.id where s.id=? and j.owner=? and j.session not in (select id from removed_sessions)",
                 sid,
                 u["id"],
             )
@@ -1534,3 +1646,153 @@ def erase(nid: str, u=Depends(identity)):
             ).rowcount
         )
     return {}
+
+
+def ensure_mutable(c, u, pid):
+    _, cfg = plan(c, u["course"])
+    require(
+        pid not in (cfg.get("model_id"), cfg.get("skill_id")),
+        "请先切换工作区默认配置",
+        409,
+    )
+
+
+class Visibility(Body):
+    shared: bool
+
+
+@app.patch("/v1/library/{pid}/visibility")
+def visibility(pid: str, b: Visibility, u=Depends(admin)):
+    with db(True) as c:
+        p = require(
+            one(c, "SELECT * FROM profiles WHERE course=? AND id=?", u["course"], pid),
+            "配置不存在",
+            404,
+        )
+        if (
+            b.shared
+            and p["kind"] == "model"
+            and json.loads(p["payload"])["protocol"] != "offline"
+        ):
+            require(
+                one(
+                    c,
+                    "SELECT 1 FROM jobs j JOIN users u ON u.id=j.owner WHERE u.course=? AND j.kind IN ('test','probe') AND j.state='done' AND json_extract(j.config,'$.model_id')=?",
+                    u["course"],
+                    pid,
+                ),
+                "请先测试该 API 的连接",
+                409,
+            )
+        c.execute(
+            "INSERT OR IGNORE INTO shared_profiles VALUES(?)"
+            if b.shared
+            else "DELETE FROM shared_profiles WHERE id=?",
+            (pid,),
+        )
+    return {}
+
+
+@app.delete("/v1/library/{pid}")
+def remove_profile(pid: str, u=Depends(admin)):
+    with db(True) as c:
+        ensure_mutable(c, u, pid)
+        require(
+            c.execute(
+                "DELETE FROM profiles WHERE id=? AND course=?", (pid, u["course"])
+            ).rowcount,
+            "配置不存在",
+            404,
+        )
+    return {}
+
+
+def options(c, u, active):
+    """Expose only display fields, never endpoints, prompts, credentials or usage history."""
+    items = []
+    for row in many(
+        c,
+        "SELECT * FROM profiles WHERE course=? AND (? OR id IN (?,?) OR id IN (SELECT id FROM shared_profiles)) ORDER BY rowid",
+        u["course"],
+        u["role"] == "admin",
+        active.get("model_id"),
+        active.get("skill_id"),
+    ):
+        item = {k: row[k] for k in ("id", "name", "kind")}
+        spec = json.loads(row["payload"])
+        if row["kind"] == "model":
+            info = labels(spec)
+            item.update({k: info[k] for k in ("mode", "external", "model")})
+        else:
+            item["scope"] = spec.get("scope", "all")
+        items.append(item)
+    return items
+
+
+def chosen(c, u, base, mid, ids):
+    if not mid and not ids:
+        return base
+    require(
+        len(ids) <= 8 and len(ids) == len(set(ids)), "请选择至多 8 个不同的 Skill", 422
+    )
+    allowed = {x["id"] for x in options(c, u, base)}
+
+    def read(i, kind):
+        require(i in allowed, "该配置不可用，请重新选择", 403)
+        p = getprofile(c, u, i, kind)
+        return p["name"], json.loads(p["payload"])
+
+    cfg = base.copy()
+    if mid:
+        name, spec = read(mid, "model")
+        cfg.update(
+            {k: v for k, v in spec.items() if k in ModelSpec.model_fields or k == "key"}
+        )
+        cfg.update(model_id=mid, model_name=name, key=spec.get("key", ""))
+    if ids:
+        pairs = [read(i, "skill") for i in ids]
+        scopes = {s.get("scope", "all") for _, s in pairs}
+        require(len(scopes) == 1, "组合 Skill 需要相同审查范围", 422)
+        parts = [(n, SkillSpec.model_validate(s).model_dump()) for n, s in pairs]
+        cfg.update(parts[0][1])
+        cfg.update(
+            skill_ids=ids, skill_id=ids[0], skill_name=" + ".join(n for n, _ in parts)
+        )
+        if len(parts) > 1:
+            for field in ("prompt", "format"):
+                cfg[field] = "\n\n".join(f"【{n}】\n{s[field]}" for n, s in parts)
+            for field in ("images", "rng", "deep"):
+                cfg[field] = any(s[field] for _, s in parts)
+            cfg["disabled_tools"] = sorted(
+                {t for _, s in parts for t in s["disabled_tools"]}
+            )
+            cfg["rounds"] = max(s["rounds"] for _, s in parts)
+    if cfg["protocol"] != "offline":
+        require(
+            len((cfg["prompt"] + cfg["format"]).encode()) + 2048
+            < cfg.get("context", 32768),
+            "所选指令超过模型上下文，请精简 Skill 或更换模型",
+            422,
+        )
+    return cfg
+
+
+class SkillFile(Body):
+    name: str = Field(min_length=1, max_length=64)
+    spec: SkillSpec
+
+
+class SkillFiles(Body):
+    items: list[SkillFile] = Field(min_length=1, max_length=20)
+
+
+@app.post("/v1/skills/import")
+def import_skills(b: SkillFiles, u=Depends(admin)):
+    ids = []
+    with db(True) as c:
+        for item in b.items:
+            require(not item.spec.deep or item.spec.rng, "请先启用随机模板检查", 422)
+            ids.append(
+                profile(c, u["course"], "skill", item.name, item.spec.model_dump())
+            )
+    return dict(ids=ids)

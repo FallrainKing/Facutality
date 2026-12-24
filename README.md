@@ -9,6 +9,18 @@ Facutality helps researchers check papers against the evidence they report. Uplo
 3. **Inspect the evidence.** Open a finding in the PDF reader, compare reported values with recalculations, and ask follow-up questions in the same session.
 4. **Export or share.** Download a Markdown report or a JSON record with review receipts. Preview the report and choose which original files to share before submitting it.
 
+### Choose a model and review skills
+
+Use the selectors beside the send button to switch the API connection or type `/` to choose skills. You can combine up to eight skills with the same review scope. Their instructions are applied in selection order. A tool disabled by any selected skill stays disabled for agent tool selection. Changing the selection for a follow-up leaves the original report unchanged.
+
+Administrators can create, copy, edit, and delete profiles in Settings. New profiles are private to administrators until shared or set as the default. Test an external connection before sharing it. Editing the default creates a new version. Switch to a different default before removing the old one.
+
+To import several skills together, select Markdown, plain text, or JSON files in the skill library. Markdown can include a front matter `name` field. Imported files provide instructions and review options only. They cannot install code or add executables.
+
+### Delete a session
+
+Use the delete action in the sidebar or session list. Finish or cancel running tasks first. Deletion removes private messages, unsubmitted reviews, and their attachments. Submitted reviews and their associated materials remain available for the administrator's review under the original sharing permissions. Archive the session instead if you want to restore it later.
+
 ### Try a small example
 
 Upload [the sample CSV](examples/average.csv) and ask whether the reported averages use equal weights. The four values in the `Test` row are 86, 88, 84, and 86. Their arithmetic mean is 86, while the table reports 87.5. A reviewer should check the weighting rule before deciding whether the reported value is wrong.

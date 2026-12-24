@@ -429,3 +429,129 @@ def test_grants(env):
     assert len(s.get(path + "/notes").json()) == 2
     assert len(t.get(notes).json()) == 1
     assert s.delete("/v1/notes/" + t.get(notes).json()[0]["id"]).status_code == 403
+    # Deleting a private view must not destroy the administrator's snapshot.
+    assert t.delete("/v1/sessions/" + sid).status_code == 404
+    assert s.delete("/v1/sessions/" + sid).json() == {"retained": 1}
+    assert s.get(path).status_code == 404
+    assert s.get("/v1/runs/" + j).status_code == 404
+    assert s.get("/v1/sessions/" + sid + "/reports").status_code == 404
+    assert t.get(shared).content.startswith(b"%PDF")
+    assert len(t.get(notes).json()) == 1
+    assert t.post(api + "/open", json={}).json()["report"]
+
+
+def test_composer_and_delete(env):
+    from app.db import db, one, DATA
+
+    t, s, _ = env
+    original = s.get("/v1/workspace").json()
+    library = t.get("/v1/library").json()
+    spec = next(p["spec"] for p in library["profiles"] if p["kind"] == "skill")
+    offline = next(
+        p
+        for p in library["profiles"]
+        if p["kind"] == "model" and p["spec"]["protocol"] == "offline"
+    )
+    items = [
+        dict(name=x, spec=spec | dict(prompt="unique-" + x, scope="all"))
+        for x in ("One", "Two")
+    ]
+    assert s.post("/v1/skills/import", json=dict(items=items)).status_code == 403
+    imported = t.post("/v1/skills/import", json=dict(items=items)).json()["ids"]
+    sid = s.post("/v1/sessions", json={}).json()["id"]
+    path = "/v1/sessions/" + sid
+
+    def batch(ids):
+        return s.post(
+            path + "/batches",
+            headers={"Idempotency-Key": uuid.uuid4().hex},
+            files={"files": ("sample.csv", b"a,b\n1,2\n", "text/csv")},
+            data={"model_id": offline["id"], "skill_ids": ids},
+        )
+
+    assert batch(imported).status_code == 403
+    for pid in imported + [offline["id"]]:
+        assert (
+            t.patch(
+                "/v1/library/" + pid + "/visibility", json={"shared": True}
+            ).status_code
+            == 200
+        )
+    assert "unique-" not in s.get("/v1/workspace").text
+    assert batch([imported[0]] * 2).status_code == 422
+    j = batch(imported).json()["id"]
+    assert s.delete(path).status_code == 409
+    wait(s, j)
+    with db() as c:
+        cfg = json.loads(one(c, "select config from jobs where id=?", j)["config"])
+        assert all(x["spec"]["prompt"] in cfg["prompt"] for x in items)
+    assert cfg["protocol"] == "offline"
+    assert original["rev"] == s.get("/v1/workspace").json()["rev"]
+    url = "/v1/library/" + imported[0]
+    assert s.delete(url).status_code == 403
+    assert s.put(url, json=items[0]).status_code == 403
+    updated = t.put(url, json=items[0] | dict(name="Renamed")).json()["id"]
+    assert updated != imported[0] and batch(imported).status_code == 403
+    assert t.delete("/v1/library/" + updated).status_code == 200
+    assert s.get("/v1/runs/" + j).json()["skill"] == "One + Two"
+    question = dict(
+        question="核对",
+        model_id=offline["id"],
+        skill_ids=[imported[1]],
+        revision=original["rev"],
+    )
+    q = s.post("/v1/runs/" + j + "/questions", json=question).json()["id"]
+    wait(s, q)
+    assert s.get("/v1/runs/" + j).json()["messages"][0]["skill"] == "Two"
+    assert s.delete(path).json() == dict(retained=0)
+    assert not (DATA / "runs" / j).exists()
+    assert s.get("/v1/runs/" + q).status_code == 404
+    assert s.delete(path).status_code == 404
+    with db() as c:
+        assert not c.execute("pragma foreign_key_check").fetchall()
+
+
+def test_active_profile_guard_and_consent(env):
+    t, s, _ = env
+    lib = t.get("/v1/library").json()
+    cfg = next(
+        p
+        for p in lib["profiles"]
+        if p["kind"] == "model" and p["spec"]["protocol"] == "offline"
+    )
+    skill = next(p for p in lib["profiles"] if p["kind"] == "skill")
+    pair = dict(model_id=cfg["id"], skill_id=skill["id"], version=lib["version"])
+    wait(t, t.post("/v1/library/test", json=pair).json()["id"])
+    assert t.post("/v1/library/activate", json=pair).status_code == 200
+    assert t.delete("/v1/library/" + skill["id"]).status_code == 409
+    assert t.delete("/v1/library/" + cfg["id"]).status_code == 409
+    choice = s.get("/v1/workspace").json()
+    assert choice["mode"] == "offline" and skill["id"] in choice["skill_ids"]
+    assert all("key" not in p and "url" not in p for p in choice["options"])
+    model = next(
+        p
+        for p in lib["profiles"]
+        if p["kind"] == "model" and p["spec"]["protocol"] == "chat"
+    )
+    new = dict(
+        name="example",
+        spec=model["spec"] | dict(url="https://provider.example/v1"),
+        key="placeholder",
+    )
+    mid = t.post("/v1/library", json=new).json()["id"]
+    assert (
+        t.patch("/v1/library/" + mid + "/visibility", json={"shared": True}).status_code
+        == 409
+    )
+    updated = t.put(
+        "/v1/library/" + mid, json=new | dict(key="", name="example2")
+    ).json()["id"]
+    assert (
+        t.put(
+            "/v1/library/" + updated,
+            json=new
+            | dict(key="", spec=new["spec"] | dict(url="https://another.example/v1")),
+        ).status_code
+        == 422
+    )
+    assert t.delete("/v1/library/" + updated).status_code == 200

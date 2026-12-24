@@ -703,7 +703,8 @@ async def watch(j, task):
     while not task.done():
         await asyncio.sleep(0.5)
         with db() as c:
-            if one(c, "SELECT state FROM jobs WHERE id=?", j)["state"] == "cancelled":
+            current = one(c, "SELECT state FROM jobs WHERE id=?", j)
+            if not current or current["state"] == "cancelled":
                 task.cancel()
                 return
 
@@ -747,10 +748,8 @@ async def worker():
         finally:
             watchdog.cancel()
         with db(True) as c:
-            if (
-                one(c, "SELECT state FROM jobs WHERE id=?", j["id"])["state"]
-                != "cancelled"
-            ):
+            current = one(c, "SELECT state FROM jobs WHERE id=?", j["id"])
+            if current and current["state"] != "cancelled":
                 c.execute("UPDATE jobs SET result=? WHERE id=?", (payload, j["id"]))
                 event(c, j["id"], status, note)
 

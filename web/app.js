@@ -5,7 +5,8 @@ const terminal = (s) => ["done", "failed", "cancelled"].includes(s);
 const app = createApp({
   data: () => ({
     me: null,
-    readerOn: true,
+    readerOn: localStorage.getItem("facReader") !== "off",
+    autoReader: localStorage.getItem("facReader") !== "off",
     consent: false,
     quick: false,
     sessionFilter: "全部",
@@ -18,6 +19,20 @@ const app = createApp({
     resetLink: "",
     newUser: "",
     memberFilter: "",
+    memberRole: "全部用户",
+    prefs: "",
+    prefQuery: "",
+    dialogSession: null,
+    apiPick: "",
+    skillPicks: [],
+    picker: "",
+    pickerQuery: "",
+    followConsent: false,
+    editingId: "",
+    pendingDelete: null,
+    bulk: [],
+    density: localStorage.getItem("facDensity") || "标准",
+    sendKey: localStorage.getItem("facSend") || "Enter",
     targetName: "",
     newConfirm: "",
     createAndUse: false,
@@ -85,6 +100,86 @@ const app = createApp({
     uploadKey: "",
   }),
   computed: {
+    editingDefault() {
+      return (
+        this.editingId &&
+        (this.editingId === this.ws.model_id ||
+          this.ws.skill_ids?.includes(this.editingId))
+      );
+    },
+    prefLinks() {
+      const entries = [
+        ["通用与外观", "SlidersHorizontal", "通用"],
+        ["对话", "MessageSquare", "通用"],
+        ["账号与安全", "LockKeyhole", "账户"],
+      ];
+      if (this.admin)
+        entries.push(
+          ["模型与 API", "Orbit", "审查"],
+          ["Skill 库", "Workflow", "审查"],
+          ["启用记录", "ListChecks", "审查"],
+          ["用户", "Users", "管理"],
+          ["操作记录", "FileText", "管理"],
+        );
+      return entries.filter((x) =>
+        (x[0] + x[2]).toLowerCase().includes(this.prefQuery.toLowerCase()),
+      );
+    },
+    custom() {
+      return !!(this.apiPick || this.skillPicks.length);
+    },
+    baseChoice() {
+      return !this.files.length && this.run && !this.custom
+        ? this.run
+        : this.ws;
+    },
+    selectedApi() {
+      return (
+        this.ws.options?.find(
+          (p) => p.kind === "model" && p.id === this.apiPick,
+        ) || this.baseChoice
+      );
+    },
+    selectedSkills() {
+      return this.skillPicks.length
+        ? this.skillPicks
+            .map((id) => this.ws.options?.find((p) => p.id === id))
+            .filter(Boolean)
+        : [];
+    },
+    skillTitle() {
+      return (
+        this.selectedSkills.map((x) => x.name).join(" + ") ||
+        this.baseChoice.skill ||
+        "Skill"
+      );
+    },
+    modelTitle() {
+      return (
+        this.selectedApi.name ||
+        this.selectedApi.display ||
+        this.selectedApi.model ||
+        "API"
+      );
+    },
+    externalChange() {
+      return (
+        !this.files.length &&
+        this.report &&
+        this.custom &&
+        this.selectedApi.external &&
+        (this.apiPick || this.ws.model_id) !== this.run.model_id
+      );
+    },
+    picks() {
+      return (this.ws.options || []).filter(
+        (p) =>
+          p.kind === this.picker &&
+          (p.name + " " + (p.model || ""))
+            .toLowerCase()
+            .includes(this.pickerQuery.toLowerCase()),
+      );
+    },
     pdfs() {
       return (
         this.opened?.files ||
@@ -96,8 +191,15 @@ const app = createApp({
       return !!(this.readerOn && this.pdfs.length);
     },
     members() {
-      return (this.lib?.members || []).filter((m) =>
-        m.name.toLowerCase().includes(this.memberFilter.toLowerCase()),
+      return (this.lib?.members || []).filter(
+        (m) =>
+          m.name.toLowerCase().includes(this.memberFilter.toLowerCase()) &&
+          {
+            全部用户: true,
+            管理员: m.role === "admin",
+            普通用户: m.role === "user",
+            已停用: m.disabled,
+          }[this.memberRole],
       );
     },
     admin() {
@@ -157,20 +259,25 @@ const app = createApp({
             : this.report
               ? "追问证据，或添加新一轮材料…"
               : this.ended
-                ? "添加论文或数据，描述审查目标…"
+                ? "输入审查要求，/ 选择 Skill，@ 引用文件，↑ 查看上条消息"
                 : "审查中…";
     },
     fullAvailable() {
-      return this.ws?.mode !== "offline" && this.ws?.scope === "all";
+      return (
+        this.selectedApi.mode !== "offline" &&
+        (this.selectedSkills[0]?.scope || this.baseChoice.scope) === "all"
+      );
     },
     fullMode() {
       return this.fullAvailable && !this.quick;
     },
     canSend() {
       return this.files.length
-        ? this.ended && (!this.fullMode || !this.ws.external || this.consent)
+        ? this.ended &&
+            (!this.fullMode || !this.selectedApi.external || this.consent)
         : !!this.draft.trim() &&
             !this.waiting &&
+            (!this.externalChange || this.followConsent) &&
             (this.ended || this.run?.state === "planned");
     },
     pending() {
@@ -219,6 +326,208 @@ const app = createApp({
     },
   },
   methods: {
+    readerPref() {
+      localStorage.setItem("facReader", this.autoReader ? "on" : "off");
+      this.readerOn = this.autoReader;
+    },
+    async copyInvite() {
+      await navigator.clipboard.writeText(this.lib.invite);
+      this.hint("邀请码已复制");
+    },
+    openPrefs(name = "通用与外观") {
+      this.nav = false;
+      this.picker = "";
+      this.prefQuery = "";
+      this.prefs = name;
+      this.section = name === "模型与 API" ? "模型库" : name;
+      if (this.admin) return this.library(true);
+    },
+    prefValue(k, v) {
+      if (k === "density") {
+        this.density = v;
+        localStorage.setItem("facDensity", v);
+      } else {
+        this.sendKey = v;
+        localStorage.setItem("facSend", v);
+      }
+    },
+    togglePicker(k) {
+      this.picker = this.picker === k ? "" : k;
+      this.pickerQuery = "";
+      if (this.picker) nextTick(() => this.$refs.pickSearch?.focus());
+    },
+    clearChoice() {
+      this.apiPick = "";
+      this.skillPicks = [];
+      this.picker = "";
+      this.resetConsent();
+    },
+    resetConsent() {
+      this.followConsent = false;
+      this.consent = false;
+      this.uploadKey = "";
+    },
+    selectChoice(p) {
+      if (!this.custom && this.run && !this.files.length) {
+        const opts = this.ws.options || [];
+        this.apiPick = opts.some((x) => x.id === this.run.model_id)
+          ? this.run.model_id
+          : "";
+        this.skillPicks = (this.run.skill_ids || []).filter((id) =>
+          opts.some((x) => x.id === id),
+        );
+      }
+      if (p.kind === "model") {
+        this.apiPick = p.id;
+        this.picker = "";
+      } else {
+        if (this.skillPicks.includes(p.id))
+          this.skillPicks = this.skillPicks.filter((x) => x !== p.id);
+        else if (this.skillPicks.length >= 8)
+          return this.hint("最多选择 8 个 Skill");
+        else if (
+          this.selectedSkills.length &&
+          this.selectedSkills[0].scope !== p.scope
+        ) {
+          this.skillPicks = [p.id];
+          this.hint("审查范围不同，已切换为当前 Skill");
+        } else this.skillPicks.push(p.id);
+      }
+      this.resetConsent();
+    },
+    composerKey(e) {
+      if (e.isComposing) return;
+      if (
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        ((this.sendKey === "Enter" && !e.ctrlKey && !e.metaKey) ||
+          (this.sendKey !== "Enter" && (e.metaKey || e.ctrlKey)))
+      ) {
+        e.preventDefault();
+        this.send();
+        return;
+      }
+      if (e.key === "ArrowUp" && !this.draft) {
+        this.draft =
+          this.run?.messages.at(-1)?.question || this.plan?.initial || "";
+        return;
+      }
+      if (!this.ended || (this.draft && !/\s$/.test(this.draft))) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        this.togglePicker("skill");
+      }
+      if (e.key === "@") {
+        e.preventDefault();
+        if (this.files.length || this.run?.files?.length)
+          this.togglePicker("file");
+        else this.$refs.file.click();
+      }
+    },
+    async deleteSession() {
+      const s = this.dialogSession;
+      await this.lock(async () => {
+        await this.api("sessions/" + s.id, null, "DELETE");
+        this.modal = "";
+        this.dialogSession = null;
+        if (this.sid === s.id) await this.enter();
+        await this.refresh();
+        this.hint("会话已删除");
+      });
+    },
+    isDefault(p) {
+      return (
+        p.id ===
+        (p.kind === "model" ? this.ws.model_id : this.ws.skill_ids?.[0])
+      );
+    },
+    async toggleShare(p) {
+      await this.lock(async () => {
+        await this.api(
+          "library/" + p.id + "/visibility",
+          { shared: !p.shared },
+          "PATCH",
+        );
+        await this.library();
+        await this.refresh();
+        this.hint(p.shared ? "已停止共享" : "普通用户现在可以选择此配置");
+      });
+    },
+    async deleteProfile() {
+      const p = this.pendingDelete;
+      await this.lock(async () => {
+        await this.api("library/" + p.id, null, "DELETE");
+        this.modal = "";
+        await this.library(true);
+        await this.refresh();
+        this.hint("已删除 " + p.name);
+      });
+    },
+    async loadSkills(e) {
+      const files = Array.from(e.target.files);
+      e.target.value = "";
+      if (!files.length) return;
+      if (files.length > 20) return this.hint("每次最多载入 20 个文件");
+      const specs = [];
+      for (const file of files) {
+        if (file.size > 150000) throw Error("文件过大，请仅载入指令文件");
+        const text = (await file.text())
+          .replace(/^\uFEFF/, "")
+          .replace(/\r\n/g, "\n");
+        let name = file.name.replace(/\.(md|txt|json)$/i, ""),
+          prompt = text;
+        let spec = {
+          scope: "all",
+          rounds: 3,
+          disabled_tools: [],
+          format: "按原文位置列出依据、影响与待核项。",
+          rng: true,
+          deep: false,
+          images: true,
+        };
+        if (/\.json$/i.test(file.name)) {
+          let obj;
+          try {
+            obj = JSON.parse(text);
+          } catch {
+            throw Error(file.name + " 不是有效 JSON");
+          }
+          name = obj.name || name;
+          Object.assign(spec, obj.spec || obj);
+          delete spec.name;
+          prompt = spec.prompt;
+        } else {
+          const header = text.match(/^---\n([\s\S]*?)\n---\s*(?:\n|$)/);
+          if (header) {
+            name =
+              header[1]
+                .match(/^name:\s*(.+)$/m)?.[1]
+                ?.trim()
+                .replace(/^['"]|['"]$/g, "") || name;
+            prompt = text.slice(header[0].length);
+          }
+        }
+        if (
+          typeof prompt !== "string" ||
+          !prompt.trim() ||
+          prompt.length > 24000
+        )
+          throw Error(file.name + " 指令为空或超过 24000 字");
+        specs.push({ name, spec: { ...spec, prompt: prompt.trim() } });
+      }
+      this.bulk = specs;
+      this.modal = "载入 Skill";
+    },
+    async importSkills() {
+      await this.lock(async () => {
+        await this.api("skills/import", { items: this.bulk });
+        this.bulk = [];
+        this.modal = "";
+        await this.library();
+        await this.refresh();
+        this.hint("已载入，可在对话框选择");
+      });
+    },
     async resetAccount() {
       if (this.newpw !== this.newConfirm) return this.hint("两次密码不一致");
       await this.api("reset", { token: this.resetToken, password: this.newpw });
@@ -388,7 +697,7 @@ const app = createApp({
       this.timer = setTimeout(() => (this.toast = ""), 4200);
     },
     async lock(fn) {
-      if (this.busy) return;
+      if (this.busy) return this.hint("正在保存，请稍后再试");
       this.busy = true;
       try {
         await fn();
@@ -495,6 +804,16 @@ const app = createApp({
         this.admin ? this.api("inbox") : [],
       ]);
       this.sessions = s;
+      if (this.ws.rev && this.ws.rev !== w.rev) this.resetConsent();
+      if (
+        this.custom &&
+        [this.apiPick, ...this.skillPicks].some(
+          (id) => id && !w.options.some((p) => p.id === id),
+        )
+      ) {
+        this.clearChoice();
+        this.hint("所选配置已变更，请重新选择");
+      }
       this.ws = w;
       this.inbox = i;
     },
@@ -528,7 +847,7 @@ const app = createApp({
       }
     },
     async go(page) {
-      this.readerOn = true;
+      this.readerOn = this.autoReader;
       if (page === "复核收件箱") this.inbox = [];
       this.nav = false;
       this.show = false;
@@ -540,6 +859,7 @@ const app = createApp({
       if (["审查配置", "成员管理"].includes(page)) await this.library(true);
     },
     async enter(id = "", latestReport = false) {
+      this.picker = "";
       this.serial++;
       this.sid = id;
       this.rid = "";
@@ -566,7 +886,8 @@ const app = createApp({
       if (latest || !this.rid) this.rid = data.at(-1)?.id || "";
     },
     resetRound() {
-      this.readerOn = true;
+      this.clearChoice();
+      this.readerOn = this.autoReader;
       this.consent = false;
       this.quick = false;
       this.sharePdf = false;
@@ -603,10 +924,12 @@ const app = createApp({
       if (all.some((f) => !f.size || !/\.(csv|pdf|xlsx|tsv)$/i.test(f.name)))
         return this.hint("请添加非空的 PDF、CSV、TSV 或 XLSX 文件");
       this.files = all;
+      this.resetConsent();
       this.uploadKey = "";
     },
     async send() {
       if (!this.canSend) return;
+      this.picker = "";
       if (!this.files.length && this.run?.state === "planned")
         return this.action("revise", { goal: this.draft });
       if (!this.files.length && !this.report) return this.$refs.file.click();
@@ -619,9 +942,14 @@ const app = createApp({
           const fd = new FormData();
           this.files.forEach((f) => fd.append("files", f));
           fd.append("goal", this.draft);
-          fd.append("consent", String(this.consent || !this.ws.external));
+          fd.append(
+            "consent",
+            String(this.consent || !this.selectedApi.external),
+          );
           fd.append("mode", this.fullMode ? "full" : "quick");
           fd.append("revision", this.ws.rev);
+          if (this.apiPick) fd.append("model_id", this.apiPick);
+          this.skillPicks.forEach((id) => fd.append("skill_ids", id));
           this.uploadKey ||= Array.from(
             crypto.getRandomValues(new Uint32Array(4)),
           ).join("-");
@@ -638,6 +966,14 @@ const app = createApp({
         } else {
           await this.api("runs/" + this.rid + "/questions", {
             question: this.draft,
+            ...(this.custom
+              ? {
+                  model_id: this.apiPick,
+                  skill_ids: this.skillPicks,
+                  consent: this.followConsent,
+                  revision: this.ws.rev,
+                }
+              : {}),
           });
           this.draft = "";
         }
@@ -809,7 +1145,7 @@ const app = createApp({
         this.readerOn = true;
         this.question = "";
         this.feedback = "";
-        document.querySelector(".page")?.scrollTo(0, 0);
+        document.querySelector(".prefScroll, .page")?.scrollTo(0, 0);
       }
     },
     async review(state) {
@@ -839,10 +1175,12 @@ const app = createApp({
       if (reset) this.choose(this.lib.history[0]);
     },
     choose(h) {
-      this.modelId = h.model_id || this.models[0].id;
-      this.skillId = h.skill_id || this.skills[0].id;
+      this.modelId =
+        this.models.find((x) => x.id === h.model_id)?.id || this.models[0]?.id;
+      this.skillId =
+        this.skills.find((x) => x.id === h.skill_id)?.id || this.skills[0]?.id;
       this.testNote = "";
-      document.querySelector(".page")?.scrollTo(0, 0);
+      document.querySelector(".prefScroll, .page")?.scrollTo(0, 0);
     },
     pair() {
       return {
@@ -880,17 +1218,34 @@ const app = createApp({
         this.testing = false;
       }
     },
-    editProfile(p) {
+    editProfile(p, copy = false) {
+      this.editingId = p && !copy ? p.id : "";
       this.edit = {
         source: p?.id || "",
         key: "",
-        name: p ? p.name + " 副本" : "",
+        name: p ? p.name + (copy ? " 副本" : "") : "",
         spec: JSON.parse(
           JSON.stringify(
-            (p || (this.isModel ? this.models[0] : this.skills[0])).spec,
+            (p || (this.isModel ? this.models[0] : this.skills[0]))?.spec ||
+              (this.isModel
+                ? {
+                    protocol: "chat",
+                    timeout: 210,
+                    auth: "bearer",
+                    stream: true,
+                    context: 32768,
+                  }
+                : { rng: true, images: true, deep: false }),
           ),
         ),
       };
+      if (!p && !this.isModel)
+        Object.assign(this.edit.spec, {
+          prompt: "",
+          scope: "all",
+          disabled_tools: [],
+          format: "列出证据位置、影响和复核建议。",
+        });
       if (!p && this.isModel)
         Object.assign(this.edit.spec, {
           model: "",
@@ -913,16 +1268,26 @@ const app = createApp({
       this.spec.token_field = "max_tokens";
     },
     async saveProfile() {
+      if (this.editingDefault) {
+        if (this.isModel) this.skillId = this.ws.skill_ids[0];
+        else this.modelId = this.ws.model_id;
+      }
       await this.lock(async () => {
-        const r = await this.api("library", this.edit);
+        const replace = this.editingId && !this.editingDefault;
+        const r = await this.api(
+          replace ? "library/" + this.editingId : "library",
+          this.edit,
+          replace ? "PUT" : "POST",
+        );
         this.edit = {};
         this.modal = "";
         await this.library();
         if (this.isModel) this.modelId = r.id;
         else this.skillId = r.id;
         this.testNote = "";
-        document.querySelector(".page")?.scrollTo(0, 0);
-        this.hint("已保存，尚未启用");
+        document.querySelector(".prefScroll, .page")?.scrollTo(0, 0);
+        await this.refresh();
+        this.hint("已保存，可在对话框选择");
       });
       if (this.createAndUse) await this.applySelection();
     },
@@ -946,6 +1311,23 @@ const app = createApp({
     },
   },
   mounted() {
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".composer")) this.picker = "";
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (this.modal) this.modal = "";
+        else if (this.prefs) this.prefs = "";
+        else {
+          this.picker = "";
+          this.nav = false;
+        }
+      }
+      if (this.prefs && (e.ctrlKey || e.metaKey) && e.key === "f") {
+        e.preventDefault();
+        this.$refs.prefSearch?.focus();
+      }
+    });
     if (this.resetToken) {
       history.replaceState(null, "", location.pathname);
       return;

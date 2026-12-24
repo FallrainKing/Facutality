@@ -14,7 +14,7 @@
     <script defer src="/assets/app.js"></script>
   </head>
   <body>
-    <div id="root" v-cloak @keydown.esc="modal='';nav=false">
+    <div id="root" v-cloak>
       <div class="entry" v-if="!me">
         <form v-if="resetToken" class="signin" @submit.prevent="resetAccount">
 <h1>设置新密码</h1><label>新密码<input autocomplete="new-password" required type="password" v-model="newpw" minlength="12" maxlength="160"></label>
@@ -47,7 +47,7 @@
           </button>
         </form>
       </div>
-      <div id="app" class="layout" :class="{nav}" v-else>
+      <div id="app" class="layout" :class="{nav,compact:density==='紧凑'}" v-else>
         <button class="navmask" aria-label="关闭菜单" @click="nav=false"></button>
         <aside>
           <div class="brand"><img class="logo" src="/assets/mark.svg" alt="" />facutality</div>
@@ -62,26 +62,26 @@
             >
               <ic n="Inbox"></ic>复核收件箱<span class="sidebar-count">{{pending||''}}</span>
             </button>
-            <button @click="go('审查配置')" :class="{active:page==='审查配置'}">
+            <button @click="openPrefs('模型与 API')" :class="{active:page==='审查配置'}">
               <ic n="SlidersHorizontal"></ic>审查配置
             </button>
-            <button @click="go('成员管理')" :class="{active:page==='成员管理'}">
+            <button @click="openPrefs('用户')" :class="{active:page==='成员管理'}">
               <ic n="Users"></ic>成员管理
             </button></template
           >
           <div class="eyebrow">最近会话</div>
           <div class="hist">
-            <button
-              v-for="s in sessions.filter(x=>!x.archived)"
-              :key="s.id"
+            <div class="histrow" v-for="s in sessions.filter(x=>!x.archived)" :key="s.id">
+            <button class="grow" :title="s.name"
               :class="{active:work&&s.id===sid}"
               @click="enter(s.id)"
             >
               <ic n="MessageSquare"></ic><span>{{s.name}}</span><i v-if="s.pending" class="dot"></i>
             </button>
+            <button class="delrow" :aria-label="'删除会话 '+s.name" title="删除会话" @click="dialogSession=s;modal='删除会话'"><ic n="Trash"></ic></button></div>
           </div>
           <div class="foot">
-            <button class="account" aria-label="设置" @click="modal='设置';nav=false">
+            <button class="account" aria-label="设置" @click="openPrefs()">
               <span class="avatar">{{me.name[0]}}</span>
               <div class="grow short">{{me.name}}<small>{{admin?'管理员':'普通用户'}}</small></div>
               <ic n="Settings"></ic>
@@ -106,7 +106,7 @@
             >
             <span class="sp"></span>
             <button class="outline mini" v-if="pdfs.length" @click="readerOn=!readerOn">{{reading?'收起原文':'阅读原文'}}</button>
-            <small class="desk short" v-if="work">{{run?.model||ws.model}}</small>
+            <small class="desk short" v-if="work">{{run?.model||selectedApi.model}}</small>
             <select v-if="work&&runs.length>1" v-model="rid" aria-label="选择轮次" @change="resetRound">
               <option v-for="(r,i) in runs" :value="r.id">第 {{i+1}} 轮</option>
             </select>
@@ -115,7 +115,7 @@
               {{show?'对话':'报告'}}
             </button>
             <span class="row desk" v-if="work"
-              ><i class="dot"></i><small>{{run?(run.result?.partial?'部分完成':state(run.state)):ws.skill}}</small></span
+              ><i class="dot"></i><small>{{run?(run.result?.partial?'部分完成':state(run.state)):skillTitle}}</small></span
             >
             <button v-if="!work" aria-label="刷新" class="quiet" @click="go(page)">
               <ic n="RefreshCw"></ic>
@@ -238,7 +238,7 @@
                   <template v-for="m in run.messages" :key="m.id"
                     ><div class="user spaced">{{m.question}}</div>
                     <div class="agent">
-                      <span class="avatar"><ic n="Orbit"></ic></span><b>审查助手</b>
+                      <span class="avatar"><ic n="Orbit"></ic></span><b>审查助手</b><small>{{m.model}} · {{m.skill}}</small>
                     </div>
                     <div class="response pre answer">{{m.result?.text||m.note}}<details v-if="m.traces?.length"><summary>调用详情</summary><call-log :rows="m.traces"></call-log></details></div></template
                   >
@@ -283,7 +283,7 @@
                     :placeholder="placeholder"
                     v-model="draft"
                     @input="uploadKey=''"
-                    @keydown.enter.exact.prevent="!$event.isComposing&&send()"
+                    @keydown="composerKey"
                   ></textarea>
                   <input
                     type="file"
@@ -294,33 +294,34 @@
                     accept=".pdf,.csv,.tsv,.xlsx"
                     @change="add($event.target.files);$event.target.value=''"
                   />
-                  <div class="row">
-                    <button
-                      class="attach"
-                      aria-label="添加材料"
-                      @click="$refs.file.click()"
-                      :disabled="!ended"
-                    >
-                      <ic n="Plus"></ic></button
-                    ><ic n="Orbit"></ic
-                    ><small class="grow"
-                      >{{files.length?files.length+' 份材料':run?.skill||ws.skill}}</small
-                    >
-                    <button
-                      class="main"
-                      :class="{sendplan:files.length}"
-                      :aria-label="files.length?'生成计划':'发送'"
-                      :disabled="busy||!canSend"
-                      @click="send"
-                    >
-                      <template v-if="files.length">生成计划</template><ic v-else n="ArrowUp"></ic>
-                    </button>
+                  <div class="composerBar">
+                    <button class="attach" title="添加材料" aria-label="添加材料" @click="$refs.file.click()" :disabled="!ended"><ic n="Paperclip"></ic></button>
+                    <span class="grow"></span>
+                    <button v-if="files.length&&fullAvailable" class="modeSwitch" @click="quick=!quick;resetConsent()">{{quick?'快速':'全文'}}<ic n="Chevrons"></ic></button>
+                    <button class="pickTrigger" aria-label="选择 Skill" :title="skillTitle" :disabled="!ended" @click="togglePicker('skill')"><ic n="Workflow"></ic><span>{{selectedSkills.length>1?'Skill × '+selectedSkills.length:skillTitle}}</span><ic n="Chevrons"></ic></button>
+                    <button class="pickTrigger" aria-label="切换 API" :title="modelTitle+' · '+selectedApi.model" :disabled="!ended" @click="togglePicker('model')"><ic n="Orbit"></ic><span>{{modelTitle}}</span><ic n="Chevrons"></ic></button>
+                    <button class="main sendRound" :title="files.length?'生成计划':'发送'" :aria-label="files.length?'生成计划':'发送'" :disabled="busy||!canSend" @click="send"><ic n="ArrowUp"></ic></button>
+                  </div>
+                  <div v-if="picker" class="pickMenu">
+                    <template v-if="picker==='file'"><strong>引用文件</strong>
+                    <button v-for="f in files.length?files:run.files" @click="draft+='@'+(f.alias||f.name)+' ';picker='';$refs.feed.parentNode.querySelector('textarea').focus()">{{f.name}}</button></template>
+                    <template v-else>
+                    <div class="between"><strong>{{picker==='model'?'选择 API':'选择 Skill'}}</strong><small>{{picker==='skill'?'同范围可多选':'仅当前对话'}}</small></div>
+                    <input type="search" ref="pickSearch" v-model="pickerQuery" :placeholder="picker==='model'?'搜索模型或配置名':'搜索 Skill'">
+                    <div class="pickList">
+                      <button v-for="opt in picks" :key="opt.id" @click="selectChoice(opt)" :class="{picked:picker==='model'?opt.id===(apiPick||baseChoice.model_id): (skillPicks.length?skillPicks:baseChoice.skill_ids||[]).includes(opt.id)}">
+                      <ic :n="picker==='model'?'Orbit':'Workflow'"></ic><span class="grow">{{opt.name}}<small>{{picker==='model'?opt.model:scopeName(opt.scope)}}</small></span><ic n="CircleCheck"></ic></button>
+                      <small v-if="!picks.length">暂无匹配配置</small>
+                    </div>
+                    <div class="row"><button v-if="admin" @click="openPrefs(picker==='model'?'模型与 API':'Skill 库')"><ic n="Settings"></ic>管理</button><span class="grow"></span><button @click="clearChoice()">重置</button><button class="outline" @click="picker=''">完成</button></div>
+                    </template>
                   </div>
                 </div>
-                <div class="row wrap" v-if="files.length&&fullAvailable"><button class="mini" :class="!quick?'main':'outline'" @click="quick=false;consent=false">全文审查</button><button class="mini" :class="quick?'main':'outline'" @click="quick=true;consent=false">快速检查</button></div>
-                <label v-if="files.length&&ws.external&&fullMode" class="disclose"><input type="checkbox" v-model="consent">允许 {{ws.model}} 分批读取全文、图表文字、题录与数据。文献仅在本地核对。</label>
-                <label v-else-if="files.length&&ws.external" class="disclose"><input type="checkbox" v-model="consent">允许 {{ws.model}} 读取原文及表格片段、证据数值，进行多轮审查。未选时仅发送审查要求和分类计数。</label>
-                <small v-else-if="(files.length||!run?ws:run).mode!=='offline'">{{(files.length||!run?ws:run).model}} · {{run?.plan?.context&&!files.length?'追问将引用本轮授权片段':'审查要求与追问会发送至模型'}}</small>
+                <div v-if="selectedSkills.length>1" class="row wrap"><button class="mini tag" v-for="p in selectedSkills" @click="selectChoice(p)">{{p.name}} <ic n="X"></ic></button></div>
+                <label v-if="files.length&&selectedApi.external&&fullMode" class="disclose"><input type="checkbox" v-model="consent">允许 {{selectedApi.model}} 分批读取全文、图表文字、题录与数据。文献仅在本地核对。</label>
+                <label v-else-if="files.length&&selectedApi.external" class="disclose"><input type="checkbox" v-model="consent">允许 {{selectedApi.model}} 读取原文片段及证据。未选时仅发送审查要求和分类计数。</label>
+                <label v-else-if="externalChange" class="disclose"><input type="checkbox" v-model="followConsent">允许 {{selectedApi.model}} 读取对话及本轮已授权的证据片段。</label>
+                <small v-else-if="selectedApi.mode!=='offline'&&run">{{selectedApi.model}} · {{run?.plan?.context&&!files.length?'追问将引用本轮授权片段':'审查要求与追问会发送至模型'}}</small>
               </div>
               <button class="outline" v-else @click="saveSession(false)">恢复会话</button>
             </div>
@@ -390,6 +391,7 @@
                   <button class="outline" @click="enter(s.id,sessionFilter==='有报告')">
                     {{sessionFilter==='有报告'?s.completed+' 份报告':s.review||state(s.latest)||'打开'}}
                   </button>
+                  <button class="danger mini" @click="dialogSession=s;modal='删除会话'">删除</button>
                 </div>
                 <p v-if="!filtered.length" class="muted spaced">暂无匹配记录</p></template
               >
@@ -478,120 +480,99 @@
                   </div></template
                 ></template
               >
-              <template v-if="admin&&page==='成员管理'&&lib"
-                ><h1>成员管理</h1>
-                <div class="item between">
-                  <div>
-                    <h3>普通用户邀请码</h3>
-                    <code>{{lib.invite}}</code>
-                  </div>
-                  <button class="outline" @click="resetInvite">更换邀请码</button>
-                </div>
-                <div class="row spaced"><input class="grow" v-model.trim="memberFilter" placeholder="搜索用户名"><button class="main" @click="modal='创建普通用户'">创建用户</button></div>
-<div class="item row wrap" v-for="m in members">
-<div class="grow"><b>{{m.name}}</b><small>　{{m.disabled?'已停用':'正常'}}</small>
-<p>审查 {{m.audits}} 次 · 提交 {{m.submitted}} 份</p><small>注册 {{m.created?time(m.created):'历史账号'}} · 最近登录 {{m.last_login?time(m.last_login):'暂无记录'}}</small></div>
-<button class="outline" v-if="m.role==='user'&&!m.disabled" @click="resetFor(m)">重置密码</button
-                  ><span v-if="m.id===me.id" class="tag">管理员 · 自己</span>
-                  <template v-else
-                    ><select
-                      style="width: auto"
-                      :value="m.role"
-                      @change="member(m,$event.target.value,m.disabled)"
-                    >
-                      <option value="user">普通用户</option>
-                      <option value="admin">管理员</option></select
-                    ><button class="outline" @click="member(m,m.role,!m.disabled)">
-                      {{m.disabled?'启用':'停用'}}
-                    </button></template
-                  >
-                </div><details class="item"><summary>管理操作记录</summary><p v-for="log in lib.actions">{{time(log.ts)}} · {{log.actor}} → {{log.subject}} · {{log.action}}</p></details></template>
-              <template v-if="admin&&page==='审查配置'&&lib"
-                ><h1>审查配置</h1>
-                <div class="item">
-                  <div class="row wrap">
-                    <span class="tag">当前 V{{lib.active}}</span
-                    ><strong>{{ws.model}} / {{ws.skill}}</strong>
-                  </div>
-                  <div class="two">
-                    <label
-                      >模型<select v-model="modelId">
-                        <option v-for="p in models" :value="p.id">{{p.name}} · {{p.spec.limit}}</option>
-                      </select></label
-                    ><label
-                      >Skill<select v-model="skillId">
-                        <option v-for="p in skills" :value="p.id">{{p.name}}</option>
-                      </select></label
-                    >
-                  </div>
-                  <div class="row wrap">
-                    <button class="outline" :disabled="busy||testing" @click="connection()">测试连接</button>
-                    <button class="outline" :disabled="busy||testing" @click="testPair">
-                      <ic n="Play"></ic>{{testing?'试跑中…':'试跑组合'}}</button
-                    ><button
-                      class="main"
-                      :disabled="activePair||testing||busy"
-                      @click="applySelection"
-                    >
-                      {{activePair?'正在使用':verified?'启用所选配置':'测试并启用'}}</button
-                    ><small>{{activePair?'新审查使用此配置':verified?'已验证 · 尚未启用':'尚未启用'}}</small>
-                  </div>
-                  <p v-if="testNote" class="notice">{{testNote}}</p>
-                </div>
-                <div class="tabs">
-                  <button
-                    v-for="t in ['模型库','Skill 库','启用记录']"
-                    :class="{on:section===t}"
-                    @click="section=t"
-                  >
-                    {{t}}
-                  </button>
-                </div>
-                <template v-if="section==='启用记录'"
-                  ><div v-for="h in lib.history" class="item between">
-                    <div>
-                      <h3>V{{h.rev}} · {{h.model}} / {{h.skill}}</h3>
-                      <p>{{time(h.ts)}} · {{h.limit}} tokens</p>
-                    </div>
-                    <button v-if="h.model_id&&h.rev!==lib.active" class="outline" @click="choose(h)">
-                      选择此组合
-                    </button>
-                  </div></template
-                >
-                <template v-else
-                  ><div class="between">
-                    <small
-                      >{{isModel?'输出上限以服务端支持的范围为准':'ai-gengtongxue · '+lib.commit.slice(0,8)}}</small
-                    ><button class="outline" @click="editProfile()">
-                      <ic n="Plus"></ic>新建{{isModel?'模型':' Skill'}}
-                    </button>
-                  </div>
-                  <div
-                    v-for="p in isModel?models:skills"
-                    class="item"
-                    :class="{activeProfile:p.id===(isModel?modelId:skillId)}"
-                  >
-                    <div class="between">
-                      <h3>{{p.name}}</h3>
-                      <div class="row wrap"><button class="outline mini" @click="isModel?modelId=p.id:skillId=p.id;testNote=''">{{p.id===(isModel?modelId:skillId)?'已选中':'选择'}}</button><button class="outline mini" @click="editProfile(p)">编辑为新版本</button></div>
-                    </div>
-                    <template v-if="isModel"
-                      ><p>
-                        {{p.spec.model||'离线'}} · {{p.spec.protocol}} · 输出 {{p.spec.limit}} / 上下文
-                        {{p.spec.context}}
-                      </p>
-                      <small>{{p.spec.url}} {{p.has_key?' · 密钥已加密':''}}</small></template
-                    >
-                    <template v-else
-                      ><p>{{scopeName(p.spec.scope)}} · {{p.spec.prompt}}</p>
-                      <small>{{p.spec.format}}</small></template
-                    >
-                  </div></template
-                ></template
-              >
             </section>
           </div>
         </main>
+        <div v-if="prefs" class="preferences" role="dialog" aria-modal="true" aria-label="设置">
+          <div class="prefNav">
+            <button class="backApp" @click="prefs=''"><ic n="ArrowLeft"></ic>返回应用</button>
+            <label class="prefSearch"><ic n="Search"></ic><input ref="prefSearch" type="search" v-model.trim="prefQuery" placeholder="搜索设置"><kbd>⌘ F</kbd></label>
+            <nav>
+              <template v-for="(x,i) in prefLinks"><small v-if="!i||x[2]!==prefLinks[i-1][2]">{{x[2]}}</small>
+              <button :class="{selected:prefs===x[0]}" @click="openPrefs(x[0])"><ic :n="x[1]"></ic>{{x[0]}}</button></template>
+              <p v-if="!prefLinks.length" class="muted sm">暂无匹配设置</p>
+            </nav>
+          </div>
+          <div class="prefMain">
+            <div class="prefTop"><span>设置</span><span>/</span><b>{{prefs}}</b><span class="grow"></span><button aria-label="关闭设置" @click="prefs=''"><ic n="X"></ic></button></div>
+            <div class="prefScroll" :key="prefs">
+             <div class="prefBody" :class="{userPage:prefs==='用户'}">
+              <template v-if="prefs==='通用与外观'">
+                <h2>外观</h2>
+                <div class="prefCard">
+                  <div><ic n="SlidersHorizontal"></ic><div class="grow"><b>界面密度</b><small>仅对这台设备生效</small></div><div class="seg"><button v-for="k in ['标准','紧凑']" :class="{on:density===k}" @click="prefValue('density',k)">{{k}}</button></div></div>
+                  <div><ic n="FileText"></ic><div class="grow"><b>阅读器</b><small>打开论文时显示原文</small></div><input type="checkbox" aria-label="自动显示原文" v-model="autoReader" @change="readerPref"></div>
+                </div>
+                <h2>更多</h2>
+                <div class="prefCard"><button @click="openPrefs('对话')"><ic n="MessageSquare"></ic><span class="grow"><b>对话快捷键</b><small>发送、引用文件和选择 Skill</small></span>›</button>
+                <button @click="openPrefs('账号与安全')"><ic n="LockKeyhole"></ic><span class="grow"><b>账号与安全</b><small>{{me.name}}</small></span>›</button></div>
+              </template>
+              <template v-if="prefs==='对话'"><h2>对话</h2><div class="prefCard">
+                <div><b class="grow">发送消息</b><div class="seg"><button v-for="k in ['Enter','Ctrl / ⌘ + Enter']" :class="{on:sendKey===k}" @click="prefValue('send',k)">{{k}}</button></div></div>
+                <div v-for="k in [['选择 Skill','/'],['引用材料','@'],['调出上条消息','↑'],['换行','Shift + Enter']]"><span class="grow">{{k[0]}}</span><kbd>{{k[1]}}</kbd></div>
+              </div></template>
+              <template v-if="prefs==='账号与安全'"><h2>账号</h2><div class="prefCard"><div><span class="avatar">{{me.name[0]}}</span><b class="grow">{{me.name}}</b>{{admin?'管理员':'普通用户'}}</div>
+              <button @click="modal='账号设置'">修改密码 <span class="grow"></span>›</button><button class="danger" @click="logout">退出登录</button></div></template>
+              <template v-if="admin&&lib">
+              <template v-if="prefs==='用户'">
+                <div class="userBar"><h2>用户 <small>{{members.length}}</small></h2><span class="grow"></span>
+                  <label><ic n="Search"></ic><input type="search" v-model.trim="memberFilter" placeholder="搜索用户名"></label>
+                  <select v-model="memberRole" aria-label="筛选用户"><option v-for="x in ['全部用户','管理员','普通用户','已停用']">{{x}}</option></select>
+                  <button class="outline" @click="modal='创建普通用户'"><ic n="Plus"></ic>创建账号</button>
+                  <button class="outline" @click="modal='邀请用户'"><ic n="Send"></ic>邀请用户</button>
+                </div>
+                <div class="userTable"><table><thead><tr><th>用户</th><th>角色</th><th>会话数</th><th>最近登录</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody><tr v-for="m in members" :key="m.id">
+                  <td><span class="userInitial">{{m.name[0].toUpperCase()}}</span> <b>{{m.name}}</b> <small v-if="m.id===me.id">你</small></td>
+                  <td><template v-if="m.id===me.id">管理员</template><select v-else :aria-label="m.name+' 角色'" :value="m.role" @change="member(m,$event.target.value,m.disabled)"><option value="user">普通用户</option><option value="admin">管理员</option></select></td>
+                  <td :title="'审查 '+m.audits+' 次，提交 '+m.submitted+' 份'">{{m.sessions}}</td>
+                  <td>{{m.last_login?time(m.last_login):'—'}}</td><td>{{m.created?time(m.created):'—'}}</td>
+                  <td><span class="statusPill" :class="{off:m.disabled}">{{m.disabled?'停用':'正常'}}</span></td>
+                  <td><button class="mini" v-if="m.role==='user'&&!m.disabled" @click="resetFor(m)">重置密码</button><button class="mini" v-if="m.id!==me.id" @click="member(m,m.role,!m.disabled)">{{m.disabled?'启用':'停用'}}</button></td>
+                </tr></tbody></table><p v-if="!members.length" class="muted spaced">暂无匹配的用户</p></div>
+              </template>
+              <template v-if="prefs==='操作记录'"><h2>最近的管理操作</h2><div class="prefCard"><div v-for="log in lib.actions"><small>{{time(log.ts)}}</small><span>{{log.actor}} → {{log.subject}}</span><b>{{log.action}}</b></div><div v-if="!lib.actions.length">暂无记录</div></div></template>
+              <template v-if="['模型与 API','Skill 库','启用记录'].includes(prefs)">
+                <h2>工作区默认配置 <small>V{{lib.active}}</small></h2>
+                <div class="settingsBox">
+                  <div class="two"><label>API<select v-model="modelId" @change="testNote=''"><option v-for="p in models" :value="p.id">{{p.name}}</option></select></label>
+                  <label>Skill<select v-model="skillId" @change="testNote=''"><option v-for="p in skills" :value="p.id">{{p.name}}</option></select></label></div>
+                  <div class="row wrap spaced">
+                    <button class="outline" :disabled="busy||testing||models.find(x=>x.id===modelId)?.spec.protocol==='offline'" @click="connection()">测试连接</button>
+                    <button class="outline" :disabled="busy||testing" @click="testPair">{{testing?'测试中…':'试跑组合'}}</button><span class="grow"></span>
+                    <button class="main" :disabled="activePair||testing||busy||!skillId||!modelId" @click="applySelection">{{activePair?'当前默认配置':verified?'设为默认':'测试并设为默认'}}</button>
+                  </div>
+                  <p v-if="testNote" class="notice">{{testNote}}</p>
+                </div>
+                <template v-if="section==='启用记录'">
+                  <h2>启用记录</h2>
+                  <div v-for="h in lib.history" class="profileLine between"><div><b>V{{h.rev}} · {{h.model}} / {{h.skill}}</b><small>{{time(h.ts)}} · {{h.limit}} tokens</small></div>
+                    <button v-if="h.rev!==lib.active&&models.some(p=>p.id===h.model_id)&&skills.some(p=>p.id===h.skill_id)" class="outline" @click="choose(h)">选择此组合</button>
+                  </div>
+                </template>
+                <template v-else>
+                  <div class="row wrap libraryHead"><h2 class="grow">{{isModel?'API 连接':'审查 Skill'}}</h2>
+                  <template v-if="!isModel"><input type="file" multiple accept=".md,.txt,.json" hidden ref="skillFiles" style="display:none" @change="loadSkills"><button class="outline" @click="$refs.skillFiles.click()"><ic n="FileUp"></ic>载入 Skill</button></template>
+                  <button class="main" :disabled="busy" @click="editProfile()"><ic n="Plus"></ic>{{isModel?'新增 API':'新增 Skill'}}</button></div>
+                  <small v-if="!isModel">支持批量载入 SKILL.md、TXT 或 JSON 指令文件。</small>
+                  <div class="profileLine" :inert="busy" v-for="p in isModel?models:skills" :key="p.id">
+                    <div class="row wrap"><b>{{p.name}}</b><span v-if="isDefault(p)" class="tag">默认</span><small v-else>{{p.shared?'用户可选':'仅管理员'}}</small></div>
+                    <p v-if="isModel">{{p.spec.protocol==='offline'?'离线复算':p.spec.model+' · '+p.spec.protocol+' · 输出 '+p.spec.limit+' / 上下文 '+p.spec.context}}</p>
+                    <p v-else class="clamp">{{scopeName(p.spec.scope)}} · {{p.spec.prompt}}</p>
+                    <div class="row wrap">
+                      <button class="outline mini" @click="isModel?modelId=p.id:skillId=p.id;testNote=''">{{p.id===(isModel?modelId:skillId)?'已选中':'选择'}}</button>
+                      <button v-if="isModel&&p.spec.protocol!=='offline'" class="mini" :disabled="testing" @click="connection(p.id)">测试</button>
+                      <button class="mini" v-if="!isDefault(p)" :disabled="busy" @click="toggleShare(p)">{{p.shared?'取消共享':'开放给用户'}}</button>
+                      <span class="grow"></span><button class="mini" :disabled="busy" @click="editProfile(p,true)">复制</button><button class="mini" :disabled="busy" @click="editProfile(p)">编辑</button>
+                      <button class="mini danger" :disabled="busy" @click="isDefault(p)?hint('请先将其他配置设为默认'): (pendingDelete=p,modal='删除配置')">删除</button>
+                    </div>
+                  </div>
+                </template>
+              </template></template>
+             </div>
+            </div>
+          </div>
+        </div>
         <div v-if="modal" class="modal" @click.self="modal=''">
           <section role="dialog" aria-modal="true" :aria-label="modal">
             <div class="between">
@@ -600,14 +581,11 @@
             </div>
             <template v-if="modal==='一次性密码链接'"><p>{{targetName}} · 30 分钟内有效，仅可使用一次。</p><input readonly ref="resetfield" :value="resetLink" @click="$event.target.select()"><button class="main" @click="copyReset">复制链接</button></template>
 <form v-if="modal==='创建普通用户'" @submit.prevent="resetFor()"><label>用户名<input required minlength="2" maxlength="44" v-model.trim="newUser"></label><button class="main">创建并生成激活链接</button></form>
-<template v-if="modal==='设置'">
-<div class="item"><b>{{me.name}}</b> · {{admin?'管理员':'普通用户'}}</div>
-<div v-if="admin" class="setlist">
-<button @click="section='模型库';go('审查配置')"><ic n="SlidersHorizontal"></ic>模型与连接<small class="short">{{ws.model}}</small></button>
-<button @click="section='Skill 库';go('审查配置')"><ic n="Workflow"></ic>审查 Skill<small class="short">{{ws.skill}}</small></button>
-<button @click="go('成员管理')"><ic n="Users"></ic>成员管理与密码重置</button>
-<button @click="section='启用记录';go('审查配置')"><ic n="ListChecks"></ic>启用记录</button></div>
-<div class="between spaced"><button class="outline" @click="modal='账号设置'">账号与安全</button><button @click="logout">退出登录</button></div></template>
+<template v-if="modal==='删除会话'"><p>删除「{{dialogSession.name}}」及其私人对话、未提交的报告和附件？此操作无法撤销。</p><p class="notice" v-if="dialogSession.sent">已提交的报告与关联审查材料仍会保留，管理员的复核记录不受影响。</p>
+<div class="btns"><button class="outline" @click="modal=''">取消</button><button class="dangerFill" :disabled="busy" @click="deleteSession">确认删除</button></div></template>
+<template v-if="modal==='删除配置'"><p>删除「{{pendingDelete.name}}」？历史报告和已开始的审查保留原配置快照。</p><div class="btns"><button class="outline" @click="modal=''">取消</button><button class="dangerFill" :disabled="busy" @click="deleteProfile">确认删除</button></div></template>
+<form v-if="modal==='载入 Skill'" @submit.prevent="importSkills"><small>仅载入指令和检查选项，不执行文件中的脚本。</small><div v-for="b in bulk" class="item"><label>Skill 名称<input v-model.trim="b.name" maxlength="64" required></label><details><summary>预览指令 · {{b.spec.prompt.length}} 字符</summary><p class="pre">{{b.spec.prompt}}</p></details></div><button class="main" :disabled="busy">确认载入 {{bulk.length}} 个 Skill</button></form>
+<template v-if="modal==='邀请用户'"><p>普通用户邀请码</p><code>{{lib.invite}}</code><div class="btns"><button @click="resetInvite">更换邀请码</button><button class="main" @click="copyInvite">复制邀请码</button></div></template>
 <template v-if="modal==='账号设置'"
               ><p>{{me.name}} · {{admin?'管理员':'普通用户'}}</p>
               <form @submit.prevent="change">
@@ -633,6 +611,7 @@
             >
             <template v-if="modal==='管理会话'"
               ><input v-model.trim="rename" maxlength="80" />
+              <button class="danger" @click="dialogSession=session;modal='删除会话'">删除会话</button>
               <div class="between">
                 <button @click="saveSession(!session.archived)">
                   {{session.archived?'恢复':'归档'}}</button
@@ -682,6 +661,8 @@
               @submit.prevent="saveProfile"
               v-if="modal==='模型配置'||modal==='Skill 配置'"
             >
+              <p class="notice" v-if="editingId&&editingDefault">编辑默认配置会保存新版本。启用成功后旧版本仍可保留或删除。</p>
+              <p v-else-if="editingId" class="notice">保存后需重新开放给普通用户，历史报告保持原样。</p>
               <label>配置名称<input required maxlength="64" v-model="edit.name" /></label>
               <template v-if="modal==='模型配置'"
                 ><label

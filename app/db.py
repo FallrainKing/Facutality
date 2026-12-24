@@ -113,7 +113,16 @@ def job(c, user, kind, config, rev, **kw):
     return j
 
 
-SKILL_KEYS = {"prompt", "format", "rng", "images", "deep", "scope"}
+SKILL_KEYS = {
+    "prompt",
+    "format",
+    "rng",
+    "images",
+    "deep",
+    "scope",
+    "disabled_tools",
+    "rounds",
+}
 
 
 def profile(c, course, kind, name, payload):
@@ -145,7 +154,7 @@ def migrate(c):
         model["limit"] = max(model["limit"], 8192)
         skill = {k: v for k, v in cfg.items() if k in SKILL_KEYS}
         skill.setdefault("scope", "all")
-        profile(c, course, "model", model.get("model") or "默认模型", model)
+        primary = profile(c, course, "model", model.get("model") or "默认模型", model)
         profile(
             c,
             course,
@@ -161,7 +170,15 @@ def migrate(c):
                 no_thinking=False,
             ),
         )
-        profile(c, course, "skill", "论文与数据综合审查", skill)
+        standard = profile(c, course, "skill", "论文与数据综合审查", skill)
+        if not cfg.get("model_id") and not cfg.get("skill_id"):
+            cfg.update(
+                model_id=primary, skill_id=standard, skill_name="论文与数据综合审查"
+            )
+            c.execute(
+                "UPDATE plans SET config=? WHERE course=? AND rev=?",
+                (dump(cfg), course, t["active"]),
+            )
         profile(
             c,
             course,
@@ -196,6 +213,8 @@ def init():
   CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY,job TEXT UNIQUE REFERENCES jobs(id),teacher TEXT REFERENCES users(id),report TEXT,ts INTEGER,opened INTEGER DEFAULT 0,state TEXT DEFAULT '待复核',feedback TEXT DEFAULT '');
   CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY REFERENCES jobs(id),submission TEXT REFERENCES submissions(id),question TEXT);
   CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY,course TEXT REFERENCES courses(id),kind TEXT,name TEXT,payload TEXT,ts INTEGER);
+  CREATE TABLE IF NOT EXISTS shared_profiles(id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE);
+  CREATE TABLE IF NOT EXISTS removed_sessions(id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
   CREATE TABLE IF NOT EXISTS agents(job TEXT PRIMARY KEY REFERENCES jobs(id),plan TEXT,checkpoint TEXT);
   CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY REFERENCES jobs(id),run TEXT REFERENCES jobs(id),question TEXT);
   CREATE INDEX IF NOT EXISTS dialog ON chats(run);
