@@ -1103,6 +1103,7 @@ const app = createApp({
           (r.returned || r.model || "离线"),
         "",
       ];
+      if (r.formal) lines.push("## " + (r.validated ? "正式报告" : "报告草稿"), "", r.formal, "", "## 脚本初筛线索", "");
       for (const f of r.findings)
         lines.push(
           "## " + f.id + " " + f.title,
@@ -1119,7 +1120,7 @@ const app = createApp({
         "",
         ...r.warnings,
         "",
-        "## 模型复核建议",
+        r.formal ? "## 汇总过程记录（请以正式报告为准）" : "## 模型复核建议",
         "",
         r.interpretation || "无模型解读",
       );

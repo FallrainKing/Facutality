@@ -248,6 +248,14 @@ async def run(job, cfg, a, report, idx):
         kind = row["kind"]
         label = kind + " · " + row["file"] + " " + row["title"]
         prompt = root + "\n" + label + "\n" + RULES[kind]
+        if kind in ("回查", "汇总"):
+            blanks = {f: [p["page"] for p in ps if p.get("blank")] for f, ps in idx.items()}
+            prompt += (
+                "\n以下位置经本地渲染确认为空白或仅页码，已排除，不能作为缺页或 OCR 失败："
+                + dump(blanks)[:800]
+                + "。摘录只要求列出的编号；其他已核读内容也要用于整体对照。"
+                "不报告字符数、回执数或覆盖比例，这些由系统按全文索引统计。"
+            )
         if kind == "汇总":
             prompt += (
                 "\n"

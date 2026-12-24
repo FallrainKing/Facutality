@@ -882,12 +882,13 @@
 </section>
 <section class="coverage" v-if="r.coverage">
 <div class="between"><h3>核读 {{r.coverage.read}} / {{r.coverage.total}} 页或数据块</h3><button class="outline mini" @click="$root.writeReport(r)">导出完整报告</button></div>
-<p v-if="r.coverage.windows" class="sm">全篇联读 {{r.coverage.windows}} 组 · 空白 {{r.coverage.blank}} · 待复核 {{r.coverage.pending}}</p>
+<p v-if="r.coverage.windows" class="sm">全篇联读 {{r.coverage.windows}} 组 · 空白 {{r.coverage.blank}} · 摘录待核 {{r.coverage.pending}}</p>
 <small>原文 {{r.coverage.verified.toLocaleString()}} / {{r.coverage.chars.toLocaleString()}} 字符 · {{r.coverage.calls}} 份核读与分析回执</small>
 <p class="sm">文献仅本地核对。图片检查图注、可读文字和位图特征，未做像素语义判读。</p>
-<details open class="item"><summary>综合结论</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
+<p class="sm muted" v-if="r.counts?.text_characters&&r.counts.text_characters!==r.coverage.chars">脚本初筛统计 {{r.counts.text_characters.toLocaleString()}} 字符。提取方式不同，核读进度按上方全文索引计算。</p>
+<details :open="!r.formal" class="item"><summary>{{r.formal?'汇总过程记录 · 结论见正式报告':'综合结论'}}</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
 <details class="item" v-if="r.coverage.blank||r.coverage.pending"><summary>空白和待复核位置</summary><p v-for="p in r.coverage.pages.filter(p=>!p.ok)">{{p.file}} · 第 {{p.page}} 页或块 · {{p.blank?'空白或仅页码，已排除':'未取得完整证据，需人工复核'}}</p></details>
-<h3>逐项记录</h3><p class="sm muted">各阶段记录保留初步推测。请优先查看回查与综合结论。</p>
+<h3>逐项记录</h3><p class="sm muted">各阶段记录含初步推测，请对照原文与最终报告。</p>
 <details class="item" v-for="g in r.coverage.groups.filter(x=>!['汇总','交叉'].includes(x.kind)).sort((a,b)=>Number(b.kind==='回查')-Number(a.kind==='回查'))">
 <summary>{{g.kind}} · {{g.done}} / {{g.total}} {{g.kind==='原文'?'原文定位':(['复算','核算','位图','文献'].includes(g.kind)?'本地检查':'模型核读')}}</summary>
 <article v-for="x in r.coverage.items.filter(x=>x.kind===g.kind)" class="record">
