@@ -109,7 +109,7 @@
             >
             <span class="sp"></span>
             <button class="outline mini" v-if="pdfs.length" @click="readerOn=!readerOn">{{reading?'收起原文':'阅读原文'}}</button>
-            <small class="desk short" v-if="work">{{dialog?selectedApi.model:run?.model||selectedApi.model}}</small>
+            <small class="desk short" v-if="work">{{lockedChoice ? modelTitle : (dialog?selectedApi.model:run?.model||selectedApi.model)}}</small>
             <select v-if="work&&runs.length>1" v-model="rid" aria-label="选择轮次" @change="resetRound">
               <option v-for="(r,i) in runs" :value="r.id">{{r.kind==='dialog'?'对话':'第 '+(i+(runs[0].kind==='dialog'?0:1))+' 轮'}}</option>
             </select>
@@ -167,14 +167,18 @@
                       {{plan.advice||'已根据材料类型整理检查步骤。'}}
                     </p>
                     <p v-else-if="run.state==='paused'&&run.note?.includes('anchor')">部分摘录未匹配。继续后将保留已核读记录，未核实的内容单列待复核。</p>
-                    <p v-else aria-live="polite">{{working&&run.traces?.length?run.traces.at(-1).stage:run.note}}</p>
+                    <p v-else aria-live="polite">{{fileText(working&&run.traces?.length?run.traces.at(-1).stage:run.note)}}</p>
                     <p v-if="run.traces?.some(x=>x.error==='truncated')" class="notice sm">模型输出触及上限。请检查运行记录，调高输出预算或关闭额外推理后重审。</p>
-                    <button v-if="run.traces?.length" class="mini outline" @click="tab=2;show=true">模型响应 {{usage(run.traces).good}} 次 · 查看运行记录</button>
+                    <div v-if="plan?.autonomous" class="native-receipt">
+  <b>{{executorName(run.mode)}} · {{run.skill}}</b>
+  <small>{{run.traces.filter(t=>t.access).length}} 个文件已读　{{run.traces.filter(t=>t.tool_id).length}} 次工具返回</small>
+  <small v-for="t in run.traces.filter(t=>t.access||t.tool_id).slice(-3)">{{fileText(t.stage)}}</small>
+</div><button v-if="run.traces?.length" class="mini outline" @click="tab=2;show=true">模型响应 {{usage(run.traces).good}} 次 · 查看运行记录</button>
                     <p v-if="report?.review_mode" class="sm muted">{{report.review_mode}} · {{report.returned||"无上游型号回执"}}</p>
                     <div v-if="run.progress?.length&&!report" class="coverage">
                       <div class="meter" v-for="g in run.progress"><b>{{g.kind}}</b><progress :max="g.total" :value="g.done"></progress><small>{{g.done}} / {{g.total}}</small></div>
                     </div>
-                    <p v-for="w in plan?.limits" v-if="!report" class="notice sm">{{w}}</p>
+                    <p v-for="w in plan?.limits" v-if="!report" class="notice sm">{{fileText(w)}}</p>
                     <details class="plan" v-if="plan?.steps" :open="!report">
                       <summary class="cap">
                         <ic n="ListChecks"></ic><span class="grow">审查计划</span
@@ -201,7 +205,7 @@
                     </div>
                     <template v-if="run.state==='clarify'">
                       <div class="notice sm" v-for="f in plan.evidence">
-                        {{f.where}}<br />{{f.observation}}
+                        {{fileText(f.where)}}<br />{{fileText(f.observation)}}
                       </div>
                       <div class="btns">
                         <button class="main" @click="action('answer',{basis:'equal'})">等权平均</button
@@ -221,13 +225,13 @@
                       ><button class="quiet" @click="cancelRun">取消本轮</button>
                     </div>
                     <template v-if="report">
-                      <div class="btns"><button class="main" @click="show=true;tab=0" v-if="reading">查看报告</button><button class="outline" @click="reuse">用当前配置重审</button><button class="outline" v-if="report.packages?.length&&report.coverage&&!run.submission" @click="action('rebuild')" :disabled="busy">复用核读记录重新汇总</button></div>
+                      <div class="btns"><button class="main" @click="show=true;tab=0" v-if="reading">查看报告</button><button class="outline" @click="reuse">用当前配置重审</button></div>
                       <p class="spaced" v-if="report.basis">{{report.basis}}</p>
                       <details v-if="report.interpretation" class="spaced">
                         <summary>模型复核建议</summary>
                         <review-text :text="report.interpretation" :report="report"></review-text>
                       </details>
-                      <p v-if="previous" class="notice sm">
+                      <p v-if="previous&&!report.autonomous" class="notice sm">
                         上一轮 {{previous.findings.length}} 项线索，本轮 {{report.findings.length}}
                         项。{{delta}}
                       </p>
@@ -305,18 +309,18 @@
                     <span class="grow"></span>
                     <button v-if="files.length&&fullAvailable" class="modeSwitch" @click="quick=!quick;uploadKey=''">{{quick?'快速':'全文'}}<ic n="Chevrons"></ic></button>
                     <button class="pickTrigger" aria-label="选择 Skill" :title="skillTitle" :disabled="!ended" @click="togglePicker('skill')"><ic n="Workflow"></ic><span>{{selectedSkills.length>1?'Skill × '+selectedSkills.length:skillTitle}}</span><ic n="Chevrons"></ic></button>
-                    <button class="pickTrigger" aria-label="切换 API" :title="modelTitle+' · '+selectedApi.model" :disabled="!ended" @click="togglePicker('model')"><ic n="Orbit"></ic><span>{{modelTitle}}</span><ic n="Chevrons"></ic></button>
+                    <button class="pickTrigger" aria-label="切换 API" :title="executorName(selectedApi.mode)+' · '+modelTitle+' · '+selectedApi.model" :disabled="!ended" @click="togglePicker('model')"><ic n="Orbit"></ic><span>{{modelTitle}}</span><ic n="Chevrons"></ic></button>
                     <button class="main sendRound" :title="sendLabel" :aria-label="sendLabel" :disabled="busy||!canSend" @click="send"><ic n="ArrowUp"></ic></button>
                   </div>
                   <div v-if="picker" class="pickMenu">
                     <template v-if="picker==='file'"><strong>引用文件</strong>
-                    <button v-for="f in files.length?files:run.files" @click="draft+='@'+(f.alias||f.name)+' ';picker='';$refs.feed.parentNode.querySelector('textarea').focus()">{{f.name}}</button></template>
+                    <button v-for="f in files.length?files:run.files" @click="draft+='@'+(f.name||f.alias)+' ';picker='';$refs.feed.parentNode.querySelector('textarea').focus()">{{f.name}}</button></template>
                     <template v-else>
                     <div class="between"><strong>{{picker==='model'?'选择 API':'选择 Skill'}}</strong><small>{{picker==='skill'?'同范围可多选':'仅当前对话'}}</small></div>
                     <input type="search" ref="pickSearch" v-model="pickerQuery" :placeholder="picker==='model'?'搜索模型或配置名':'搜索 Skill'">
                     <div class="pickList">
                       <button v-for="opt in picks" :key="opt.id" @click="selectChoice(opt)" :class="{picked:picker==='model'?opt.id===(apiPick||baseChoice.model_id): (skillPicks.length?skillPicks:baseChoice.skill_ids||[]).includes(opt.id)}">
-                      <ic :n="picker==='model'?'Orbit':'Workflow'"></ic><span class="grow">{{opt.name}}<small>{{picker==='model'?opt.model+' · '+opt.id.slice(0,8):scopeName(opt.scope)}}</small></span><ic n="CircleCheck"></ic></button>
+                      <ic :n="picker==='model'?'Orbit':'Workflow'"></ic><span class="grow">{{opt.name}}<small>{{picker==='model'?executorName(opt.mode)+' · '+opt.model+' · '+opt.id.slice(0,8):scopeName(opt.scope)}}</small></span><ic n="CircleCheck"></ic></button>
                       <small v-if="!picks.length">暂无匹配配置</small>
                     </div>
                     <div class="row"><button v-if="admin" @click="openPrefs(picker==='model'?'模型与 API':'Skill 库')"><ic n="Settings"></ic>管理</button><span class="grow"></span><button @click="clearChoice()">重置</button><button class="outline" @click="picker=''">完成</button></div>
@@ -340,19 +344,19 @@
               <div class="scroll" :key="rid+tab">
                 <template v-if="!tab"
                   ><audit-report v-if="report" :r="report"></audit-report>
-                  <p class="muted" v-else>{{state(run.state)}} · {{run.note}}</p></template
+                  <p class="muted" v-else>{{state(run.state)}} · {{fileText(run.note)}}</p></template
                 >
                 <template v-if="tab===1"
                   ><div v-for="f in run.files" class="item">
                     <h3>{{f.name}}</h3>
-                    <p>{{f.alias}}</p>
+                    <a class="artLink" :href="'/v1/papers/'+run.id+'/'+f.alias" :download="f.name">下载原件</a>
                     <small class="mono">SHA-256　{{f.sha256}}</small>
                   </div></template
                 >
                 <template v-if="tab===2"
                   ><div class="item">
                     {{run.skill}} · V{{run.rev}}
-                    <p>{{run.model}} · 配置 {{run.model_id?.slice(0,8)}}</p>
+                    <p>{{run.display}} · {{executorName(run.mode)}} · {{run.model}} · 配置 {{run.model_id?.slice(0,8)}}</p>
                     <div class="receiptBox" v-for="v in [usage(run.traces)]">
                       <b>收到 {{v.good}} 次模型响应 · {{v.failed}} 次接口失败</b>
                       <p v-if="v.invalid">其中 {{v.invalid}} 次内容校验未通过，已计入响应数。</p>
@@ -365,10 +369,12 @@
                     </div>
                     <details open v-if="run.traces?.some(e=>e.rc!=null)"><summary>沙箱工具</summary><p v-for="e in run.traces.filter(x=>x.rc!=null)">{{e.stage.replace(' · 退出','')}} · 退出码 {{e.rc}} · {{e.ms}} ms</p></details>
                   </div>
-                  <call-log :rows="run.traces"></call-log><h3 class="spaced">阶段记录</h3>
+                  <details open v-if="plan?.autonomous" class="native-receipt"><summary>Runner 活动 · {{run.traces.filter(t=>t.tool_id).length}} 次工具返回</summary>
+<div v-for="t in run.traces.filter(t=>t.access||t.tool_id).slice(-12)" class="between"><small>{{fileText(t.stage)}}</small><small>{{time(t.ts)}}</small></div></details>
+<call-log :rows="run.traces"></call-log><h3 class="spaced">阶段记录</h3>
                   <div class="item" v-for="e in run.events">
                     <small>{{time(e.ts)}}</small>
-                    <div>{{e.note}}</div>
+                    <div>{{fileText(e.note)}}</div>
                   </div></template
                 >
               </div>
@@ -440,7 +446,7 @@
                     ><span>{{opened.name}} · {{opened.state}}</span
                     ><button :disabled="busy" @click="downloadPDF"><ic n="Download"></ic>下载 PDF</button>
                   </div>
-                  <div class="row wrap"><a class="outline mini" v-for="f in opened.files" :href="'/v1/papers/'+opened.job+'/'+f.alias+'?submission='+opened.id" download>{{f.alias}}</a><small v-if="!pdfs.length">本次没有共享 PDF 原文</small></div>
+                  <div class="row wrap"><a class="outline mini" v-for="f in opened.files" :href="'/v1/papers/'+opened.job+'/'+f.alias+'?submission='+opened.id" :download="f.name||f.alias">{{f.name||f.alias}}</a><small v-if="!pdfs.length">本次没有共享 PDF 原文</small></div>
                   <div class="review">
                     <div><audit-report :r="opened.report"></audit-report></div>
                     <div class="spaced">
@@ -548,7 +554,7 @@
               <template v-if="['模型与 API','Skill 库','启用记录'].includes(prefs)">
                 <h2>工作区默认配置 <small>V{{lib.active}}</small></h2>
                 <div class="settingsBox">
-                  <div class="two"><label>API<select v-model="modelId" @change="testNote=''"><option v-for="p in models" :value="p.id">{{p.name}} · {{p.id.slice(0,8)}}</option></select></label>
+                  <div class="two"><label>API<select v-model="modelId" @change="testNote=''"><option v-for="p in models" :value="p.id">{{p.name}} · {{executorName(p.spec.protocol)}} · {{p.id.slice(0,8)}}</option></select></label>
                   <label>Skill<select v-model="skillId" @change="testNote=''"><option v-for="p in skills" :value="p.id">{{p.name}}</option></select></label></div>
                   <div class="row wrap spaced">
                     <button class="outline" :disabled="busy||testing||models.find(x=>x.id===modelId)?.spec.protocol==='offline'" @click="connection()">测试连接</button>
@@ -578,7 +584,7 @@
                       <input v-if="!isModel" type="checkbox" v-model="exportIds" :value="p.id" :aria-label="'打包 '+p.name">
                       <b>{{p.name}}</b><small class="mono">{{p.id.slice(0,8)}}</small><small v-if="p.attachments">{{p.attachments}} 个附件</small>
                       <span v-if="isDefault(p)" class="tag">默认</span><small v-else>{{p.shared?'用户可选':'仅管理员'}}</small></div>
-                    <p v-if="isModel">{{p.spec.protocol==='offline'?'离线复算':p.spec.model+' · '+p.spec.protocol+' · 输出 '+p.spec.limit+' / 上下文 '+p.spec.context}}</p>
+                    <p v-if="isModel">{{p.spec.protocol==='offline'?'离线复算':p.spec.model+' · '+p.spec.protocol+' · '+executorName(p.spec.protocol)+' · 输出 '+p.spec.limit+' / 上下文 '+p.spec.context}}</p>
                     <p v-else class="clamp">{{scopeName(p.spec.scope)}} · {{p.spec.prompt}}</p>
                     <div class="receiptBox" v-if="isModel&&p.spec.protocol!=='offline'">
                       <b>{{p.usage?.find(x=>x.kind==='audit')?.calls||0}} 次审查响应</b> · {{p.usage?.find(x=>x.kind==='probe')?.calls||0}} 次连接测试
@@ -586,9 +592,9 @@
                       <small>按保留的上游回执统计，不含已删除任务。费用以服务商账单为准。</small>
                     </div>
                     <div class="receiptBox" v-if="!isModel&&p.runtime">
-                      <div class="between"><b>{{p.runtime.enabled?'沙箱脚本已启用':'沙箱脚本未启用'}}</b><button v-if="p.runtime.tools.some(x=>['audit','check'].includes(x))" class="outline mini" :disabled="testing" @click="doctor(p)">{{p.runtime.enabled?'停用脚本':'自检并启用脚本'}}</button></div>
-                      <small v-if="!p.runtime.enabled">仅启用已审阅的代码。脚本离线执行，关联规程和结果会交给所选模型。</small>
-                      <p>工具 · {{p.runtime.tools.join(' / ')||'无兼容入口'}}</p>
+                      <div class="between"><b>{{p.runtime.enabled?'Runner 附件已启用':'Runner 附件未启用'}}</b><button v-if="p.attachments" class="outline mini" :disabled="testing" @click="doctor(p)">{{p.runtime.enabled?'停用附件':'检查并启用附件'}}</button></div>
+                      <small v-if="!p.runtime.enabled">仅启用可信附件。Runner 可在隔离目录执行代码，工具结果会交给所选模型。</small>
+                      <p>工具由 Runner 按 SKILL.md 调用</p>
                       <details><summary>{{p.runtime.refs.length}} 份参考资料 · 查看包文件</summary><p v-for="f in p.runtime.paths">{{f}}</p></details>
                       <p v-if="doctorLog[p.id]" class="pre">{{doctorLog[p.id]}}</p>
                     </div>
@@ -715,8 +721,8 @@
               <template v-if="modal==='模型配置'"
                 ><label
                   >接口协议<select v-model="spec.protocol" @change="protocol">
-                    <option value="chat">OpenAI · Chat Completions</option>
-                    <option value="responses">OpenAI · Responses</option><option value="messages">Anthropic · Messages</option>
+                    <option value="chat">OpenAI · Chat Completions → Codex</option>
+                    <option value="responses">OpenAI · Responses → Codex</option><option value="messages">Anthropic · Messages → Claude Code</option>
                     <option value="offline">离线复算</option>
                   </select></label
                 >
@@ -768,15 +774,8 @@
                     /></label>
                   </div>
                   <small :class="{warnText:spec.limit>=spec.context}">{{spec.limit>=spec.context?'输出上限必须低于上下文。':'按服务商实际能力填写。可用输入空间约 '+(spec.context-spec.limit).toLocaleString()+' tokens，实际请求另预留模板开销。'}}</small>
-                  <h3>审查执行</h3>
-                  <div class="two">
-                    <label>分项输出上限<input type="number" min="128" max="32000000" required v-model.number="spec.unit_limit" @input="autoBudget=false"></label>
-                    <label>规程与工具输出上限<input type="number" min="128" max="32000000" required v-model.number="spec.tool_limit" @input="autoBudget=false"></label>
-                    <label>全文并发数<input type="number" min="1" max="8" required v-model.number="spec.parallel"></label>
-                    <label>分块字节数<input type="number" min="4096" max="128000" required v-model.number="spec.chunk_bytes"></label>
+                  <h3>Runner 会话</h3><small>每轮按配置的最大输出请求。实际用量以服务商回执为准。</small>
                     <label>温度 · 可选<input type="number" min="0" max="1" step="0.01" placeholder="服务商默认" v-model.number="spec.temperature"></label>
-                  </div>
-                  <small>单项最多 {{Math.min(spec.unit_limit,spec.limit).toLocaleString()}}，工具最多 {{Math.min(spec.tool_limit,spec.limit).toLocaleString()}} tokens，汇总使用最大输出。上下文不足时自动缩小请求预算。</small>
                   <label>超时秒数<input type="number" required v-model.number="spec.timeout" min="10" max="1800"></label><label v-if="spec.protocol==='chat'"
                     >输出参数<select v-model="spec.token_field">
                       <option>max_tokens</option>
@@ -793,14 +792,12 @@
               >
               <template v-else
                 ><label
-                  >报告范围<select v-model="spec.scope">
+                  >离线复算范围<select v-model="spec.scope">
                     <option v-for="k in ['all','average','statistic']" :value="k">
                       {{scopeName(k)}}
                     </option>
                   </select></label
                 >
-                <label>最多取证轮次<input type="number" min="1" max="12" v-model.number="spec.rounds" required></label>
-<details><summary>智能体工具权限</summary><label v-for="(t,i) in tools"><input type="checkbox" :checked="!spec.disabled_tools.includes(t)" @change="spec.disabled_tools=$event.target.checked?spec.disabled_tools.filter(x=>x!==t):[...spec.disabled_tools,t]">{{toolNames[i]}}</label></details>
                 <label
                   >审查指令<textarea
                     rows="5"
@@ -816,10 +813,10 @@
                     type="checkbox"
                     v-model="spec.rng"
                     @change="!spec.rng&&(spec.deep=false)"
-                  />随机模板检查</label
+                  />离线随机模板检查</label
                 ><label
-                  ><input type="checkbox" :disabled="!spec.rng" v-model="spec.deep" />深度图形检查</label
-                ><label><input type="checkbox" v-model="spec.images" />局部图像检查</label></template
+                  ><input type="checkbox" :disabled="!spec.rng" v-model="spec.deep" />离线深度图形检查</label
+                ><label><input type="checkbox" v-model="spec.images" />离线局部图像检查</label></template
               >
               <div class="btns"><button class="outline" :disabled="busy" @click="createAndUse=false">保存配置</button><button class="main" :disabled="busy" @click="createAndUse=true">保存并启用</button></div>
             </form>
@@ -839,14 +836,14 @@
 <button aria-label="搜索原文" @click="panel=panel==='search'?'':'search'"><ic n="Search"></ic></button>
 <button v-if="autoNotes.length" class="guide-button" :class="{selected:panel==='guide'}" @click="panel=panel==='guide'?'':'guide'">自动批注 {{autoNotes.length}}</button>
 <button aria-label="查看批注" @click="panel=panel==='notes'?'':'notes';selection=null;reload()">批注 {{notes.length||''}}</button>
-<a :href="source" download title="下载原文"><ic n="Download"></ic></a>
+<a :href="source" :download="active?.name||alias" title="下载原文"><ic n="Download"></ic></a>
 </div>
 <div class="reader-tools" v-if="panel">
 <button class="closepane" @click="panel='';selection=null" aria-label="收起"><ic n="X"></ic></button>
 <div v-if="panel==='search'" class="row"><input v-model="search" class="grow" placeholder="查找论文中的文字" @keydown.enter="find"><button @click="find">{{searching?'搜索中':'查找'}}</button><template v-if="matches.length"><button @click="move(-1)">‹</button>{{cursor+1}}/{{matches.length}}<button @click="move(1)">›</button></template></div>
 <div v-if="panel==='guide'" class="guide-list">
 <div class="between"><strong>自动批注</strong><button @click="visibleNotes=!visibleNotes">{{visibleNotes?'隐藏标记':'显示标记'}}</button></div>
-<button v-for="n in autoNotes" :key="n.id" @click="follow(n)"><b>{{n.page}} 页 · {{n.rects.length?'区域':'页码'}}</b><span>{{n.title}}</span></button>
+<button v-for="n in autoNotes" :key="n.id" @click="follow(n)"><b>{{n.page}} 页 · {{n.rects.length?'区域':'页码'}}</b><span>{{$root.fileText(n.title)}}</span></button>
 </div>
 <template v-if="panel==='notes'||panel==='selection'">
 <div class="row" v-if="selection"><span class="grow short">{{selection.quote}}</span><button class="outline" @click="quote">引用提问</button></div>
@@ -864,39 +861,60 @@
 <div class="paper-scroll" ref="root"><div ref="pages"></div></div>
 </section></template>
 <template id="log-template"><div class="call-log">
-<div v-for="e in rows" class="split"><small>{{$root.time(e.ts)}}</small><b>{{e.stage}}</b>
+<div v-for="e in rows" class="split"><small>{{$root.time(e.ts)}}</small><b>{{$root.fileText(e.stage)}}</b>
+<p v-if="e.executor">{{$root.executorName(e.executor)}} {{e.cli_version||''}} · {{e.cached?'复用回执':e.cli_completed?'执行完成':e.error?'执行失败':'请求发起'}}</p>
 <p v-if="e.requested">请求 {{e.requested}} · {{e.protocol}} · {{e.chars}} 字符 · 上限 {{e.budget}}</p>
+<p v-if="e.tool_id">工具返回 {{e.tool_chars}} 字符<span v-if="e.tool_exit!=null"> · 退出码 {{e.tool_exit}}</span></p>
 <p v-if="e.reply_chars">响应 {{e.returned||'未提供模型标识'}} · {{e.ms}} ms · {{e.reply_chars}} 字符</p>
 <p v-if="e.input_tokens!=null||e.output_tokens!=null">输入 {{e.input_tokens??'—'}} / 输出 {{e.output_tokens??'—'}} tokens</p>
 <p v-if="e.http">HTTP {{e.http}} · 上游 ID {{e.request_id||e.response_id||'未提供'}}</p>
 <p v-if="e.cache_read_input_tokens">缓存读取 {{e.cache_read_input_tokens.toLocaleString()}} tokens</p>
 <p v-if="e.identity" class="warnText">{{e.identity}}</p>
 <p v-if="e.rc!=null">退出码 {{e.rc}} · {{e.artifacts}} 个文件 · {{e.ms}} ms</p>
-<details v-if="e.call_id||e.args||e.digest"><summary>执行详情</summary><p class="mono" v-if="e.call_id">调用 {{e.call_id}}</p><p class="mono">{{e.prompt_hash||e.output_hash||e.digest||e.args?.join(' ')}}</p></details>
+<details v-if="e.call_id||e.args||e.digest"><summary>执行详情</summary><p class="mono" v-if="e.call_id">调用 {{e.call_id}}</p><p class="mono">{{e.prompt_hash||e.output_hash||e.digest||$root.fileText(e.args?.join(' '))}}</p></details>
 <p v-if="e.pages!=null">{{e.pages}} 页或表 · {{e.chars}} 字符</p>
-<p v-if="e.hits!=null">{{e.hits}} 条结果</p><p v-if="e.locations">{{e.locations.join(' · ')}}</p><p v-if="e.error">{{e.error==='truncated'?'输出触及上限':e.error}} · {{e.ms}} ms</p>
+<p v-if="e.hits!=null">{{e.hits}} 条结果</p><p v-if="e.locations">{{$root.fileText(e.locations.join(' · '))}}</p><p v-if="e.error">{{e.error==='truncated'?'输出触及上限':e.error}} · {{e.ms}} ms</p>
 <details v-if="e.counts"><summary>检查计数</summary><p v-for="(v,k) in e.counts">{{k}}　{{v}}</p></details>
 </div></div></template>
 
     <template id="report">
       <div>
         <div class="banner">
-          <strong><span class="big">{{r.findings.length}}</span>{{r.coverage?" 条脚本线索":" 项待复核"}}</strong
+          <strong v-if="r.autonomous">{{r.skill}} · 执行报告</strong><strong v-else-if="r.formal"><span class="big">{{$root.concernCount(r)}}</span> 项{{r.validated?'报告问题':'草稿问题'}}</strong>
+          <strong v-else><span class="big">{{r.findings.length}}</span> 条初筛线索</strong
           ><small>{{r.partial?'部分完成':'本轮结束'}} {{r.revision?' · V'+r.revision:''}}</small>
         </div>
+        <p class="sm muted" v-if="r.formal&&!r.autonomous">脚本初筛 {{r.findings.length}} 条线索<template v-if="r.rules?.length"> · 完整核验 {{r.rules.filter(x=>x.state==='已核验').length}} 项 · 部分核验 {{r.rules.filter(x=>x.state==='部分核验').length}} 项</template></p>
         <small>{{r.review_mode||'历史报告'}} · {{r.requested||r.model}}<template v-if="r.returned"> · 响应 {{r.returned}}</template></small>
+<p class="sm" v-for="rec in r.execution">{{$root.executorName(rec.engine)}} {{rec.version}} · {{rec.calls}} 次执行器回执</p>
 <div v-if="$root.modal!=='确认提交'" class="row wrap report-actions">
 <button class="quiet mini" @click="$root.writeReport(r)">导出 Markdown</button>
 <button class="quiet mini" @click="$root.download(r)">导出 JSON</button>
 </div>
-<details v-if="r.formal" class="formal" open><summary>{{r.validated?'正式报告':'报告草稿 · 未通过校验'}}</summary><review-text :text="r.formal" :report="r"></review-text></details>
+<details v-if="r.formal" class="formal" open><summary>{{r.autonomous?'Runner 交付内容':r.validated?'正式报告':'报告草稿 · 未通过校验'}}</summary><review-text :text="r.formal" :report="r"></review-text></details>
 <details v-if="r.reader" class="receiptBox"><summary>原生材料解析 · {{r.reader.files.length}} 份文件</summary>
-<p v-for="f in r.reader.files">{{f.file}} · {{f.parts}} 页或块 · {{f.fallback?'原生补充读取':'已建立全文索引'}}</p>
-<p v-for="f in r.reader.missing">{{f}} · 无正文，需人工核对</p></details>
+<p v-for="f in r.reader.files">{{$root.fileText(f.file)}} · {{f.parts}} 页或块 · {{f.fallback?'原生补充读取':'已建立全文索引'}}</p>
+<p v-for="f in r.reader.missing">{{$root.fileText(f)}} · 无正文，需人工核对</p></details>
 <section class="receiptBox" v-if="r.packages?.length">
-<div v-for="p in r.packages"><b>{{p.name}}</b> · {{p.version.slice(0,10)}}<p>{{p.executed?'已执行 '+p.tool+'.py':'未执行脚本'}} · 已读参考资料 {{p.refs.length}} 份</p><details v-if="p.prediction"><summary>初读预测与规程</summary><p v-for="f in p.refs">{{f}}</p><review-text :text="p.prediction"></review-text></details></div>
-<div v-if="r.rules?.length"><p>规则登记 {{r.rules.length}} 项</p><div class="row wrap"><span class="tag" v-for="s in ['已核验','部分核验','未执行','不适用']">{{s}} {{r.rules.filter(x=>x.state===s).length}}</span></div>
-<details class="rulebook"><summary>逐项依据</summary><article class="record" v-for="x in r.rules"><b>{{x.id}} · {{x.title}} · {{x.state}}</b><p>{{x.reason}}</p><small>{{x.link}}</small></article></details></div>
+<div v-for="p in r.packages"><b>{{p.name}}</b> · {{p.version.slice(0,10)}}<details v-if="r.autonomous"><summary>已读取 {{p.refs.length}} 个包文件 · 共 {{p.files}} 个</summary><p v-for="path in p.refs">{{path}}</p></details><p v-else>{{p.executed?'已执行 '+p.tool+'.py':'未执行脚本'}} · 已读参考资料 {{p.refs.length}} 份</p><details v-if="p.prediction"><summary>初读预测与规程</summary><p v-for="f in p.refs">{{$root.fileText(f)}}</p><review-text :text="p.prediction"></review-text></details></div>
+<div v-if="r.rules?.length"><p>{{r.rule_execution? "逐项审查":"历史规则登记"}} {{r.rules.length}} 项<small v-if="r.rule_execution"> · {{r.rule_execution.actions}} 条动作与原文引证</small></p><div class="row wrap"><span class="tag" v-for="s in ['已核验','部分核验','未执行','不适用']">{{s}} {{r.rules.filter(x=>x.state===s).length}}</span></div>
+<details class="rulebook"><summary>逐项依据</summary>
+<div class="ruleFilters"><input v-model="ruleQuery" type="search" aria-label="查找审查规则" placeholder="搜索编号、对象或缺口">
+<select aria-label="按核验状态筛选" v-model="ruleFilter"><option value="">全部状态</option><option v-for="s in ['已核验','部分核验','未执行','不适用']">{{s}}</option></select></div>
+<p class="sm muted">符合条件 {{filteredRules.length}} / {{r.rules.length}} 项</p>
+<details class="record" v-for="x in filteredRules" :key="x.id">
+<summary><b>{{x.id}} · {{$root.fileText(x.title)}}</b><small>{{x.state}}</small></summary><p v-if="x.plan">{{x.plan.origin}}计划 · {{$root.fileText(x.plan.steps)}}</p>
+<p v-if="x.scope">对象 · {{$root.fileText(x.scope)}}</p>
+<p>{{$root.fileText(x.reason)}}</p>
+<div v-for="a in x.actions" class="ruleEvidence"><b>{{a.key}} · {{$root.fileText(a.action)}}</b><p>{{$root.fileText(a.result)}}</p>
+<small>「{{a.quote}}」</small><button v-if="$root.modal!=='确认提交'&&$root.pdfs.some(f=>f.alias===a.file)" class="mini outline" @click="$root.point({file:a.file,page:a.pages[0],rects:[]})">{{$root.fileText(a.file)}} · 第 {{a.pages[0]}} 页</button></div>
+<p v-for="c in x.calculations">本地复算 · {{c.op}} ({{c.values.join(', ')}}) = {{c.result}}</p>
+<p v-if="x.gap" class="warnText">缺口 · {{$root.fileText(x.gap)}}</p>
+<p v-if="x.followup">补查 · {{$root.fileText(x.followup)}}</p>
+<p v-if="x.confirmation">完成复核 · {{$root.fileText(x.confirmation)}}</p>
+<small>{{$root.fileText(x.link)}}</small>
+<small v-if="x.calls?.length">执行回执 · {{x.calls.map(c=>c.call_id).filter(Boolean).join(' / ')}}</small>
+</details></details></div>
 <a class="artLink" v-if="$root.run?.result===r&&$root.run?.artifacts?.length" :href="'/v1/runs/'+$root.run.id+'/artifacts'" download>下载审查产物 ZIP · {{$root.run.artifacts.length}} 个文件</a>
 </section>
 <section class="coverage" v-if="r.coverage">
@@ -906,31 +924,31 @@
 <p class="sm">文献仅本地核对。图片检查图注、可读文字和位图特征，未做像素语义判读。</p>
 <p class="sm muted" v-if="r.counts?.text_characters&&r.counts.text_characters!==r.coverage.chars">脚本初筛统计 {{r.counts.text_characters.toLocaleString()}} 字符。提取方式不同，核读进度按上方全文索引计算。</p>
 <details :open="!r.formal" class="item"><summary>{{r.formal?'汇总过程记录 · 结论见正式报告':'综合结论'}}</summary><review-text :text="r.interpretation" :report="r"></review-text></details>
-<details class="item" v-if="r.coverage.blank||r.coverage.pending"><summary>空白和待复核位置</summary><p v-for="p in r.coverage.pages.filter(p=>!p.ok)">{{p.file}} · 第 {{p.page}} 页或块 · {{p.blank?'空白或仅页码，已排除':'未取得完整证据，需人工复核'}}</p></details>
+<details class="item" v-if="r.coverage.blank||r.coverage.pending"><summary>空白和待复核位置</summary><p v-for="p in r.coverage.pages.filter(p=>!p.ok)">{{$root.fileText(p.file)}} · 第 {{p.page}} 页或块 · {{p.blank?'空白或仅页码，已排除':'未取得完整证据，需人工复核'}}</p></details>
 <h3>逐项记录</h3><p class="sm muted">各阶段记录含初步推测，请对照原文与最终报告。</p>
 <details class="item" v-for="g in r.coverage.groups.filter(x=>!['汇总','交叉'].includes(x.kind)).sort((a,b)=>Number(b.kind==='回查')-Number(a.kind==='回查'))">
 <summary>{{g.kind}} · {{g.done}} / {{g.total}} {{g.kind==='原文'?'原文定位':(['复算','核算','位图','文献'].includes(g.kind)?'本地检查':'模型核读')}}</summary>
 <article v-for="x in r.coverage.items.filter(x=>x.kind===g.kind)" class="record">
-<b>{{x.title}}</b>
-<div class="row wrap"><small>{{x.file}}</small><button class="mini outline" v-for="n in x.pages" v-if="$root.modal!=='确认提交'&&$root.pdfs.some(f=>f.alias===x.file)" @click="$root.point({file:x.file,page:n,rects:[]})">第 {{n}} 页</button><small v-else>页/块 {{x.pages.join('、')}}</small></div>
+<b>{{$root.fileText(x.title)}}</b>
+<div class="row wrap"><small>{{$root.fileText(x.file)}}</small><button class="mini outline" v-for="n in x.pages" v-if="$root.modal!=='确认提交'&&$root.pdfs.some(f=>f.alias===x.file)" @click="$root.point({file:x.file,page:n,rects:[]})">第 {{n}} 页</button><small v-else>页/块 {{x.pages.join('、')}}</small></div>
 <review-text :text="x.answer"></review-text>
 </article></details>
 <h3>脚本原始线索</h3></section>
 <div class="evidence-head" v-if="r.sources_read?.length">
 <small>模型取证范围 · 仅核对所列页的片段</small>
 <div class="row wrap"><template v-for="a in r.sources_read">
-<button v-if="$root.modal!=='确认提交'&&$root.pdfs.some(x=>x.alias===a.file)" class="outline mini" @click="$root.point(a)">{{a.file}} · {{a.page}} 页</button>
-<small v-else>{{a.file}} · {{a.page}}</small></template>
+<button v-if="$root.modal!=='确认提交'&&$root.pdfs.some(x=>x.alias===a.file)" class="outline mini" @click="$root.point(a)">{{$root.fileText(a.file)}} · {{a.page}} 页</button>
+<small v-else>{{$root.fileText(a.file)}} · {{a.page}}</small></template>
 </div></div>
 <p class="notice" v-if="r.basis">{{r.basis}}</p>
-        <p v-if="!r.findings.length">{{r.formal?'脚本初筛未检出线索，综合判断见正式报告。':'当前检查未检出差异，仍需核对材料覆盖范围。'}}</p>
+        <p v-if="!r.findings.length&&!r.autonomous">{{r.formal?'脚本初筛未检出线索，综合判断见正式报告。':'当前检查未检出差异，仍需核对材料覆盖范围。'}}</p>
         <article class="finding" v-for="f in r.findings">
           <div class="between">
             <small class="mono">{{f.id}}</small
             ><span class="tag" :class="{amber:f.level==='可复算差异'}">{{f.level}}</span>
           </div>
           <h3>{{f.title}}</h3>
-          <p>{{f.where}}</p>
+          <p>{{$root.fileText(f.where)}}</p>
 <div class="row wrap" v-if="$root.modal!=='确认提交'&&$root.pdfs.length&&f.anchors?.length">
 <button v-for="(a,i) in $root.guide.findings.get(f.id)" :data-ref="a.id" class="outline mini" @click="$root.point(a)">定位{{f.anchors.length>1?' '+(i+1):''}} · 第 {{a.page}} 页</button>
 <button class="main mini" v-if="f.metrics&&$root.guide.findings.get(f.id)?.length===2&&f.anchors.length===2&&f.anchors.every(a=>a.rects.length)" @click="$root.point(f,true)">对比图片</button></div>
@@ -945,18 +963,18 @@
             </div>
           </div>
           <strong v-if="f.weighted!=null">加权复算　{{f.weighted}}</strong>
-          <p>{{f.observation}}</p>
+          <p>{{$root.fileText(f.observation)}}</p>
           <details>
             <summary>复核方法</summary>
-            <p>{{f.followup}}</p>
+            <p>{{$root.fileText(f.followup)}}</p>
           </details>
         </article>
         <details class="item" :open="r.partial">
           <summary>检查范围与缺口</summary>
-          <p>{{r.scope}} · {{r.focus}} {{r.files.join('、')}}</p>
-          <p v-for="w in r.warnings">{{w}}</p>
-          <p v-for="f in r.failed">{{f}}</p>
-          <small>{{r.engine}} {{r.version}} · {{r.commit.slice(0,8)}}</small>
+          <p>{{r.scope}} · {{r.focus}} {{$root.fileText(r.files.join('、'))}}</p>
+          <p v-for="w in r.warnings">{{$root.fileText(w)}}</p>
+          <p v-for="f in r.failed">{{$root.fileText(f)}}</p>
+          <small>{{r.engine}} {{r.version}} · {{r.commit?.slice(0,8)}}</small>
         </details>
         <details class="item review-body" v-if="r.interpretation&&!r.coverage" :open="r.review_mode==='原文取证'">
           <summary>模型建议 · {{r.model}}</summary>

@@ -306,12 +306,13 @@ def native(path):
 
 def main():
     out = {}
-    for path in sorted(Path("/input").iterdir()):
+    workspace = Path("/work/input").is_dir()
+    for path in sorted(Path("/work/input" if workspace else "/input").iterdir()):
         try:
             out[path.name] = native(path)
         except Exception:
             out[path.name] = []
-    Path("/output/pages.json").write_text(json.dumps(out, ensure_ascii=False))
+    Path("/tmp/pages.json" if workspace else "/output/pages.json").write_text(json.dumps(out, ensure_ascii=False))
 
 
 if __name__ == "__main__":

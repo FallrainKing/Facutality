@@ -2059,3 +2059,21 @@ details,
 .receiptBox .tag { white-space: nowrap; background:#fff; border:1px solid #dee3ea }
 .warnText { color: #a34b0e }
 .artLink { display:inline-block; color:#174674; text-underline-offset:3px; font-weight:550 }
+
+.ruleFilters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(106px, 35%);
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+.ruleFilters input, .ruleFilters select { min-width: 0; width: 100%; }
+.rulebook .record { border-top: 1px solid #dde2e9; padding-top: 10px; }
+.rulebook .record summary { font-size: 14px; overflow-wrap: anywhere; }
+.rulebook .record summary small { margin-left: 8px; white-space: nowrap; }
+.rulebook .record > small { display: block; overflow-wrap: anywhere; margin: 5px 0; }
+.ruleEvidence { margin: 10px 0; padding: 10px; background: #f5f6f8; border-radius: 9px; overflow-wrap: anywhere; }
+.ruleEvidence button { display: block; margin-top: 8px; max-width: 100%; white-space: normal; }
+
+.native-receipt { margin:12px 0; padding:14px 16px; background:#f7f8fa; border:1px solid #e3e5ea; border-radius:12px; overflow-wrap:anywhere }
+.native-receipt small { display:block; margin:5px 0; font-size:12px; color:#535e70 }
+.native-receipt summary { font-weight:600; margin-bottom:8px }

@@ -76,6 +76,7 @@ def test_course(env):
     cfg.update(
         url="http://127.0.0.1:18611/v1",
         model=os.getenv("FAC_TEST_MODEL", "local-model"),
+        protocol="chat" if os.getenv("FAC_TEST_MODEL") else "offline",
         no_thinking=False,
         context=24576,
     )
@@ -91,7 +92,11 @@ def test_course(env):
     )
     tid = t.post("/v1/settings/preview", json={"version": v}).json()["id"]
     report = wait(t, tid)
-    assert report["interpretation"] and report["response_mode"] == "SSE"
+    if cfg["protocol"]=="offline":
+        assert report["findings"][0]["code"]=="average"
+    else:
+        assert report["autonomous"] and report["formal"] and report["session_tools"]
+        assert report["turns"]>=2 and "input/sample.csv" in report["access"]
     assert (
         t.post("/v1/settings/publish", json={"version": v, "test_id": tid}).json()[
             "rev"
@@ -102,12 +107,23 @@ def test_course(env):
         t.post("/v1/settings/publish", json={"version": v, "test_id": tid}).status_code
         == 409
     )
-    print("teacher published V2 after real canary")
+    print("Published V2",cfg["protocol"])
+
+
+def select_offline(t):
+    # Fixed numerical expectations exercise only the explicitly offline calculator.
+    if t.get("/v1/workspace").json()["mode"]=="offline":return
+    lib=t.get("/v1/library").json()
+    pair=dict(model_id=next(x["id"] for x in lib["profiles"] if x["kind"]=="model" and x["spec"]["protocol"]=="offline"),
+              skill_id=next(x["id"] for x in lib["profiles"] if x["kind"]=="skill"),version=lib["version"])
+    wait(t,t.post("/v1/library/test",json=pair).json()["id"])
+    assert t.post("/v1/library/activate",json=pair).is_success
 
 
 def test_lifecycle(env):
     t, s, o = env
     from app.runner import FIXTURE
+    select_offline(t)
 
     sid = s.post("/v1/sessions", json={"name": "PRIVATE-SESSION"}).json()["id"]
     base = "/v1/sessions/" + sid
@@ -145,7 +161,7 @@ def test_lifecycle(env):
             result["warnings"],
             result.get("response_mode"),
         )
-        assert result["interpretation"]
+        assert result["review_mode"]=="仅脚本检查"
         assert "PRIVATE-" not in json.dumps(result)
         if csv in batch:
             assert any(
@@ -208,7 +224,7 @@ def test_lifecycle(env):
     )
 
 
-def test_offline_and_fallback(env, monkeypatch):
+def test_explicit_offline_and_no_silent_fallback(env, monkeypatch):
     import asyncio
 
     from app import runner
@@ -218,11 +234,12 @@ def test_offline_and_fallback(env, monkeypatch):
     with db() as c:
         cfg = json.loads(one(c, "SELECT draft FROM courses")["draft"])
 
-    async def broken(cfg, body):
-        assert "PRIVATE" not in body and "87.5" not in body and "Test," not in body
+    from app import sessions
+    async def broken(job, cfg, plan):
+        assert cfg["protocol"]=="chat"
         raise GatewayError("timeout", "test timeout")
 
-    monkeypatch.setattr(runner, "complete", broken)
+    monkeypatch.setattr(sessions, "execute", broken)
 
     async def check(mode):
         ident = uuid.uuid4().hex
@@ -241,7 +258,8 @@ def test_offline_and_fallback(env, monkeypatch):
         assert r["partial"] == (mode != "offline")
         assert "PRIVATE" not in dump(r)
 
-    asyncio.run(check("chat"))
+    with pytest.raises(GatewayError, match="test timeout"):
+        asyncio.run(check("chat"))
     asyncio.run(check("offline"))
 
 
@@ -296,6 +314,8 @@ def test_agent(env):
 
     t, s, o = env
 
+    select_offline(t)
+
     def until(path, expected):
         for _ in range(350):
             r = t.get(path).json()
@@ -348,7 +368,7 @@ def test_agent(env):
     assert t.get("/v1/workspace").json()["mode"] == "offline"
     q = t.post(path + "/questions", json={"question": "均值如何复算？"}).json()["id"]
     answer = wait(t, q)
-    assert "÷" in answer["text"] and answer["advice"]
+    assert "÷" in answer["text"] and "离线模式" in answer["text"]
     assert t.get(p + "/reports").json()[0]["messages"][0]["result"] == answer
 
 
@@ -389,6 +409,16 @@ def test_passwords_and_audit_log(env):
 
 def test_grants(env):
     t, s, o = env
+    # Running this test alone must not require a network model or another test's state.
+    if t.get("/v1/workspace").json()["mode"] != "offline":
+        lib = t.get("/v1/library").json()
+        pair = dict(
+            model_id=next(x["id"] for x in lib["profiles"] if x["kind"]=="model" and x["spec"]["protocol"]=="offline"),
+            skill_id=next(x["id"] for x in lib["profiles"] if x["kind"]=="skill"),
+            version=lib["version"],
+        )
+        wait(t, t.post("/v1/library/test", json=pair).json()["id"])
+        assert t.post("/v1/library/activate", json=pair).status_code == 200
     doc = pymupdf.open()
     doc.new_page().insert_text((30, 30), "A real PDF for testing file access and notes")
     sid = s.post("/v1/sessions", json={"name": "private"}).json()["id"]
@@ -400,6 +430,7 @@ def test_grants(env):
     wait(s, j)
     path = "/v1/papers/" + j + "/01.pdf"
     assert t.get(path).status_code == 404
+    assert "private.pdf" in s.get(path).headers["content-disposition"]
     assert s.get(path).content == doc.tobytes() or s.get(path).content.startswith(
         b"%PDF"
     )
@@ -421,6 +452,7 @@ def test_grants(env):
     assert t.get(shared).status_code == 404
     assert s.post(api + "/grant", json={"pdf": True}).status_code == 200
     assert t.get(shared).content.startswith(b"%PDF")
+    assert "private.pdf" not in t.get(shared).headers["content-disposition"]
     assert (
         t.get(path.replace("01.pdf", "02.pdf") + "?submission=" + sub).status_code
         == 404
@@ -440,6 +472,7 @@ def test_grants(env):
     assert s.get("/v1/runs/" + j).status_code == 404
     assert s.get("/v1/sessions/" + sid + "/reports").status_code == 404
     assert t.get(shared).content.startswith(b"%PDF")
+    assert "private.pdf" not in t.get(shared).headers["content-disposition"]
     assert len(t.get(notes).json()) == 1
     assert t.post(api + "/open", json={}).json()["report"]
 

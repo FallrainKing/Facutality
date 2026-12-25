@@ -9,8 +9,8 @@ import time
 from collections import Counter
 
 from .db import many, COMMIT, DATA, ROOT, SKILL, db, dump, event, now, one
-from .gateway import GatewayError, complete
-from . import investigate as agent, inventory, depth, runtime, native
+from .gateway import GatewayError
+from . import investigate as agent, runtime, native
 
 FIXTURE = "method,A↑,B↑,C↑,D↑,avg\nBase,83.0,85.0,82.0,86.0,84.0\nTest,86.0,88.0,84.0,86.0,87.5\n"
 
@@ -158,9 +158,11 @@ def normalize(raw, cfg, files, version=None):
         }
         | {
             "where": clip(
-                " / ".join(map(str, f["where"]))
-                if isinstance(f.get("where"), list)
-                else f.get("where"),
+                (
+                    " / ".join(map(str, f["where"]))
+                    if isinstance(f.get("where"), list)
+                    else f.get("where")
+                ),
                 700,
             )
         }
@@ -185,9 +187,7 @@ def normalize(raw, cfg, files, version=None):
         "scope": (
             "文档与附件"
             if docs
-            else ("论文与原始数据" if data else "论文")
-            if pdf
-            else "原始数据"
+            else ("论文与原始数据" if data else "论文") if pdf else "原始数据"
         ),
         "files": [f["alias"] for f in files],
         "partial": partial,
@@ -325,26 +325,17 @@ def model_input(cfg, r, question=""):
             cfg["prompt"],
             cfg["format"],
             "检查项目和条数：" + dump(summary),
-            "部分检查未完成"
-            if r["partial"]
-            else "本轮流程完成，不代表论文真实性已验证。",
+            (
+                "部分检查未完成"
+                if r["partial"]
+                else "本轮流程完成，不代表论文真实性已验证。"
+            ),
             question or "给出简明复核建议。",
         ]
     )
 
 
 SCOPE = {"all": "综合审查", "average": "均值复算", "statistic": "统计检验"}
-
-
-async def infer(cfg, prompt, kind):
-    # Conservative upper bound for byte-level tokenizers including template overhead.
-    room = cfg.get("context", 32768) - len(prompt.encode()) - 256
-    budget = min(
-        room, cfg["limit"], {"plan": 2048, "answer": 4096}.get(kind, cfg["limit"])
-    )
-    if budget < 128:
-        raise GatewayError("context", "上下文不足，请增大上下文或缩短 Skill 与提问。")
-    return await complete(cfg | dict(limit=budget), prompt)
 
 
 def checkpoint(j, a, state, note, report=None):
@@ -374,16 +365,6 @@ async def planning(j, cfg, a):
     a["incomplete"] = any(not idx.get(f["alias"]) for f in json.loads(j["files"]))
     # Keep the original evidence policy for jobs queued before the upgrade.
     a["context"] = bool(a.get("use_evidence", a.get("consent")) and a["indexed"])
-    if a.get("depth"):
-        if not a["context"] or a["incomplete"]:
-            raise Failed("材料未完整建立索引，请检查文件或拆分过大附件。")
-        a.update(inventory.plan(idx))
-        if a.get("auto_start"):
-            a["stage"] = "execute"
-            checkpoint(j, a, "queued", "已生成计划，开始全文审查")
-        else:
-            checkpoint(j, a, "planned", "已生成全文计划，请确认")
-        return
     types = Counter(f["alias"].split(".")[-1].upper() for f in json.loads(j["files"]))
     material = "、".join(f"{n} 份 {typ}" for typ, n in types.items())
     scopes = {"average": "均值|平均|加权", "statistic": "统计|显著|[pP] ?值|[tT] ?检验"}
@@ -421,52 +402,6 @@ async def planning(j, cfg, a):
             ["核对" + "、".join(options)] if options else []
         )
     a["priority"] = ""
-    if cfg["protocol"] != "offline":
-        prompt = (
-            "你是论文审查计划助手，尚未读取材料。从计划中选出优先核对项。首行只写“均值”“统计”或“综合”，第二行写一句中文核查重点，不添加任务、结果或数字，不猜测造假。用纯文本。"
-            + cfg["prompt"]
-            + "\n计划："
-            + dump(a["steps"])
-            + "\n用户要求："
-            + a["goal"]
-        )
-        try:
-            if a["context"]:
-                prompt = (
-                    agent.GUARD
-                    + "\n"
-                    + cfg["prompt"]
-                    + "\n用户目标："
-                    + a["goal"]
-                    + "\n材料索引："
-                    + dump(agent.outline(idx))[:4700]
-                    + "\n已有工具范围："
-                    + dump(a["steps"])
-                    + "\n请用中文列出针对该文的 2 至 5 个具体核验步骤，结合真实章节、图表或统计方法，不提前宣告结果。每步一行，直接输出纯文本。"
-                )
-            reply = (await agent.call(j["id"], cfg, "审查规划", prompt, 2048))[
-                "text"
-            ].strip()
-            if a["context"]:
-                lines = [v.strip()[:300] for v in reply.splitlines() if v.strip()]
-                if len(lines) >= 2:
-                    a["steps"] = lines[:6]
-                    reply = "请确认本轮核查范围，或补充要求。"
-
-            label, _, detail = reply.partition("\n")
-            if label.strip() in ("均值", "统计", "综合") and detail.strip():
-                a["advice"] = detail.strip()
-                if focus == "all" and label.strip() in ("均值", "统计"):
-                    a["priority"] = (
-                        "statistic" if label.strip() == "统计" else "average"
-                    )
-                    if a["priority"] == "statistic":
-                        a["steps"][1], a["steps"][2] = a["steps"][2], a["steps"][1]
-            else:
-                a["advice"] = reply
-            a.update(origin="模型计划")
-        except GatewayError:
-            a["origin"] = "模型不可用，已按 Skill 生成计划"
     checkpoint(j, a, "planned", "请确认审查计划")
 
 
@@ -563,6 +498,23 @@ async def chat(j, cfg):
         + json.loads(p["result"]).get("advice", "")[:500]
         for p in reversed(previous)
     )
+    if report.get("autonomous") and cfg["protocol"] != "offline":
+        step(j["id"], "model", "根据已交付报告回答")
+        answer = await agent.call(
+            j["id"],
+            cfg,
+            "报告追问",
+            agent.GUARD
+            + "\n"
+            + cfg["prompt"]
+            + "\n以下是所选报告，仅可依据报告内容回答，不能声称再次检查了原件。\n"
+            + report["formal"]
+            + "\n"
+            + history
+            + "\n用户问题："
+            + q["question"],
+        )
+        return {"text": answer["text"], "advice": answer["text"]}
     target = re.search(r"F\d{3,}", q["question"].upper())
     findings = report["findings"]
     if target:
@@ -664,10 +616,23 @@ async def chat(j, cfg):
                 + "\n请结合已核实证据和页码回答："
                 + q["question"]
             )
-        advice = (await agent.call(j["id"], cfg, "报告追问", prompt, 4096))["text"]
+        advice = (await agent.call(j["id"], cfg, "报告追问", prompt))["text"]
         return {"text": evidence + "\n\n" + advice, "advice": advice}
     except GatewayError as e:
         return {"text": evidence + "\n\n模型未能回答。" + str(e)}
+
+
+def execution_receipts(job):
+    with db() as c:
+        return many(
+            c,
+            """select json_extract(payload,'$.executor') as engine,
+                     json_extract(payload,'$.cli_version') as version,
+                     count(*) as calls
+                     from traces where job=? and json_extract(payload,'$.cli_completed')=1
+                     and json_extract(payload,'$.reply_chars')>0 group by engine,version""",
+            job,
+        )
 
 
 async def process(j):
@@ -699,6 +664,11 @@ async def process(j):
     with db() as c:
         row = one(c, "SELECT * FROM agents WHERE job=?", j["id"])
     a = json.loads(row["plan"]) if row else None
+    if j["kind"] in ("audit", "test") and cfg["protocol"] != "offline":
+        from .sessions import execute
+
+        step(j["id"], "deep", "启动独立 Runner 会话")
+        return await execute(j, cfg, a or {})
     if a and a["stage"] == "plan":
         return await planning(j, cfg, a)
     if a and a["focus"] != "all":
@@ -746,67 +716,8 @@ async def process(j):
                 return None
     if a and a.get("basis"):
         apply_basis(j["id"], a, report)
-    if a and report.get("packages"):
-        notes = "\n".join(x.get("notes", "")[:2600] for x in report["packages"])
-        cfg = cfg | dict(
-            prompt=cfg["prompt"]
-            + "\n本次仅本地核对文献，执行以下规程。机器候选必须回查原件。\n"
-            + notes[:3500]
-        )
-    if a and a.get("depth"):
-        idx = await agent.index(j["id"], args_for(DATA / "runs" / j["id"], cfg))
-        cfg = cfg | dict(prompt=cfg["prompt"] + "\n" + native.GUIDE)
-        done = await depth.run(j, cfg, a, report, idx)
-        if done:
-            return await runtime.finalize(j["id"], cfg, done, True)
-        return
-    if cfg["protocol"] != "offline":
-        if j["kind"] == "audit":
-            backup = report | {
-                "partial": True,
-                "warnings": report["warnings"] + ["解读中断，已保留离线证据。"],
-            }
-            with db(True) as c:
-                c.execute(
-                    "UPDATE jobs SET result=? WHERE id=?", (dump(backup), j["id"])
-                )
-        step(j["id"], "model", "复算已完成，正在生成分类建议")
-        try:
-            prompt = model_input(
-                cfg,
-                report,
-                "本轮范围："
-                + report.get("focus", "综合审查")
-                + "。"
-                + report.get("basis", "")
-                + " 请给出复核建议。",
-            )
-            if a and a.get("context"):
-                answer = await agent.investigate(
-                    j["id"], cfg, a, report, agent.pages(j["id"])
-                )
-            elif a or j["kind"] == "test":
-                answer = await agent.call(j["id"], cfg, "分类解读", prompt)
-            else:
-                answer = await infer(cfg, prompt, "report")
-            report["requested"] = cfg["model"]
-            report["returned"] = answer.get("meta", {}).get("returned")
-            report["review_mode"] = "原文取证" if a and a.get("context") else "分类解读"
-            report["interpretation"] = answer["text"]
-            report["response_mode"] = "SSE" if answer["stream"] else "JSON"
-        except Exception as exc:
-            if j["kind"] == "test" or getattr(exc, "code", "") in ("identity", "usage"):
-                raise
-            report["partial"] = True
-            report["warnings"].append("模型解读暂不可用，已保留脚本复算结果。")
-            logging.warning(
-                "model error %s on %s",
-                getattr(exc, "code", type(exc).__name__),
-                j["id"],
-            )
-    if not report.get("interpretation"):
-        report["review_mode"] = "仅脚本检查"
-    return await runtime.finalize(j["id"], cfg, report, False) if a else report
+    report["review_mode"] = "仅脚本检查"
+    return report
 
 
 async def watch(j, task):
@@ -834,6 +745,8 @@ async def worker():
             result = await task
             if result is None:
                 continue
+            if j["kind"] == "audit":
+                result["execution"] = execution_receipts(j["id"])
             payload = dump(result)
             status = "done"
             note = (
@@ -868,6 +781,17 @@ async def main():
     with (DATA / "runner.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with db(True) as c:
+            for active in c.execute(
+                """select jobs.id from jobs left join agents on agents.job=jobs.id
+                where (json_extract(agents.plan,'$.autonomous')=1 or (kind='test' and json_extract(config,'$.protocol')!='offline'))
+                and (state in ('running','deep') or (state='paused' and json_extract(agents.plan,'$.resume')='deep'))"""
+            ).fetchall():
+                event(
+                    c,
+                    active["id"],
+                    "failed",
+                    "服务重启，原执行器进程已结束，未重复发送。",
+                )
             for row in c.execute(
                 "SELECT id,state FROM jobs WHERE state in ('running','audit','model','planning','deep')"
             ).fetchall():

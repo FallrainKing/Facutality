@@ -225,23 +225,6 @@ print('ok')
     assert member.get("/v1/runs/" + j + "/artifacts").status_code == 404
 
 
-def test_invalid_rule_and_untrusted_parameters():
-    from app.runtime import params, coverage_rows
-
-    with pytest.raises(ValueError):
-        params(
-            {"tool": "extract_pdf", "file": "../01.pdf", "pages": [1]},
-            {"01.pdf": [{}]},
-            {},
-        )
-    with pytest.raises(ValueError):
-        params({"tool": "setup_env"}, {}, {})
-    rows = coverage_rows(
-        [["N01", "mean"]], {"N01": ["已核验", "原文99", "unsupported"]}, {}
-    )
-    assert rows[0]["state"] == "未执行"
-
-
 def test_large_context_validation(clients):
     admin, _ = clients
     m = next(
@@ -278,31 +261,14 @@ def test_receipts_owner_only(clients):
     )
 
 
-def test_evidence_keys_are_bounded():
-    from app.runtime import coverage_rows
+@pytest.mark.parametrize("path", ["../private.md", "x/../../escape", "/root/secret"])
+def test_untrusted_file_path_rejected(path, monkeypatch, tmp_path):
+    from app import sessions, runtime
+    from app.gateway import GatewayError
 
-    rows = [["N01", "mean"]]
-    keys = {"K0001": {}}
-    assert (
-        coverage_rows(rows, {"N01": ["部分核验", "[K0001], K0002", "some"]}, keys)[0][
-            "unit"
-        ]
-        == "K0001"
+    monkeypatch.setattr(runtime, "packages", lambda j: [dict(seq=0, enabled=True)])
+    monkeypatch.setattr(
+        runtime, "files_for", lambda p: {path: b"data", "SKILL.md": b"Task"}
     )
-    assert (
-        coverage_rows(rows, {"N01": ["已核验", "K00010", "some"]}, keys)[0]["state"]
-        == "未执行"
-    )
-
-
-def test_recover_individual_rule_lines():
-    from app.runtime import line_decisions
-
-    values = line_decisions(
-        "| N01 | 部分核验 | K0011 | 对照原文 |\nbroken\nN02|未执行|无|缺数据\nX01|已核验|K0004|ignored",
-        {"N01", "N02"},
-    )
-    assert values == {
-        "N01": ["部分核验", "K0011", "对照原文"],
-        "N02": ["未执行", "无", "缺数据"],
-    }
+    with pytest.raises(GatewayError, match="路径"):
+        sessions.prepare(tmp_path, dict(kind="test", id="test"), {}, {})

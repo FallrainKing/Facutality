@@ -1,3 +1,4 @@
+import json
 import io
 import zipfile
 import asyncio
@@ -161,19 +162,28 @@ def test_uploaded_office_uses_native_skill(monkeypatch):
 
     init()
     creds = dict(x.split() for x in (DATA / "initial.txt").read_text().splitlines())
-    calls = []
+    from app import sessions
 
-    async def response(job, cfg, stage, prompt, limit=None):
-        calls.append((stage, prompt))
-        answer = "对照数据来源和不同工作表，统计口径与总体样本数需要确认。"
-        if stage.startswith("回查"):
-            answer = (
-                'R1|Sample size 82\nR2|Conclusion\nR3|1 | ["score", 82\nR4|1 | [91, 99]\n'
-                + answer
-            )
-        return dict(text=answer, stream=False, meta=dict(returned="local-test"))
+    async def inspect(cfg, work, prompt, log, gate):
+        assert (work / "helpers/extract.py").is_file()
+        assert "helpers/extract.py" in prompt
+        bodies = [extract.native(f) for f in sorted((work / "input").iterdir())]
+        assert sum(map(len, bodies)) == 4
+        evidence = json.dumps(bodies, ensure_ascii=False)
+        assert all(
+            v in evidence
+            for v in ("Sample size 82", "Score | 65", "Validation", "=B1+1")
+        )
+        (work / "output/report.md").write_text("联合核查报告")
+        return dict(
+            seen=["input/01.pptx", "input/02.xlsx", "skills/1/SKILL.md"],
+            tools=2,
+            turns=3,
+            answer="OK",
+            returned="local-test",
+        )
 
-    monkeypatch.setattr(investigate, "call", response)
+    monkeypatch.setattr(sessions, "session", inspect)
     with TestClient(app, headers={"X-Facutality": "1"}) as c:
         assert c.post(
             "/v1/login", json={"name": "teacher", "password": creds["teacher"]}
@@ -217,17 +227,6 @@ def test_uploaded_office_uses_native_skill(monkeypatch):
                 row = one(conn, "select * from jobs where id=?", job)
             return asyncio.run(runner.process(row))
 
-        assert run() is None
-        r = run()
-        assert r["reader"]["files"][0]["fallback"]
-        assert r["coverage"]["windows"] == 1
-        assert r["coverage"]["read"] == 4
-        assert not any(s.startswith("原文") for s, p in calls)
-        joint = [p for s, p in calls if s.startswith("回查")]
-        assert len(joint) == 1 and all(
-            x in joint[0]
-            for x in ["Sample size 82", "Score | 65", "Validation", "=B1+1"]
-        )
-        calls.clear()
-        assert run()["coverage"]["read"] == 4 and not calls
+        report = run()
+        assert report["autonomous"] and report["formal"] == "联合核查报告"
         c.post("/v1/runs/" + job + "/cancel", json={})

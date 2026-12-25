@@ -1,6 +1,8 @@
 """Printable review snapshots. No model calls, HTML input or external resources."""
 
+import re
 from html import escape
+from collections import Counter
 from threading import BoundedSemaphore
 
 from markdown_it import MarkdownIt
@@ -34,17 +36,25 @@ pre { padding:8pt }
 """
 
 
-def render_report(r):
+def render_report(r, files=None):
     with _export_slots:
-        return _render(r)
+        return _render(r, files)
 
 
-def _render(r):
+def _render(r, files=None):
+    names = {}
+    originals = [f for f in files or [] if f.get("name")]
+    for f in originals:
+        same = [v for v in originals if v["name"]==f["name"]]
+        suffix = f"（{same.index(f)+1}）" if len(same)>1 else ""
+        names[f["alias"]] = f["name"] + suffix
+    def display(s):
+        return re.sub(r"(?<![A-Za-z0-9_.-])\d{2,}\.[A-Za-z0-9]+(?![A-Za-z0-9_-])",lambda m: names.get(m[0],m[0]),s)
     md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
     md.disable(["image", "link", "autolink"])
     formal = r.get("formal")
     state = (
-        ("正式报告" if r.get("validated") else "报告草稿 · 未通过校验")
+        ("Runner 交付报告" if r.get("autonomous") else "正式报告" if r.get("validated") else "报告草稿 · 未通过校验")
         if formal
         else "审查报告"
     )
@@ -60,17 +70,49 @@ def _render(r):
     model = r.get("returned") or r.get("model")
     if model:
         parts.append("　·　" + escape(str(model)))
+    for rec in r.get("execution", []):
+        label = {"claude": "Claude Code", "codex": "Codex"}.get(rec["engine"], "CLI")
+        parts.append(f"<br>{label} {escape(rec['version'])}　·　{rec['calls']} 次执行器回执")
+    for pkg in r.get("packages", []):
+        line = f"Skill　{pkg['name']}　·　{pkg['version'][:12]}"
+        if pkg.get("executed"):
+            line += f"　·　已执行 {pkg.get('tool', '')}"
+        parts.append("<br>" + escape(line))
     parts.append("</header>")
-    if not formal:
+    if r.get("autonomous"):
+        parts.append(f"<p>工具返回 {int(r.get('session_tools',0))} 次　·　读取文件 {len(r.get('access',[]))} 份</p>")
+    elif formal:
+        ids = set(re.findall(r"^##\s+Concern\s+(F-\d+)\b", formal, re.I | re.M))
+        parts.append(f"<p>报告问题 {len(ids)} 项　·　脚本初筛 {len(r.get('findings', []))} 条线索</p>")
+    else:
         parts.append("<h1>论文审查报告</h1>")
-    parts.append(md.render(formal or r.get("interpretation") or ""))
+    # Replace text nodes after Markdown parsing. A filename cannot create markup.
+    content = formal or r.get("interpretation") or ""
+    tokens = md.parse(content)
+    for token in tokens:
+        for part in token.children or []:
+            if part.type in ("text","code_inline"):
+                part.content = display(part.content)
+    parts.append(md.renderer.render(tokens, md.options, {}))
     if r.get("findings"):
         parts.append("<h2>初筛线索与复核方法</h2>")
         for f in r["findings"]:
             parts.append("<h3>" + escape(f["id"] + " · " + f["title"]) + "</h3>")
             for field in ("where", "observation", "followup"):
                 if f.get(field):
-                    parts.append("<p>" + escape(str(f[field])) + "</p>")
+                    parts.append("<p>" + escape(display(str(f[field]))) + "</p>")
+    if r.get("rules"):
+        parts.append("<h2>规则实查与证据缺口</h2>")
+        states = Counter(x["state"] for x in r["rules"])
+        parts.append("<p>" + "　·　".join(f"{k} {states[k]}" for k in ("已核验","部分核验","未执行","不适用")) + "</p>")
+        for rule in r["rules"]:
+            parts.append("<h3>" + escape(" · ".join(rule[k] for k in ("id","title","state"))) + "</h3>")
+            for field in ("scope","reason","link","followup","confirmation","gap"):
+                if rule.get(field):
+                    label = {"scope":"范围","reason":"结论","link":"位置","followup":"补查","confirmation":"复核","gap":"缺口"}[field]
+                    parts.append("<p>"+label+"　"+escape(display(rule[field]))+"</p>")
+            for act in rule.get("actions", []):
+                parts.append("<p>"+escape(display(f"{act['key']} {act['file']} {act['pages']} · {act['action']} → {act['result']}"))+"</p>")
     parts.append("<h2>核查范围与限制</h2>")
     if coverage:
         pending = coverage.get("pending", coverage["total"] - coverage["read"])
@@ -85,7 +127,7 @@ def _render(r):
     )
     for item in [scope, r.get("basis"), *r.get("warnings", []), *r.get("failed", [])]:
         if item:
-            parts.append("<p>" + escape(str(item)) + "</p>")
+            parts.append("<p>" + escape(display(str(item))) + "</p>")
     parts.append("</html>")
 
     def offline(*args, **kwargs):

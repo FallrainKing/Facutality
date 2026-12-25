@@ -6,7 +6,7 @@ from decimal import Decimal
 from .db import dump
 
 CAP = re.compile(
-    r"(?im)^[ \t]*(figure|fig\.?|table|图|表)[ \t]*([SA]?\d+[a-z]?)(?:[ \t]*[|:：.．]|(?-i:[ \t]+(?=[A-Z\u4e00-\u9fff])))"
+    r"(?im)^[ \t]*(figure|fig\.?|table|图|表)[ \t]*([SA]?\d+[a-z]?|(?-i:[IVXLCDM]{1,8}))(?:[ \t]*[|:：.．]|(?-i:[ \t]+(?=[A-Z\u4e00-\u9fff])))"
 )
 REF = re.compile(r"(?im)^\s*(?:\d+\.?\s*)?(references|bibliography|参考文献)\s*$")
 ENTRY = re.compile(r"(?m)^[ \t]*(?:\[(\d{1,5})\]|(\d{1,5})[.)])[ \t]+")
@@ -62,6 +62,22 @@ def chapters(pages):
 
 def bibliography(pages):
     start = next((p["page"] for p in pages if REF.search(p["text"])), None)
+    inferred = None
+    if not start:
+        # Many short journal articles have an unheaded numbered bibliography.
+        # Require an ordered run with publication years, not isolated citations.
+        for page in pages:
+            entries = [m for m in ENTRY.finditer(page["text"]) if m[1]]
+            for i, first in enumerate(entries):
+                run = entries[i:i+3]
+                if [m[1] for m in run] != ["1","2","3"]:
+                    continue
+                sample = page["text"][first.start():run[-1].end()+400]
+                if len(re.findall(r"\b(?:19|20)\d{2}\b", sample)) >= 2:
+                    start, inferred = page["page"], first.start()
+                    break
+            if start:
+                break
     if not start:
         return [], []
     end = min(
@@ -71,7 +87,10 @@ def bibliography(pages):
     text = ""
     offsets = []
     for p in pages[start - 1 : end - 1]:
-        lines = p["text"].strip().splitlines()
+        raw = p["text"]
+        if p["page"] == start and inferred is not None:
+            raw = raw[inferred:]
+        lines = raw.strip().splitlines()
         if lines and lines[-1].strip() == str(p["page"]):
             lines.pop()
         if (
@@ -101,9 +120,12 @@ def bibliography(pages):
         return [], ["文献区未识别到可拆分的编号条目，需人工逐条确认。"]
     citations = defaultdict(set)
     for p in pages:
-        if start <= p["page"] < end:
+        if start < p["page"] < end:
             continue
-        for m in re.finditer(r"\[([\d,，; –−—\-\n]+)\]", p["text"]):
+        body = p["text"]
+        if p["page"] == start:
+            body = body[:inferred] if inferred is not None else REF.split(body)[0]
+        for m in re.finditer(r"\[([\d,，; –−—\-\n]+)\]", body):
             for a, b in re.findall(r"(\d+)(?:\s*[-–−—]\s*(\d+))?", m[1]):
                 if len(a) > 5 or len(b) > 5:
                     continue
@@ -398,3 +420,26 @@ def numeric_evidence(text):
     if len(ratios) >= 2:
         out.append("独立组（不得合并后与其他组比较）：" + "；".join(ratios))
     return "\n".join(out)
+
+
+def vertical_rows(text):
+    """Enumerate repeated stacks of uncertainty-bearing numeric cells in PDF order."""
+    number = re.compile(r"^([+−-]?\d{1,18}(?:\.\d{1,16})?)\s*(?:\(\d+\)|±\s*\d+(?:\.\d+)?)$")
+    lines = text.splitlines()
+    groups = []
+    row = []
+    for line in lines + [""]:
+        value = number.fullmatch(line.strip())
+        if value:
+            row.append(Decimal(value[1].replace("−", "-")))
+        else:
+            if len(row) >= 2:
+                groups.append(row)
+            row = []
+    if len(groups) < 3 or len({len(row) for row in groups}) != 1:
+        return ""
+    deltas = [row[-1]-row[-2] for row in groups]
+    return (f"带误差的连续数值组共 {len(groups)} 组，每组 {len(groups[0])} 个。"
+            "按提取顺序，末值减倒数第二值的中心差依次为 "
+            + "、".join(str(d) for d in deltas[:80])
+            + "。仅供与原表逐行比对，不代表显著性。")

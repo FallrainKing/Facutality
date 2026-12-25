@@ -242,7 +242,7 @@ def masked(cfg):
 
 class ModelSpec(Body):
     protocol: Literal["offline", "chat", "messages", "responses"]
-    timeout: int = Field(210, ge=10, le=1800)
+    timeout: int = Field(900, ge=10, le=1800)
     parallel: int = Field(4, ge=1, le=8)
     chunk_bytes: int = Field(21000, ge=4096, le=128000)
     tool_limit: int | None = Field(None, ge=128, le=32000000)
@@ -383,13 +383,22 @@ def preview(b: Version, u=Depends(admin)):
         return {"id": job(c, u["id"], "test", json.loads(t["draft"]), b.version)}
 
 
+# Old direct-HTTP probes do not establish that the current CLI can run.
+CLI_VERIFIED = """ AND (json_extract(j.config,'$.protocol')='offline' OR EXISTS (
+    SELECT 1 FROM traces proof WHERE proof.job=j.id
+    AND json_extract(proof.payload,'$.cli_completed')=1
+    AND json_extract(proof.payload,'$.executor') =
+        CASE json_extract(j.config,'$.protocol') WHEN 'messages' THEN 'claude' ELSE 'codex' END
+))"""
+
+
 @app.post("/v1/settings/publish")
 def publish(b: Publish, u=Depends(admin)):
     with db(True) as c:
         t = one(c, "SELECT * FROM courses WHERE id=?", u["course"])
         test = one(
             c,
-            "SELECT config FROM jobs WHERE id=? AND owner=? AND kind='test' AND rev=? AND state='done'",
+            "SELECT config FROM jobs j WHERE id=? AND owner=? AND kind='test' AND rev=? AND state='done'" + CLI_VERIFIED,
             b.test_id,
             u["id"],
             b.version,
@@ -636,7 +645,10 @@ async def upload(
     manifest = []
     try:
         for i, f in enumerate(files):
-            name = Path(f.filename or "").name[:200]
+            # Keep the original basename for the owner. Never use it as a disk path.
+            name = Path((f.filename or "").replace("\\", "/")).name
+            name = "".join(ch for ch in name if ch.isprintable()).strip()
+            require(0 < len(name) <= 255, "文件名不能为空或超过 255 个字符", 422)
             ext = Path(name).suffix.lower()
             require(
                 ext in (".pdf", ".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt", ".docx"),
@@ -701,7 +713,7 @@ async def upload(
             cfg = chosen(c, u, cfg, model_id, skill_ids)
             require_runnable(c, cfg)
             supports_full = (
-                cfg["protocol"] != "offline" and cfg.get("scope", "all") == "all"
+                cfg["protocol"] != "offline"
             )
             full = (
                 (supports_full and consent is not False)
@@ -709,7 +721,7 @@ async def upload(
                 else mode == "full"
             )
             require(
-                not full or supports_full, "全文审查需要综合审查 Skill 和模型连接", 422
+                not full or supports_full, "全文审查需要模型连接", 422
             )
             job(
                 c,
@@ -725,7 +737,7 @@ async def upload(
             data = dict(
                 choice=[model_id, skill_ids, mode, consent],
                 depth=full,
-                auto_start=full and not goal.strip(),
+                auto_start=supports_full,
                 initial=goal.strip(),
                 use_evidence=full or consent is not False,
                 goal=goal.strip(),
@@ -733,10 +745,11 @@ async def upload(
                 focus=cfg.get("scope", "all"),
                 basis="",
                 weights=[],
-                stage="plan",
+                stage="session" if supports_full else "plan",
+                autonomous=supports_full,
             )
             c.execute("INSERT INTO agents VALUES(?,?,NULL)", (j, dump(data)))
-            event(c, j, "queued", "正在根据材料和 Skill 制定计划")
+            event(c, j, "queued", "等待 Runner 接手" if supports_full else "正在根据材料和 Skill 制定计划")
             c.execute(
                 "UPDATE sessions SET name=CASE WHEN name='新会话' THEN ? ELSE name END,updated=? WHERE id=?",
                 ((Path(manifest[0]["name"]).stem or "材料")[:60], now(), sid),
@@ -1187,7 +1200,7 @@ def library(u=Depends(admin)):
             for r in many(
                 c,
                 """SELECT DISTINCT json_extract(config,'$.model_id')||':'||json_extract(config,'$.skill_id') AS pair
-            FROM jobs j JOIN users u ON j.owner=u.id WHERE u.course=? AND j.kind='test' AND j.state='done' AND json_extract(config,'$.engine_rev')=?""",
+            FROM jobs j JOIN users u ON j.owner=u.id WHERE u.course=? AND j.kind='test' AND j.state='done' AND json_extract(config,'$.engine_rev')=?""" + CLI_VERIFIED,
                 u["course"],
                 COMMIT,
             )
@@ -1196,7 +1209,7 @@ def library(u=Depends(admin)):
             r["mid"]
             for r in many(
                 c,
-                """SELECT DISTINCT json_extract(config,'$.model_id') mid FROM jobs j JOIN users u ON u.id=j.owner WHERE u.course=? AND j.state='done' and j.kind IN ('probe','test')""",
+                """SELECT DISTINCT json_extract(config,'$.model_id') mid FROM jobs j JOIN users u ON u.id=j.owner WHERE u.course=? AND j.state='done' and j.kind IN ('probe','test')""" + CLI_VERIFIED,
                 u["course"],
             )
         ]
@@ -1298,7 +1311,7 @@ def require_runnable(c, cfg):
         if one(
             c,
             """select 1 from skill_files where profile=? and
-            path in ('scripts/audit.py','scripts/check.py')""",
+            lower(path) != 'skill.md'""",
             pid,
         ):
             require(
@@ -1322,13 +1335,13 @@ def activate(b: Pair, u=Depends(admin)):
         require(
             one(
                 c,
-                "SELECT 1 FROM jobs j JOIN users a ON j.owner=a.id WHERE a.course=? AND j.kind='test' AND j.config=? AND j.state='done'",
+                "SELECT 1 FROM jobs j JOIN users a ON j.owner=a.id WHERE a.course=? AND j.kind='test' AND j.config=? AND j.state='done'" + CLI_VERIFIED,
                 u["course"],
                 dump(cfg),
             )
             or one(
                 c,
-                """select 1 from jobs j join users a on a.id=j.owner where a.course=? and j.state='done' and j.kind in ('probe','test') and json_extract(j.config,'$.model_id')=?""",
+                """select 1 from jobs j join users a on a.id=j.owner where a.course=? and j.state='done' and j.kind in ('probe','test') and json_extract(j.config,'$.model_id')=?""" + CLI_VERIFIED,
                 u["course"],
                 b.model_id,
             ),
@@ -1399,7 +1412,7 @@ def details(c, j):
 
 
 class Action(Body):
-    action: Literal["confirm", "revise", "answer", "pause", "resume", "rebuild"]
+    action: Literal["confirm", "revise", "answer", "pause", "resume"]
     goal: str = Field("", max_length=1200)
     focus: Literal["all", "average", "statistic"] | None = None
     basis: Literal["", "equal", "weighted", "unknown"] = ""
@@ -1417,37 +1430,7 @@ def action(j: str, b: Action, u=Depends(identity)):
         )
         a = json.loads(row["plan"])
         state = r["state"]
-        if b.action == "rebuild":
-            require(
-                state == "done"
-                and a.get("depth")
-                and json.loads(r["result"]).get("packages"),
-                "仅支持带 Skill 包的全文报告",
-                409,
-            )
-            require(
-                not one(c, "select 1 from submissions where job=?", j),
-                "已提交的报告不能重写",
-                409,
-            )
-            cfg = frozen(c, j)[1]
-            allowed = {p["id"] for p in options(c, u, plan(c, u["course"])[1])}
-            require(
-                cfg.get("model_id") in allowed
-                and set(cfg.get("skill_ids") or [cfg.get("skill_id")]) <= allowed
-            )
-            require_runnable(c, cfg)
-            require_capacity(c, u)
-            # Keep the previous revision available until the replacement has been generated.
-            c.execute("delete from reads where job=? and kind='汇总'", (j,))
-            c.execute("delete from request_cache where job=? and outcome='done' and (stage like '汇总%' or stage like '报告%' or stage like '规则核对%' or stage like '补核规则%')",(j,))
-            c.execute(
-                "update artifacts set name='previous-'||?||'/'||name where job=? and instr(name,'/')=0",
-                (uid()[:8], j),
-            )
-            a.pop("pause", None)
-            state, note = "queued", "复用已核读内容，重新汇总报告和规则依据"
-        elif b.action == "pause":
+        if b.action == "pause":
             require(
                 state
                 in (
@@ -1655,6 +1638,9 @@ def download_receipts(j: str, u=Depends(identity)):
         "stage_name",
         "call_id",
         "protocol",
+        "executor",
+        "cli_version",
+        "cli_completed",
         "requested",
         "returned",
         "http",
@@ -1699,11 +1685,11 @@ def download_receipts(j: str, u=Depends(identity)):
     )
 
 
-def pdf_response(payload):
+def pdf_response(payload, files=None):
     from .report_pdf import render_report
 
     return Response(
-        render_report(json.loads(payload)),
+        render_report(json.loads(payload),files),
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="facutality-review.pdf"'},
     )
@@ -1714,7 +1700,8 @@ def owner_pdf(j: str, u=Depends(identity)):
     with db() as c:
         row = own(c, j, u)
         require(row["kind"] == "audit" and row["state"] == "done" and row["result"], "审查尚未完成", 409)
-    return pdf_response(row["result"])
+        files = manifest(c, j)
+    return pdf_response(row["result"], files)
 
 
 @app.get("/v1/submissions/{sid}/report.pdf")
@@ -1904,7 +1891,7 @@ def original(j: str, alias: str, submission: str = "", u=Depends(identity)):
         media_type="application/pdf"
         if alias.endswith(".pdf")
         else "application/octet-stream",
-        filename=alias,
+        filename=f.get("name") or alias,
         content_disposition_type="inline" if alias.endswith(".pdf") else "attachment",
         headers={"Cache-Control": "private,no-store"},
     )
@@ -2001,7 +1988,7 @@ def visibility(pid: str, b: Visibility, u=Depends(admin)):
             require(
                 one(
                     c,
-                    "SELECT 1 FROM jobs j JOIN users u ON u.id=j.owner WHERE u.course=? AND j.kind IN ('test','probe') AND j.state='done' AND json_extract(j.config,'$.model_id')=?",
+                    "SELECT 1 FROM jobs j JOIN users u ON u.id=j.owner WHERE u.course=? AND j.kind IN ('test','probe') AND j.state='done' AND json_extract(j.config,'$.model_id')=?" + CLI_VERIFIED,
                     u["course"],
                     pid,
                 ),

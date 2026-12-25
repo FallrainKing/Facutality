@@ -29,6 +29,7 @@ const app = createApp({
     pickerQuery: "",
     editingId: "",
     autoBudget: false,
+    maxStages: true,
     pendingDelete: null,
     bulk: [],
     skillUploads: [],
@@ -103,6 +104,10 @@ const app = createApp({
     uploadKey: "",
   }),
   watch: {
+    "edit.spec.limit"(value) {
+      if (this.maxStages && this.modal === "模型配置" && this.spec)
+        Object.assign(this.spec, {tool_limit:value, unit_limit:value});
+    },
     "edit.spec.model"() {
       if (this.autoBudget && this.modal === "模型配置") this.applyBudget();
     },
@@ -170,12 +175,18 @@ const app = createApp({
     custom() {
       return !!(this.apiPick || this.skillPicks.length);
     },
+    lockedChoice() {
+      if (!this.run || this.ended) return null;
+      return this.dialog ? this.run.messages?.at(-1) : this.run;
+    },
     baseChoice() {
+      if (this.lockedChoice) return this.lockedChoice;
       return !this.files.length && this.report && !this.custom
         ? this.run
         : this.ws;
     },
     selectedApi() {
+      if (this.lockedChoice) return this.lockedChoice;
       return (
         this.ws.options?.find(
           (p) => p.kind === "model" && p.id === this.apiPick,
@@ -183,6 +194,7 @@ const app = createApp({
       );
     },
     selectedSkills() {
+      if (this.lockedChoice) return [];
       return this.skillPicks.length
         ? this.skillPicks
             .map((id) => this.ws.options?.find((p) => p.id === id))
@@ -213,7 +225,7 @@ const app = createApp({
     sendLabel() {
       if (this.resumeCommand) return "继续审查";
       if (!this.files.length) return "发送";
-      return this.fullMode && !this.draft.trim() ? "开始全文审查" : "生成计划";
+      return this.fullAvailable ? "交给 Runner 执行" : "生成计划";
     },
     picks() {
       return (this.ws.options || []).filter(
@@ -312,8 +324,7 @@ const app = createApp({
     },
     fullAvailable() {
       return (
-        this.selectedApi.mode !== "offline" &&
-        (this.selectedSkills[0]?.scope || this.baseChoice.scope) === "all"
+        this.selectedApi.mode !== "offline"
       );
     },
     fullMode() {
@@ -407,7 +418,7 @@ const app = createApp({
       this.picker = "";
       this.uploadKey = "";
     },
-    selectChoice(p) {
+    inheritChoice() {
       if (!this.custom && this.report && !this.files.length) {
         const opts = this.ws.options || [];
         this.apiPick = opts.some((x) => x.id === this.run.model_id)
@@ -417,6 +428,9 @@ const app = createApp({
           opts.some((x) => x.id === id),
         );
       }
+    },
+    selectChoice(p) {
+      this.inheritChoice();
       if (p.kind === "model") {
         this.apiPick = p.id;
         this.picker = "";
@@ -617,13 +631,19 @@ const app = createApp({
       target.scrollIntoView({block:"center"});
       target.animate([{backgroundColor:"#ffe7a7"}, {backgroundColor:"transparent"}], 2300);
     },
+    reportFilename(ext) {
+      const source = this.opened ? "" : (this.run?.files?.[0]?.name || "");
+      const title = source.replace(/\.[^.]*$/, "").replace(/[\\/:*?"<>|]/g, "_").slice(0,65) || "Facutality";
+      return title + "-审查报告-" + (this.opened?.id || this.rid).slice(0,8) + "." + ext;
+    },
     async downloadPDF() {
       const src = this.opened ? "submissions/" + this.opened.id : "runs/" + this.rid;
+      const name = this.reportFilename("pdf");
       await this.lock(async () => {
         const pdf = await this.api(src + "/report.pdf", null, "GET", {}, true);
         const link = document.createElement("a");
         link.href = URL.createObjectURL(pdf);
-        link.download = "Facutality-审查报告-" + src.split("/")[1].slice(0,8) + ".pdf";
+        link.download = name;
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 30000);
       });
@@ -647,6 +667,7 @@ const app = createApp({
         next.push(new File([await res.blob()], f.name));
       }
       if (this.rid !== job) return;
+      this.inheritChoice();
       this.files = next;
       this.quick = false;
       this.show = false;
@@ -697,7 +718,7 @@ const app = createApp({
           } while(!terminal(row.state));
           if(!row.result) throw Error(row.note);
           await this.api(path+"?test="+id,{});
-          this.doctorLog[p.id]="环境检查及自测通过 · "+row.result.version.slice(0,12)+"\n"+row.result.logs[0].slice(0,440);
+          this.doctorLog[p.id]="版本检查通过 · "+row.result.version.slice(0,12)+"\n"+row.result.logs[0].slice(0,440);
         }
         await this.library();
       } catch(e) { this.doctorLog[p.id]=e.message; }
@@ -722,6 +743,7 @@ const app = createApp({
           await this.library();
           this.lastProbe = mid;
           this.testNote =
+            (z.cli_completed ? this.executorName(z.executor)+" "+z.cli_version+" · " : "") +
             "随机回显通过 · 配置 "+mid.slice(0,8)+" · 请求 " +
             z.requested +
             " / 返回 " +
@@ -820,7 +842,13 @@ const app = createApp({
       })[s],
     scopeName: (s) =>
       ({ all: "综合审查", average: "均值复算", statistic: "统计检验" })[s],
+    fileText(value, markdown=false) {
+      const files = this.opened?.files ?? (this.work && this.modal !== "确认提交" ? this.run?.files : []);
+      return Reports.display(value, files || [], markdown);
+    },
+    concernCount: Reports.concerns,
     summary(r) {
+      if (r.autonomous) return r.skill+" 已交付报告 · "+r.turns+" 轮模型响应 · "+r.session_tools+" 次工具返回";
       if (r.coverage)
         return (
           (r.coverage.blank ? "空白 "+r.coverage.blank+" 页，" : "") + (r.coverage.pending ? "待复核 "+r.coverage.pending+" 页或块，" : "") + "已核读 " +
@@ -830,8 +858,8 @@ const app = createApp({
           " 页或数据块，" +
           r.coverage.verified.toLocaleString() +
           " 个字符。" +
-          r.findings.length +
-          " 条脚本线索。"
+          (r.formal ? (r.validated ? "正式报告" : "草稿") + "列出 " + Reports.concerns(r) + " 项问题。" : "") +
+          "脚本初筛 " + r.findings.length + " 条线索。"
         );
       const f = r.findings[0];
       const avg = r.findings.find((x) => x.comparison)?.comparison,
@@ -1022,9 +1050,10 @@ const app = createApp({
       const all = [...this.files, ...list];
       if (all.length > 10 || all.reduce((n, f) => n + f.size, 0) > 52428800)
         return this.hint("最多 10 份，共 50 MB");
-      if (all.some((f) => !f.size || !/\.(csv|pdf|xlsx|tsv)$/i.test(f.name)))
+      if (all.some((f) => !f.size || !/\.(csv|pdf|xlsx|xls|tsv|ppt|pptx|docx)$/i.test(f.name)))
         return this.hint("请添加非空的 PDF、Excel、CSV、TSV、PPT、PPTX 或 DOCX 文件");
       if (!this.files.length) this.quick = false;
+      this.inheritChoice();
       this.files = all;
       this.uploadKey = "";
     },
@@ -1169,7 +1198,8 @@ const app = createApp({
           (r.returned || r.model || "离线"),
         "",
       ];
-      if (r.formal) lines.push("## " + (r.validated ? "正式报告" : "报告草稿"), "", r.formal, "", "## 脚本初筛线索", "");
+      if (r.autonomous) lines.push(r.formal);
+      else if (r.formal) lines.push("## " + (r.validated ? "正式报告" : "报告草稿"), "", r.formal, "", "## 脚本初筛线索", "");
       for (const f of r.findings)
         lines.push(
           "## " + f.id + " " + f.title,
@@ -1226,20 +1256,27 @@ const app = createApp({
             x.answer,
           );
       }
+      if (r.rules?.length) {
+        lines.push("", "## 规则核验依据");
+        for (const x of r.rules) {
+          lines.push("", "### "+x.id+" · "+x.title+" · "+x.state, "", x.scope||"", x.reason, x.link||"", x.gap||"");
+          for (const a of x.actions||[]) lines.push("", a.key+" · "+a.file+" · "+a.pages.join(",")+" · "+a.action+" → "+a.result, "> "+a.quote);
+        }
+      }
       const link = document.createElement("a");
       link.href = URL.createObjectURL(
-        new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" }),
+        new Blob([this.fileText(lines.join("\n"),true)], { type: "text/markdown;charset=utf-8" }),
       );
-      link.download = "facutality-审查报告.md";
+      link.download = this.reportFilename("md");
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 3000);
     },
     download(r) {
       const a = document.createElement("a");
       a.href = URL.createObjectURL(
-        new Blob([JSON.stringify(r, null, 2)], { type: "application/json" }),
+        new Blob([JSON.stringify({...r, original_files:(this.opened?.files||this.run?.files||[]).map(({alias,name})=>({alias,name}))}, null, 2)], { type: "application/json" }),
       );
-      a.download = "facutality-审查报告.json";
+      a.download = this.reportFilename("json");
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     },
@@ -1250,7 +1287,9 @@ const app = createApp({
       if (this.page !== "复核收件箱" || (reload && this.opened?.id !== s.id))
         return;
       s.opened = true;
-      this.opened = { ...row, name: s.name };
+      // A submission grants access to selected documents, not the submitter’s private filenames.
+      const files = row.files.map((f, i) => ({...f, name: f.name || ((f.alias.endsWith(".pdf") ? "论文" : "附件") + " " + (i+1) + "." + f.alias.split(".").at(-1))}));
+      this.opened = { ...row, files, name: s.name };
       if (!reload) {
         this.readerOn = true;
         this.question = "";
@@ -1315,7 +1354,7 @@ const app = createApp({
             pair.model_id !== this.modelId || pair.skill_id !== this.skillId
               ? "已完成上一组合的试跑"
               : r.result
-                ? "试跑通过 · 检出均值差异 · " +
+                ? r.result.autonomous ? "Runner 已交付 · "+r.result.turns+" 轮模型响应 · "+r.result.session_tools+" 次工具返回\n"+r.result.interpretation.slice(0,280) : "试跑通过 · 检出均值差异 · " +
                   (r.result.response_mode || "离线") +
                   "\n" +
                   r.result.interpretation.slice(0, 280)
@@ -1329,7 +1368,11 @@ const app = createApp({
         this.testing = false;
       }
     },
+    syncStages() {
+      if (this.maxStages) Object.assign(this.spec, {tool_limit:this.spec.limit, unit_limit:this.spec.limit});
+    },
     applyBudget() {
+      this.maxStages = true;
       this.autoBudget = true;
       const [context, limit] = this.budget;
       Object.assign(this.spec, {context, limit, tool_limit: limit, unit_limit: limit});
@@ -1347,7 +1390,7 @@ const app = createApp({
               (this.isModel
                 ? {
                     protocol: "chat",
-                    timeout: 210,
+                    timeout: 900,
                     auth: "bearer",
                     stream: true,
                     token_field: "max_tokens",
@@ -1374,11 +1417,13 @@ const app = createApp({
       }
       if (this.isModel) {
         const m=this.edit.spec;
-        m.timeout ??= 210;
+        m.timeout ??= 900;
         m.parallel ??= 4;
         m.chunk_bytes ??= 21000;
         m.unit_limit ??= m.limit;
         m.tool_limit ??= m.limit;
+        this.maxStages = m.unit_limit >= m.limit && m.tool_limit >= m.limit;
+        this.syncStages();
         m.temperature ??= null;
       }
       else {
@@ -1388,11 +1433,15 @@ const app = createApp({
       this.createAndUse = false;
       this.modal = this.isModel ? "模型配置" : "Skill 配置";
     },
+    executorName(id) {
+      return ({messages:"Claude Code",claude:"Claude Code",chat:"Codex",responses:"Codex",codex:"Codex",offline:"离线复算"})[id] || "未知";
+    },
     protocol() {
       this.spec.auth = this.spec.protocol === "messages" ? "api_key" : "bearer";
       this.spec.no_thinking = false;
       this.spec.token_field = "max_tokens";
       if (this.autoBudget) this.applyBudget();
+      if (this.isModel) this.syncStages();
     },
     async saveProfile() {
       if(this.isModel){
@@ -1482,7 +1531,20 @@ app.component("review-text", {
   props: ["text", "report"],
   render() { return Reports.render(this); },
 });
-app.component("audit-report", { props: ["r"], template: "#report" });
+app.component("audit-report", {
+  props: ["r"],
+  template: "#report",
+  data: () => ({ruleFilter:"", ruleQuery:""}),
+  watch: {r(){ this.ruleFilter=""; this.ruleQuery=""; }},
+  computed: {
+    filteredRules(){
+      const term = this.ruleQuery.trim().toLowerCase();
+      return (this.r.rules||[]).filter(x =>
+        (!this.ruleFilter || this.ruleFilter===x.state) &&
+        (!term || [x.id,x.title,x.scope,x.reason,x.gap].join(" ").toLowerCase().includes(term)));
+    },
+  },
+});
 app.config.errorHandler = (err, vm) => {
   vm?.$root?.hint?.(err.message || "操作失败");
   console.error(err.message);

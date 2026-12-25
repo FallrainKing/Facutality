@@ -78,14 +78,18 @@ def test_default_full_and_explicit_quick(sender, monkeypatch):
                  if p["kind"] == "skill" and p["spec"].get("scope", "all") == "all")
     files = {"files": ("test.csv", b"score\n2\n", "text/csv")}
 
-    async def index(j, args):
-        return {"01.csv": [{"page": 1, "text": "score\n2\n", "images": []}]}
+    from app import sessions
+    outgoing = []
 
-    monkeypatch.setattr(runner.agent, "index", index)
-    for fields, full, auto in [
-        ({}, True, True),
-        ({"mode": "full", "goal": "重点核对样本量"}, True, False),
-        ({"mode": "quick"}, False, False),
+    async def execute(job, cfg, plan):
+        outgoing.append((job["id"], cfg["model"], plan["goal"],plan["depth"]))
+        return {"autonomous":True}
+
+    monkeypatch.setattr(sessions, "execute", execute)
+    for fields, full in [
+        ({}, True),
+        ({"mode": "full", "goal": "重点核对样本量"}, True),
+        ({"mode": "quick"}, False),
     ]:
         request = dict(headers={"Idempotency-Key": uuid4().hex}, files=files,
                        data={"model_id": mid, "skill_ids": [skill], **fields})
@@ -96,12 +100,9 @@ def test_default_full_and_explicit_quick(sender, monkeypatch):
         status = "/v1/runs/" + j
         row = client.get(status).json()
         assert row["plan"]["depth"] is full
-        assert row["plan"]["auto_start"] is auto
-        if full:
-            run(j)
-            row = client.get(status).json()
-            assert row["state"] == ("queued" if auto else "planned")
-            assert row["plan"]["context"] and row["plan"]["steps"]
+        assert row["plan"]["auto_start"] and row["plan"]["autonomous"]
+        assert run(j)["autonomous"]
+        assert outgoing[-1] == (j,"test-model",fields.get("goal",""),full)
         assert client.post(status + "/cancel", json={}).is_success
 
 
@@ -123,3 +124,72 @@ def test_switch_provider_for_followup(sender):
     finish(result.json()["id"], {"text": "OK"})
     assert client.delete(path).is_success
     assert client.get(path + "/reports").status_code == 404
+
+
+def test_switch_api_then_skill_preserves_earlier_snapshots(sender):
+    """One session, identical uploads. Change only one profile at a time."""
+    from app.executors import ENGINES
+
+    client, _, first = sender
+    with db(True) as c:
+        course = one(c, "SELECT id FROM courses")["id"]
+        cfg = json.loads(one(c, "SELECT payload FROM profiles WHERE id=?", first)["payload"])
+        second = profile(c, course, "model", "messages-demo", cfg | {"protocol": "messages"})
+    skills = client.get("/v1/library").json()["profiles"]
+    standard, focused = (
+        next(p["id"] for p in skills if p["kind"] == "skill" and p["spec"]["scope"] == scope)
+        for scope in ("all", "average")
+    )
+    sid = client.post("/v1/sessions", json={}).json()["id"]
+    path = "/v1/sessions/" + sid
+    snapshots = {}
+    for mid, skill, engine, scope in [
+        (first, standard, "codex", "all"),
+        (second, standard, "claude", "all"),
+        (second, focused, "claude", "average"),
+    ]:
+        response = client.post(
+            path + "/batches", headers={"Idempotency-Key": uuid4().hex},
+            files={"files": ("measurement.csv", b"score\n1\n2\n3\n", "text/csv")},
+            data={"model_id": mid, "skill_ids": [skill], "mode": "quick"},
+        )
+        assert response.status_code == 202
+        j = response.json()["id"]
+        row = client.get("/v1/runs/" + j).json()
+        assert (row["model_id"], row["skill_ids"]) == (mid, [skill])
+        assert (ENGINES[row["mode"]], row["scope"]) == (engine, scope)
+        finish(j, {"findings": [], "skill": row["skill"]})
+        with db() as c:
+            snapshots[j] = one(c, "SELECT config,result FROM jobs WHERE id=?", j)
+            for old, expected in snapshots.items():
+                assert one(c, "SELECT config,result FROM jobs WHERE id=?", old) == expected
+    assert len(snapshots) == 3
+    assert client.delete(path).is_success
+    with db(True) as c:
+        c.execute("DELETE FROM profiles WHERE id=?", (second,))
+
+
+def test_owner_original_names_and_duplicate_files(sender):
+    from urllib.parse import unquote
+
+    client, _, mid = sender
+    path = "/v1/sessions/" + client.post("/v1/sessions", json={}).json()["id"]
+    name = "原始数据 (v2)_test.csv"
+    data = [b"x,y\n1,2", b"x,y\n3,4"]
+    response = client.post(
+        path + "/batches",
+        headers={"Idempotency-Key": uuid4().hex},
+        data={"model_id": mid},
+        files=[("files", (name, d, "text/csv")) for d in data],
+    )
+    assert response.status_code == 202, response.text
+    j = response.json()["id"]
+    item = next(r for r in client.get(path + "/reports").json() if r["id"] == j)
+    assert [f["name"] for f in item["files"]] == [name, name]
+    assert item["model_id"] == mid and item["display"] == "external"
+    assert len({f["alias"] for f in item["files"]}) == 2
+    for entry, content in zip(item["files"], data, strict=True):
+        file = client.get("/v1/papers/" + j + "/" + entry["alias"])
+        assert file.content == content
+        assert name in unquote(file.headers["content-disposition"])
+    finish(j, {})

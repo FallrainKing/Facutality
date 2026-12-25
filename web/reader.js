@@ -91,7 +91,7 @@ function registerReader(app) {
         });
         try {
           await engine.load({
-            title: alias,
+            title: this.active?.name || alias,
             pdf_url: this.source,
             file_version: this.active.sha256,
           });
@@ -227,7 +227,7 @@ function registerReader(app) {
         const s = this.selection;
         this.$emit(
           "quote",
-          this.alias +
+          (this.active?.name || this.alias) +
             " 第 " +
             s.page +
             " 页「" +

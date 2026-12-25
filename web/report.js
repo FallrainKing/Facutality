@@ -6,6 +6,25 @@ const Reports = (() => {
   const tags = new Set("p h1 h2 h3 h4 h5 h6 strong em s ul ol li blockquote table thead tbody tr th td".split(" "));
   const citation = /\b[A-Z]{1,4}\d{3,}\b|第\s*\d+(?:\s*[/、,，–—-]\s*\d+)*\s*页|\bp{1,2}\.\s*\d+(?![\d.])/gi;
 
+  function display(value, files = [], markdown = false) {
+    if (typeof value !== "string") return value;
+    const names = new Map(files.filter(f => f.name).map(f => {
+      const same = files.filter(v => v.name === f.name);
+      const suffix = same.length > 1 ? "（" + (same.indexOf(f)+1) + "）" : "";
+      return [f.alias, f.name + suffix];
+    }));
+    return value.replace(/(?<![A-Za-z0-9_.-])\d{2,}\.[A-Za-z0-9]+(?![A-Za-z0-9_-])/g, key => {
+      const name = names.get(key);
+      if (!name) return key;
+      return markdown ? name.replace(/[\\\[\]()*_~<>#|`]/g, "\\$&") : name;
+    });
+  }
+
+  function concerns(r) {
+    if (!r?.formal) return null;
+    return new Set([...r.formal.matchAll(/^##\s+Concern\s+(F-\d+)\b/gmi)].map(x => x[1])).size;
+  }
+
   function index(report, files) {
     const aliases = new Set(files.map(f => f.alias));
     const pages = new Set((report?.coverage?.pages || []).map(p => p.file + ":" + p.page));
@@ -64,6 +83,7 @@ const Reports = (() => {
 
   function render(vm) {
     const h = Vue.h, root = vm.$root;
+    const show = s => root.fileText ? root.fileText(s) : s;
     const guide = vm.report && root.modal !== "确认提交" ? root.guide : null;
     const tokens = guide && vm.text === guide.source ? guide.tokens : md.parse(vm.text || "", {});
     const stack = [{ nodes: [] }];
@@ -91,17 +111,17 @@ const Reports = (() => {
       else if (t.type === "softbreak") put("\n");
       else if (t.refs) {
         for (const part of t.refs) {
-          if (typeof part === "string") put(part);
+          if (typeof part === "string") put(show(part));
           else put(h("button", {
             type:"button", class:"ref-link", "data-ref":part.ref.id,
-            title:part.ref.file + " · 第 " + part.ref.page + " 页",
+            title:show(part.ref.file) + " · 第 " + part.ref.page + " 页",
             onClick:() => root.focusGuide(part.ref),
           }, part.text));
         }
-      } else put(t.type === "code_inline" ? h("code", t.content) : t.content);
+      } else put(t.type === "code_inline" ? h("code", show(t.content)) : show(t.content));
     };
     tokens.forEach(write);
     return h("div", {class:"review-text"}, stack[0].nodes);
   }
-  return { index, render };
+  return { index, render, display, concerns };
 })();

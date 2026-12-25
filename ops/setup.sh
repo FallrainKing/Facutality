@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 test "$PWD" = "$HOME/facutality" || { echo 'Adjust unit paths before changing the deployment directory.'; exit 1; }
 command -v bwrap >/dev/null
 command -v prlimit >/dev/null
+if [ -z "${FAC_CLI_DIR:-}" ]; then bash ops/install-executors.sh; fi
 commit=f54a6113006f7578bd8e66910e4c45d8c3cfa109
 dir=skills/ai-gengtongxue
 if [ ! -e "$dir" ]; then

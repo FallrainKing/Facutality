@@ -143,7 +143,7 @@ def test_errors(code):
 
         with patch.object(g, "secret", return_value="testkey"):
             asyncio.run(
-                g.complete(
+                g.forward(
                     dict(
                         url="https://gateway.example/team/v1",
                         protocol="chat",
@@ -231,3 +231,35 @@ def test_strict_model(monkeypatch, option, code):
         asyncio.run(investigate.call("id", cfg | {option: True}, "test", "hello"))
     assert exc.value.code == code and rows[0]["call_id"] == rows[1]["call_id"]
     assert rows[1]["error"] == code
+
+
+@pytest.mark.parametrize("protocol,tail", [
+    ("responses", "/responses"),
+    ("chat", "/chat/completions"),
+    ("messages", "/messages"),
+])
+def test_versioned_gateway(protocol, tail):
+    from app.gateway import endpoint
+
+    base = "https://gateway.example/service/v3"
+    for raw in [base, base + "/", base + tail]:
+        assert endpoint(protocol, raw) == base + tail
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_responses_sentinel_needs_completion(completed):
+    from app.gateway import parse, GatewayError
+
+    stream = 'data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+    if completed:
+        stream += 'data: {"type":"response.completed","response":{"status":"completed","model":"test","usage":{"input_tokens":12,"output_tokens":1}}}\n\n'
+    stream += "data: [DONE]\n\n"
+    meta = {}
+    run = parse(httpx.Response(200, content=stream), "responses", meta)
+    if completed:
+        assert asyncio.run(run) == ("ok", True)
+        assert meta == dict(returned="test", input_tokens=12, output_tokens=1)
+    else:
+        with pytest.raises(GatewayError) as err:
+            asyncio.run(run)
+        assert err.value.code == "incomplete"

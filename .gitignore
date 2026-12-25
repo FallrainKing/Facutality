@@ -27,3 +27,20 @@ ops/*.service.d/
 backups/
 uploads/
 reports/
+
+# Local review inputs, exports, acceptance captures and private profiles
+/output/
+/qa-*/
+/test-results/
+/playwright-report/
+/screenshots/
+/artifacts/
+*.pdf
+*.pptx
+*.xlsx
+*.zip
+*.jsonl
+*.har
+*.local.json
+*.local.toml
+*.secrets.*

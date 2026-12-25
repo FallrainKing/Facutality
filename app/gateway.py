@@ -1,4 +1,4 @@
-"""Only model egress path. Both the canary and review jobs call complete()."""
+"""Credential boundary for the CLI relay. No direct inference entry point."""
 
 import asyncio
 import ipaddress
@@ -75,7 +75,8 @@ def endpoint(protocol, raw):
     ):
         raise GatewayError("protocol", "请求路径与所选协议不一致，请确认接口类型。")
     if not p.endswith(tail):
-        p += ("" if p.endswith("/v1") else "/v1") + tail
+        # Preserve a provider's explicit version, including OpenAI-compatible v3.
+        p += ("" if re.search(r"/v[0-9]+$", p) else "/v1") + tail
     if "/v1/v1/" in p or p.count(tail) > 1:
         raise GatewayError("duplicate", "地址包含重复端点。")
     return "https://" + u.netloc + p
@@ -205,8 +206,11 @@ async def parse(resp, protocol, meta=None):
         s = line[5:].strip()
         if not s:
             continue
-        if protocol == "chat" and s == "[DONE]":
-            finish = True
+        if s == "[DONE]" and protocol in ("chat", "responses"):
+            # A sentinel terminates transport only. Responses must have its
+            # own response.completed event to certify a complete answer.
+            if protocol == "chat":
+                finish = True
             break
         data = json.loads(s)
         metadata(data, meta)
@@ -216,6 +220,11 @@ async def parse(resp, protocol, meta=None):
             if data.get("type") == "response.output_text.delta":
                 chunks.append(data["delta"])
             if data.get("type") == "response.completed":
+                final = data.get("response") or {}
+                if final.get("status", "completed") != "completed":
+                    raise GatewayError("incomplete", "Responses 返回不完整")
+                if not chunks and final.get("output"):
+                    chunks.append(text_json(final, protocol))
                 finish = True
             if data.get("type") in ("response.failed", "response.incomplete"):
                 raise GatewayError("incomplete", "Responses 返回不完整")
@@ -252,7 +261,7 @@ async def parse(resp, protocol, meta=None):
     return answer.strip(), stream
 
 
-async def complete(cfg, prompt, transport=None):
+async def forward(cfg, prompt, transport=None, *, session=None):
     url = endpoint(cfg["protocol"], cfg["url"])
     token = secret(cfg["key"], True)
     if not token and not local(url):
@@ -292,6 +301,9 @@ async def complete(cfg, prompt, transport=None):
         )
     if cfg["protocol"] == "messages" and cfg.get("no_thinking"):
         payload["thinking"] = {"type": "disabled"}
+    if session is not None:
+        from . import session_wire
+        payload=session_wire.payload(cfg,session)
     try:
         async with asyncio.timeout(cfg.get("timeout", 210)):
             # Connect to the validated address without a second DNS lookup. TLS uses the original name.
@@ -344,6 +356,15 @@ async def complete(cfg, prompt, transport=None):
                         error.meta = meta
                         raise error
                     try:
+                        if session is not None:
+                            buf=bytearray()
+                            async for chunk in resp.aiter_bytes():
+                                if len(buf)+len(chunk)>24*1024*1024:
+                                    raise GatewayError("size","执行器响应超过限制。")
+                                buf.extend(chunk)
+                            wire=buf.decode()
+                            if token:wire=wire.replace(token,"[hidden]")
+                            return session_wire.unpack(wire,cfg["protocol"],meta,session.get("stream",False))
                         text, stream = await parse(resp, cfg["protocol"], meta)
                     except GatewayError as exc:
                         exc.meta = meta
