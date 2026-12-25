@@ -38,6 +38,7 @@ reports/
 *.pdf
 !/docs/user-guide.zh-CN.pdf
 *.pptx
+!/docs/user-guide.zh-CN.pptx
 *.xlsx
 *.zip
 *.jsonl

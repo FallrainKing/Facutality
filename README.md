@@ -1,123 +1,82 @@
-# Facutality 3.0
+# Facutality 3.1
 
-Submit a manuscript with its supporting data, answer questions in a versioned discussion, and receive a decision from a reviewer. Each administrator manages a separate workspace, model connection, Skill library and member list. Only reviewers can open automated findings and execution records.
+Facutality is a self-hosted workspace for manuscript submissions and human review. Authors upload a manuscript and supporting files, answer questions and submit revisions in one conversation. Reviewers use a private AI report to check the original material before they publish feedback or make a decision.
 
-See [deployment, migration and testing](v3/README.md) for the Docker Compose and MySQL edition. The platform operator creates administrators. Members register using an invitation from their administrator.
+**User guide in Simplified Chinese**　[Read the PDF](docs/user-guide.zh-CN.pdf) · [Download the editable PowerPoint](docs/user-guide.zh-CN.pptx)
 
-## Legacy 2.x documentation
+[Deployment and migration](v3/README.md) · [Skill output schemas](v3/contract/) · [Integration tests](v3/tests/test_flow.py)
 
-The guide and instructions below describe the earlier individual-review workflow.
+## How a submission moves through review
 
-Facutality helps researchers check papers against the evidence they report. Ask a question or upload a manuscript and optional data, then follow each finding back to the source page. You can keep a review private or send a report to an administrator for a second opinion.
+1. **Submit.** A member opens a new submission and attaches the manuscript and supporting data. Each new submission or revision creates a version and starts a review if a model connection and a trusted Skill are available. A normal reply, even with attachments, stays in the discussion.
+2. **Review privately.** An administrator opens the internal review card in the thread. The paper tab puts the original PDF beside the report, evidence and execution history. A follow-up runs separately against the same version and can incur additional charges.
+3. **Discuss.** A reviewer can insert selected report text into a Tiptap draft, edit it and send a question. The author sees the published message. Internal notes and AI follow-ups stay private.
+4. **Decide.** Asking a question keeps the thread open. Approval or rejection closes it. Approval records the reviewer's decision within Facutality and does not submit a paper to a journal.
 
-[User guide (PDF, Simplified Chinese)](docs/user-guide.zh-CN.pdf) — Follow illustrated steps to review a paper, verify tool activity, share reports, and manage API connections and Skills.
+## Access by role
 
-## Review a paper
-
-1. **Start a session.** Send a message for a private conversation, or upload PDF, DOCX, PPTX, PPT, XLSX, XLS, CSV or TSV files. Each round accepts up to 10 files totaling 50 MB.
-2. **Select an API and one or more Skills.** Send the original files together. Add optional instructions in the composer. The default mode requests a complete review.
-3. **Inspect the session.** Run history records model receipts, observed file reads and tool outcomes. The selected agent decides which tools to use and how to organize the review.
-4. **Export or share.** Download the report or its evidence bundle. Preview the report and choose which original files to share before submitting it.
-
-### Whole-document review and recovery
-
-Online reviews run as one isolated CLI session per task. The agent can use the original files, a local extraction helper for PDFs and office documents, and approved package attachments. An access event establishes only that a file was read. It does not measure page coverage or establish scientific correctness.
-
-Pause takes effect between model requests. Continue resumes the same live process. A worker restart ends that process and records an interruption without automatically resending requests. A fresh review incurs new usage. The separate offline calculator remains available explicitly.
-
-### Choose a model and review skills
-
-Use the selectors beside the send button to switch the API connection or type `/` to choose skills. You can combine up to eight skills with the same review scope. Their instructions are applied in selection order. Changing the selection for a follow-up leaves the original report unchanged.
-
-Administrators can create, copy, edit, and delete profiles in Settings. New profiles are private to administrators until shared or set as the default. Test an external connection before sharing it. Editing the default creates a new version. Switch to a different default before removing the old one.
-
-Administrators can enter an internal HTTPS model endpoint directly in Settings. No server-side allowlist is required. The runner must be able to reach the endpoint and verify its TLS certificate. The gateway blocks loopback, link-local, multicast and reserved destinations except for the built-in local model connections.
-
-New models use capacity presets for recognized IDs. Custom gateways can have different limits. A saved key is shown as a mask. Leave the field blank to keep the key when the URL, protocol and authentication method are unchanged.
-
-### Online execution
-
-| Saved protocol | Required executable | Upstream request |
+| Role | Scope | Actions |
 | --- | --- | --- |
-| OpenAI Chat Completions | Codex | Chat Completions via a Responses adapter |
-| OpenAI Responses | Codex | Responses |
-| Anthropic Messages | Claude Code | Messages |
+| Member (2) | Own submissions | Upload, see processing status or a sanitized error, reply, revise and read decisions |
+| Administrator (1) | One domain | Review submissions, ask the agent follow-up questions, manage members, models and Skills, and inspect usage |
+| Platform administrator (0) | All domains | Create domains and their administrators, manage the user tree, inspect threads and reports, moderate discussions and compare activity |
 
-Install both pinned CLIs with `bash ops/install-executors.sh` on Linux x86-64 before upgrading. Fresh setup includes this step. The service also accepts a trusted `FAC_CLI_DIR` containing the two executables. Test each profile after upgrading. If an executable is unavailable, online requests fail closed. Offline calculations remain available separately.
-
-For online reviews and sample runs, the worker mounts frozen inputs and Skill directories read-only. Codex or Claude Code executes commands inside a disposable Linux namespace. The relay supplies the selected model with the conversation, tools and their results. The provider key stays on the host. CLI network access is limited to a local relay with a fixed provider destination. A standalone connection probe or text reply uses a separate single-turn path.
-
-The agent writes a UTF-8 report to `output/report.md`. The worker checks for tool results, access to all required entry points and originals, and the presence of a nonempty report. It does not impose a specific review checklist or generate missing findings. Packaged scripts can validate their own report format. A failed online review cannot silently substitute offline checks.
-
-### Read and export a report
-
-Open a review and select the report tab. The local markdown-it renderer formats the final report. Click a linked page or finding to navigate to the corresponding PDF. Margin markers jump back to the report. Highlights indicate known evidence rectangles. A page-only marker identifies a citation without claiming a precise text match. Automatic markers are separate from private notes.
-
-Download the PDF for a typeset report with findings and coverage. Markdown includes intermediate records and JSON preserves the structured data. Administrators download the submitted snapshot after accepting it. Export runs locally on the server and requires Pango and Chinese fonts (for example, Noto Sans CJK SC).
-
-Session, round, inbox and settings pages have independent URLs. A reverse proxy must forward these paths to the web service. Existing authorization still applies to every linked resource.
-
-### Import and download a Skill package
-
-Administrators can select **Load Skill** in the Skill library and upload a ZIP containing `SKILL.md` at the root or inside a folder. Each directory with its own `SKILL.md` (case-insensitive) defines one Skill. Files belong to the nearest enclosing Skill directory. Check the preview, inspect the attachment paths, rename or deselect entries as needed, and confirm. Markdown, TXT, and JSON files are also accepted.
-
-For example, a single package might contain:
-
-```text
-table-check/
-  SKILL.md
-  scripts/check.py
-  references/rules.md
-  assets/example.csv
-```
-
-**Download ZIP** exports one Skill. Select several checkboxes to export a collection with a separate folder for each Skill. Downloads contain the current instructions, the review options in the reserved file `.facutality.json`, and any stored attachments with their relative paths. Older text-only profiles export the instructions and options available in the library. Editing or copying a profile retains its attachments.
-
-Review attachments before enabling a package. Approved versions can run scripts inside the isolated workspace. Compatible offline tools can also provide dependency checks and self-tests. A generic package receives a structural check only. Never package credentials. Treat generated HTML and scripts as untrusted.
-
-For online sessions, instructions live in `skills/<number>/SKILL.md`. The editable instruction body and relative attachments are versioned at submission. The runner can read files, use the supplied Python environment, call package scripts and write deliverables. The output collector allows up to 300 supported files and 24 MiB in total. Tool results and reference content may be sent to the configured provider. External literature lookups are disabled.
-
-### Verify actual model use
-
-The connection test checks a fresh random challenge. Choose the profile by short ID, then inspect Run history for each review. Compare request and response model IDs, time, upstream ID when provided, output budget, and measured token usage with your provider dashboard. A connection test alone provides no evidence of a review. Usage totals include retained successful responses only. Strict model and usage checks are optional for providers with aliases or incomplete metadata. Configure output below context and within provider limits. The profile output limit applies to each agent request. A large configured maximum cannot increase a provider's capacity.
-
-A batch accepts up to 20 Skills and 50 MB of uploads, with a 40 MB unpacked limit and up to 2,000 entries. Use stored or deflated ZIP files without encryption, symlinks, or unsafe paths. Each instruction body has a 24,000-character limit.
-
-### Delete a session
-
-Use the delete action in the sidebar or session list. Finish or cancel running tasks first. Deletion removes private messages, unsubmitted reviews, and their attachments. Submitted reviews and their associated materials remain available for the administrator's review under the original sharing permissions. Archive the session instead if you want to restore it later.
-
-### Try a small example
-
-Upload [the sample CSV](examples/average.csv) and ask whether the reported averages use equal weights. The four values in the `Test` row are 86, 88, 84, and 86. Their arithmetic mean is 86, while the table reports 87.5. A reviewer should check the weighting rule before deciding whether the reported value is wrong.
-
-## Interpreting coverage
-
-The chosen Skill defines the method, coverage categories and output format. Review its evidence before relying on a conclusion. A recorded tool result can be an error. An API success only indicates a response. A format check cannot establish that every task was completed or that misconduct occurred.
-
-## Privacy and collaboration
-
-- Users and administrators share the same review workspace. Administrators can also manage members, configure models and review skills, and respond to submitted reports.
-- Sending a message or starting a review uses the selected model without a separate confirmation. An external provider may receive conversation history, extracted manuscript text, reference entries, table contents, and supporting data. Reference checks run locally even when the model reads the bibliography pages.
-- A shared report can contain excerpts, numerical results, and model comments. Private chat history and personal annotations stay out of the submission. Review the attachment choices before sharing.
+Each domain manages its own credentials and review defaults. Only the domain administrator can change its model connections and Skills. Account names and private contact details are separate from the author information reported by a Skill.
 
 ## Architecture
 
-The Vue interface combines a PDF.js reader with session-based chat. FastAPI persists jobs and frozen Skill selections. A separate worker dispatches an entire workspace to the selected CLI, collects artifacts and provides traceable outcomes. Reports from earlier releases remain readable.
-
-## Development
-
-Set `FAC_INITIAL_MODEL` before initializing a new database to match your local server's model alias. Set `FAC_TEST_MODEL` when running live integration tests. Both default to `local-model`. Existing model profiles are stored separately and remain unchanged.
-
-The worker requires Linux, Python 3.12, Bubblewrap, and `prlimit`. To run the focused tests from the repository root, create a virtual environment and install the pinned dependencies.
-
-```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.lock
-python -m pytest -q tests/test_depth.py tests/test_gateway.py tests/test_assets.py tests/test_executors.py
+```mermaid
+flowchart LR
+  UI["Vue, Tiptap and PDF.js"] <--> API["FastAPI"]
+  API <--> DB[("MySQL 8.4")]
+  API <--> Store["Original files"]
+  DB <--> Worker["Review worker"]
+  Store --> Worker
+  Worker --> Broker["Host launcher"]
+  Broker --> Task["Isolated task container"]
+  Task <-->|"CLI requests and replies"| Worker
+  Worker <--> Gateway["Model gateway"]
+  Gateway <--> Provider["Configured model service"]
 ```
 
-These tests cover document processing, model adapters, and web assets. The integration suite additionally needs the review skill and a configured model service. The [setup script](ops/setup.sh) installs user services on a fresh Linux host. Review the [example proxy configuration](ops/nginx.example.conf) and service templates before deploying.
+FastAPI checks the caller's domain and submission permissions. MySQL stores versioned discussions, job snapshots, event records and private artifacts. The worker supplies the selected Skill and original inputs to a fresh task container. The container has no direct network access. The gateway handles upstream credentials and forwards model requests.
 
-Keep credentials, original files, generated reports, and environment-specific settings outside version control.
+| Configured protocol | Runner |
+| --- | --- |
+| OpenAI Responses | Codex |
+| OpenAI Chat Completions | Codex through the chat adapter |
+| Anthropic Messages | Claude Code |
+
+The execution record distinguishes the requested model from the identifier the provider returns. Check both identifiers, tool results and report delivery when diagnosing a run. Usage totals reflect provider responses. Reconcile costs with the provider's billing records.
+
+## What the Skill supplies
+
+The selected Skill owns document parsing, review criteria, evidence selection and annotation coordinates. Facutality schedules the work, checks the output and displays what the Skill delivers. The platform does not run a separate document extraction step to fill in missing fields.
+
+| File | Location | Effect |
+| --- | --- | --- |
+| `SKILL.md` | Skill package | Instructions for the runner. Include any required scripts and reference files in the same package. |
+| `report.md` | Output root | Required, nonempty UTF-8 report for a successful review |
+| [`paper.json`](v3/contract/paper.schema.json) | Output root, optional | Title, authors, affiliations, abstract and field provenance |
+| [`review.json`](v3/contract/review.schema.json) | Output root, optional | Findings, evidence, limitations and declared rule outcomes |
+| [`ruleset.json`](v3/contract/ruleset.schema.json) | Skill package root | Required for structured review. Defines the versioned rule list. |
+
+The runner reads originals in `/work/input/` and the selected package in `/work/skills/1/`. It writes deliverables to `/work/output/`. These are paths inside a disposable task.
+
+The two optional 1.1 outputs can work independently. Each identifies the source PDF by its task filename and SHA-256 digest. Page numbers start at one. A page reference supports navigation. Valid normalized rectangles add highlights. Missing or invalid enhancements leave a valid Markdown report readable.
+
+A successful job means the report was delivered. It does not certify that every check ran or establish misconduct. Reviewers should verify findings against the original material and record any remaining uncertainty.
+
+## Getting started
+
+Use the [3.1 deployment guide](v3/README.md) to prepare a Linux host, Docker Compose, MySQL and the two CLI executables. The initial setup creates a platform account. Create a domain administrator, then sign in as that administrator to configure a model, enable a trusted Skill and invite members. Keep private configuration, credentials, manuscripts, generated reports and backups outside this checkout.
+
+For a local frontend build with Node.js 22 or later, run the following from the repository root.
+
+```sh
+cd v3/frontend
+npm ci
+npm run build
+```
+
+For backend checks, run the integration suite on an isolated, migrated database as described in the deployment guide. The 3.1 application lives in [v3](v3/). It shares runner code with [app](app/). The earlier standalone web client and installation scripts target the 2.x workflow.
