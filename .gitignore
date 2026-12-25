@@ -36,6 +36,7 @@ reports/
 /screenshots/
 /artifacts/
 *.pdf
+!/docs/user-guide.zh-CN.pdf
 *.pptx
 *.xlsx
 *.zip

@@ -2,6 +2,8 @@
 
 Facutality helps researchers check papers against the evidence they report. Ask a question or upload a manuscript and optional data, then follow each finding back to the source page. You can keep a review private or send a report to an administrator for a second opinion.
 
+[User guide (PDF, Simplified Chinese)](docs/user-guide.zh-CN.pdf) — Follow illustrated steps to review a paper, verify tool activity, share reports, and manage API connections and Skills.
+
 ## Review a paper
 
 1. **Start a session.** Send a message for a private conversation, or upload PDF, DOCX, PPTX, PPT, XLSX, XLS, CSV or TSV files. Each round accepts up to 10 files totaling 50 MB.
