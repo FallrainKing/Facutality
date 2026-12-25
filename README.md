@@ -1,4 +1,12 @@
-# Facutality
+# Facutality 3.0
+
+Submit a manuscript with its supporting data, answer questions in a versioned discussion, and receive a decision from a reviewer. Each administrator manages a separate workspace, model connection, Skill library and member list. Only reviewers can open automated findings and execution records.
+
+See [deployment, migration and testing](v3/README.md) for the Docker Compose and MySQL edition. The platform operator creates administrators. Members register using an invitation from their administrator.
+
+## Legacy 2.x documentation
+
+The guide and instructions below describe the earlier individual-review workflow.
 
 Facutality helps researchers check papers against the evidence they report. Ask a question or upload a manuscript and optional data, then follow each finding back to the source page. You can keep a review private or send a report to an administrator for a second opinion.
 

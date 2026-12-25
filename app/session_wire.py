@@ -177,7 +177,17 @@ def encode(events):
 
 
 def unpack(raw, protocol, meta, stream):
+    def usable(item):
+        if not isinstance(item, dict):
+            return False
+        if item.get("type") in ("tool_use", "function_call", "custom_tool_call"):
+            return bool(item.get("name"))
+        return bool(str(item.get("text") or "").strip()) or any(
+            usable(c) for c in item.get("content") or []
+        )
+
     claude = protocol == "messages"
+    meaningful = False
     if raw.lstrip().startswith("{"):
         data = json.loads(raw)
         if "error" in data:
@@ -189,6 +199,9 @@ def unpack(raw, protocol, meta, stream):
             stop("max_tokens")
         if not claude and data.get("status") != "completed":
             raise GatewayError("incomplete", "模型回复中断。")
+        meaningful = any(
+            usable(c) for c in data.get("content" if claude else "output", [])
+        )
         raw = encode(expand(data, claude)) if stream else dump(data)
     else:
         done = False
@@ -198,6 +211,16 @@ def unpack(raw, protocol, meta, stream):
             e = json.loads(line[5:])
             metadata(e, meta)
             t = e.get("type")
+            meaningful |= (
+                usable(e.get("item"))
+                or usable(e.get("content_block"))
+                or usable(e.get("delta"))
+                or any(usable(c) for c in (e.get("response") or {}).get("output", []))
+                or (
+                    t == "response.output_text.delta"
+                    and bool(str(e.get("delta") or "").strip())
+                )
+            )
             if t in ("error", "response.failed", "response.incomplete"):
                 raise GatewayError("incomplete", "模型回复中断或输出超过限制。")
             if (
@@ -211,6 +234,8 @@ def unpack(raw, protocol, meta, stream):
             raise GatewayError("incomplete", "模型流未正常结束。")
         if not stream:
             raise GatewayError("format", "模型忽略了非流式请求。")
+    if not meaningful:
+        raise GatewayError("empty", "服务未返回有效文本或工具调用。")
     if not meta.get("returned"):
         meta["identity"] = "未返回型号"
     return dict(wire=raw, stream=stream, meta=meta)

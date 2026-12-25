@@ -1,0 +1,11 @@
+[Unit]
+Description=Facutality task container launcher
+After=network-online.target
+[Service]
+WorkingDirectory=%h/.local/share/facutality
+ExecStart=/usr/bin/python3 src/v3/deploy/broker.py
+NoNewPrivileges=true
+Restart=on-failure
+UMask=0077
+[Install]
+WantedBy=default.target

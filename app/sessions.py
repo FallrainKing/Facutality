@@ -67,10 +67,10 @@ def tool_results(request):
                     )
 
 
-async def session(cfg, work, prompt, log, gate=None):
+async def session(cfg, work, prompt, log, gate=None, *, launch=None, forward=None):
     cli = executors.ENGINES[cfg["protocol"]]
     proc = await asyncio.create_subprocess_exec(
-        *executors.command(cli, workspace=work),
+        *(launch(work) if launch else executors.command(cli, workspace=work)),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -190,11 +190,13 @@ async def session(cfg, work, prompt, log, gate=None):
             )
             start = time.monotonic()
             try:
-                response = await gateway.forward(cfg, None, session=request)
+                response = await (forward(request) if forward else gateway.forward(cfg, None, session=request))
                 last = response.pop("meta")
                 if last.get("returned") and last["returned"] != cfg["model"]:
                     last["identity"] = "服务商返回的型号标识与请求不同"
-                if cfg.get("strict_model") and last.get("returned") != cfg["model"]:
+                if last.get("returned") and last["returned"] in cfg.get("aliases",[]):
+                    last["identity"]="已配置别名"
+                if cfg.get("strict_model") and last.get("returned") != cfg["model"] and last.get("identity")!="已配置别名":
                     raise GatewayError("identity", "服务商返回型号与配置不一致。")
                 if (
                     cfg.get("require_usage")
@@ -208,7 +210,7 @@ async def session(cfg, work, prompt, log, gate=None):
                     call_id=ident,
                     executor=cli,
                     ms=round((time.monotonic() - start) * 1000),
-                    **getattr(exc, "meta", {}),
+                    **getattr(exc, "meta", last if exc.code in ("identity","usage") else {}),
                 )
                 raise
             await executors._send(proc, response)

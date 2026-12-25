@@ -45,3 +45,11 @@ reports/
 *.local.json
 *.local.toml
 *.secrets.*
+
+# v3 build products and private runtime state
+node_modules/
+dist/
+v3/private/
+v3/data/
+v3/runtime/
+*.pyc
