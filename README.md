@@ -2,7 +2,14 @@
 
 Facutality is a self-hosted workspace for manuscript submissions and human review. Authors upload a manuscript and supporting files, answer questions and submit revisions in one conversation. Reviewers use a private AI report to check the original material before they publish feedback or make a decision.
 
-**User guide in Simplified Chinese**　[Read the PDF](docs/user-guide.zh-CN.pdf) · [Download the editable PowerPoint](docs/user-guide.zh-CN.pptx)
+**Facutality 3.1 user guide** · Simplified Chinese · 29 pages · [PDF](docs/user-guide.zh-CN.pdf) · [PowerPoint](docs/user-guide.zh-CN.pptx)
+
+Open either diagram at full resolution to read the labels and follow the arrows.
+
+| Guide page | Diagram | What it shows |
+| --- | --- | --- |
+| 4 | [Submission and review workflow](docs/diagrams/operation-flow.png) | Who can see each message, when a revision starts a new review, and how a reviewer closes a submission |
+| 5 | [System architecture](docs/diagrams/system-architecture.png) | How the web app, job queue, isolated runner and model gateway exchange data |
 
 [Deployment and migration](v3/README.md) · [Skill output schemas](v3/contract/) · [Integration tests](v3/tests/test_flow.py)
 
@@ -27,19 +34,20 @@ Each domain manages its own credentials and review defaults. Only the domain adm
 
 ```mermaid
 flowchart LR
-  UI["Vue, Tiptap and PDF.js"] <--> API["FastAPI"]
+  UI["Vue, Tiptap and PDF.js"] <--> Proxy["NGINX"]
+  Proxy <--> API["FastAPI"]
   API <--> DB[("MySQL 8.4")]
   API <--> Store["Original files"]
   DB <--> Worker["Review worker"]
   Store --> Worker
-  Worker --> Broker["Host launcher"]
-  Broker --> Task["Isolated task container"]
-  Task <-->|"CLI requests and replies"| Worker
-  Worker <--> Gateway["Model gateway"]
+  Worker <--> Broker["Host launcher"]
+  Broker <--> Task["Isolated task container"]
+  DB <--> Gateway["Model gateway"]
+  Worker <--> Gateway
   Gateway <--> Provider["Configured model service"]
 ```
 
-FastAPI checks the caller's domain and submission permissions. MySQL stores versioned discussions, job snapshots, event records and private artifacts. The worker supplies the selected Skill and original inputs to a fresh task container. The container has no direct network access. The gateway handles upstream credentials and forwards model requests.
+FastAPI checks the caller's domain and submission permissions. MySQL stores versioned discussions, job snapshots, event records and private artifacts. The worker supplies the selected Skill and original inputs to a fresh task container. The task container has no direct network access. The host launcher carries requests and replies between the runner and the worker over standard input and output. The worker relays model requests to the gateway, which checks the job token and authenticates with the configured provider.
 
 | Configured protocol | Runner |
 | --- | --- |
