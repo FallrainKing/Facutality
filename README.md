@@ -1,90 +1,86 @@
-# Facutality 3.1
+# Facutality 4.0
 
-Facutality is a self-hosted workspace for manuscript submissions and human review. Authors upload a manuscript and supporting files, answer questions and submit revisions in one conversation. Reviewers use a private AI report to check the original material before they publish feedback or make a decision.
+Facutality is a self-hosted workspace for multi-agent reviews. Describe a goal, attach the source material and select a team. A host assigns work to specialists, collects independent findings and can ask one specialist to check a disputed point. The report, source files, annotations and follow-up questions stay in one session.
 
-**Facutality 3.1 user guide** · Simplified Chinese · 29 pages · [PDF](docs/user-guide.zh-CN.pdf) · [PowerPoint](docs/user-guide.zh-CN.pptx)
+**4.0 pilot** · [User guide in Chinese · PDF](docs/user-guide.zh-CN.pdf) · [PowerPoint](docs/user-guide.zh-CN.pptx) · [Deployment guide](v4/README.md) · [Source](v4/)
 
-Open either diagram at full resolution to read the labels and follow the arrows.
+## Run a first review
 
-| Guide page | Diagram | What it shows |
+1. **Prepare a team.** Accept a team shared by a supervisor, or create a model connection under Settings. Test the connection, add Skills, then create one host and at least one independent specialist. Each participant can use a different model and multiple Skills.
+2. **Start a session.** Choose the team and supply a goal, files or both. With files alone, Facutality supplies a general review goal. An example of a focused goal is “Can we compare these two measurement periods? Cite the source pages and identify missing conditions.”
+3. **Check the assignments.** The host produces a plan for the selected roster. Each specialist receives the source text, its own assignment and its own Skills. The first round does not include other specialists’ opinions.
+4. **Intervene when needed.** Address a question to the host or a specialist. The application records it immediately and handles it at a stage boundary. Requests already in flight can still finish and incur charges.
+5. **Verify the report.** Open the original PDF, check the cited pages, add an annotation or quote a passage into a question. Select the report version before exporting Markdown or using the browser’s print dialog to save a PDF.
+
+| Intent | Control in the Chinese interface | Effect |
 | --- | --- | --- |
-| 4 | [Submission and review workflow](docs/diagrams/operation-flow.png) | Who can see each message, when a revision starts a new review, and how a reviewer closes a submission |
-| 5 | [System architecture](docs/diagrams/system-architecture.png) | How the web app, job queue, isolated runner and model gateway exchange data |
+| Add a requirement during review | 圆桌会议 → 选择接收人 → 发送 | Queues the question and incorporates the response into the summary. |
+| Understand an existing conclusion | 仅追问 | Answers using the selected report and conversation history. The report stays unchanged. |
+| Check a point against the source again | 补查并修订 | The chosen participant revisits the source and the host creates a new report version. Prior versions remain available. |
 
-[Deployment and migration](v3/README.md) · [Skill output schemas](v3/contract/) · [Integration tests](v3/tests/test_flow.py)
+## How a roundtable runs
 
-## How a submission moves through review
+![The host assigns independent work, handles queued questions and optionally requests a cross-check before reporting. Follow-ups preserve the report while rechecks produce a new version.](docs/diagrams/multi-agent-flow.svg)
 
-1. **Submit.** A member opens a new submission and attaches the manuscript and supporting data. Each new submission or revision creates a version and starts a review if a model connection and a trusted Skill are available. A normal reply, even with attachments, stays in the discussion.
-2. **Review privately.** An administrator opens the internal review card in the thread. The paper tab puts the original PDF beside the report, evidence and execution history. A follow-up runs separately against the same version and can incur additional charges.
-3. **Discuss.** A reviewer can insert selected report text into a Tiptap draft, edit it and send a question. The author sees the published message. Internal notes and AI follow-ups stay private.
-4. **Decide.** Asking a question keeps the thread open. Approval or rejection closes it. Approval records the reviewer's decision within Facutality and does not submit a paper to a journal.
+[Open the scheduling diagram](docs/diagrams/multi-agent-flow.svg) · [Chinese version, guide page 5](docs/diagrams/operation-flow.png)
 
-## Access by role
-
-| Role | Scope | Actions |
-| --- | --- | --- |
-| Member (2) | Own submissions | Upload, see processing status or a sanitized error, reply, revise and read decisions |
-| Administrator (1) | One domain | Review submissions, ask the agent follow-up questions, manage members, models and Skills, and inspect usage |
-| Platform administrator (0) | All domains | Create domains and their administrators, manage the user tree, inspect threads and reports, moderate discussions and compare activity |
-
-Each domain manages its own credentials and review defaults. Only the domain administrator can change its model connections and Skills. Account names and private contact details are separate from the author information reported by a Skill.
+A team has one host and one to eight other specialists. Its settings allow one to three rounds and one to five concurrent specialists. The round limit is a ceiling. The host can end the discussion early if no targeted cross-check is needed. The progress bar counts independent opinions delivered, so a full bar can precede the final report.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  UI["Vue, Tiptap and PDF.js"] <--> Proxy["NGINX"]
-  Proxy <--> API["FastAPI"]
-  API <--> DB[("MySQL 8.4")]
-  API <--> Store["Original files"]
-  DB <--> Worker["Review worker"]
-  Store --> Worker
-  Worker <--> Broker["Host launcher"]
-  Broker <--> Task["Isolated task container"]
-  DB <--> Gateway["Model gateway"]
-  Worker <--> Gateway
-  Gateway <--> Provider["Configured model service"]
+![Vue and CopilotKit communicate with FastAPI. A job poller runs CrewAI Flow in the application process. MySQL and file storage persist the workspace, while an isolated broker runs scripts.](docs/diagrams/system-architecture.svg)
+
+[Open the architecture diagram](docs/diagrams/system-architecture.svg) · [Chinese version, guide page 4](docs/diagrams/system-architecture.png)
+
+| Component | Responsibility |
+| --- | --- |
+| [Vue workspace](v4/ui/App.vue) and [PDF.js reader](v4/ui/Reader.vue) | Session navigation, team settings, continuous reading, annotations and report versions. |
+| [CopilotKit and AG-UI](v4/ui/Feed.vue) | A self-managed HTTP agent subscribes to state snapshots over server-sent events. The UI then reads committed session data. |
+| [FastAPI](v4/api.py) and [MySQL](v4/db.py) | Authentication, access checks, configuration snapshots, queued commands, events, model receipts and versioned outputs. Uploaded files and extracted text live in separate file storage. |
+| [CrewAI Flow](v4/runner.py) | The in-process poller claims jobs. The flow coordinates planning, independent work, cross-checks and synthesis. The model adapter supports OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. |
+| [Skill broker](v4/sandbox.py) | A host-side service launches a disposable Docker container for the designated Python entry point. Script containers have no network access. The web application does not need the Docker socket. |
+
+The pilot uses a single API process and a single job poller. Refreshing the browser does not submit another job. If a provider response is lost, check the execution record before retrying. The application blocks automatic replay when a previous charge is uncertain.
+
+## Extend a team
+
+Create a text Skill or import a ZIP containing one or more Skill directories. Each directory needs a UTF-8 `SKILL.md`. The example below shows one package.
+
+```text
+review-method/
+  SKILL.md
+  references/
+    checklist.md
+  scripts/
+    run.py
 ```
 
-FastAPI checks the caller's domain and submission permissions. MySQL stores versioned discussions, job snapshots, event records and private artifacts. The worker supplies the selected Skill and original inputs to a fresh task container. The task container has no direct network access. The host launcher carries requests and replies between the runner and the worker over standard input and output. The worker relays model requests to the gateway, which checks the job token and authenticates with the configured provider.
+- **Host Skills** should respect the phase-specific output format. Planning requires a JSON mapping from exact specialist names to distinct assignments. A later routing step can select a specialist and a question. The final report uses Markdown.
+- **Specialist Skills** should define the task, evidence requirements and how to report uncertainty. Each expert can bind one to eight Skills.
+- **Script Skills** use the fixed `scripts/run.py` entry point. The broker supplies the files under `input/` and returns bounded standard output to the agent. Install only trusted packages. See the [integration contract](v4/README.md#integration-contract) for limits.
 
-| Configured protocol | Runner |
-| --- | --- |
-| OpenAI Responses | Codex |
-| OpenAI Chat Completions | Codex through the chat adapter |
-| Anthropic Messages | Claude Code |
+## Access and data handling
 
-The execution record distinguishes the requested model from the identifier the provider returns. Check both identifiers, tool results and report delivery when diagnosing a run. Usage totals reflect provider responses. Reconcile costs with the provider's billing records.
+All three roles can run their own sessions and configure their own teams. Members see their own work. Administrators can inspect their members’ work, and super administrators can inspect the full organization. Supervisors have read-only access to subordinate sessions.
 
-## What the Skill supplies
+Shared teams require explicit adoption. A recipient receives a copy of the team configuration and a revocable model grant, without the provider key. The sharing account pays for granted calls. A usage threshold is not a hard spending cap. Reported token counts come from model responses and may differ from provider billing.
 
-The selected Skill owns document parsing, review criteria, evidence selection and annotation coordinates. Facutality schedules the work, checks the output and displays what the Skill delivers. The platform does not run a separate document extraction step to fill in missing fields.
+**Before uploading sensitive material**, confirm that the configured provider is approved to receive it. The model can receive extracted text and Skill output. Local script isolation does not keep model requests on the host. Keep all deployment secrets, user files, backups, acceptance captures and private profiles outside the repository.
 
-| File | Location | Effect |
-| --- | --- | --- |
-| `SKILL.md` | Skill package | Instructions for the runner. Include any required scripts and reference files in the same package. |
-| `report.md` | Output root | Required, nonempty UTF-8 report for a successful review |
-| [`paper.json`](v3/contract/paper.schema.json) | Output root, optional | Title, authors, affiliations, abstract and field provenance |
-| [`review.json`](v3/contract/review.schema.json) | Output root, optional | Findings, evidence, limitations and declared rule outcomes |
-| [`ruleset.json`](v3/contract/ruleset.schema.json) | Skill package root | Required for structured review. Defines the versioned rule list. |
+## Install and verify
 
-The runner reads originals in `/work/input/` and the selected package in `/work/skills/1/`. It writes deliverables to `/work/output/`. These are paths inside a disposable task.
+Start with the [4.0 deployment instructions](v4/README.md). Use a fresh database and private storage. The 4.0 application does not import legacy accounts or reports. Earlier versions remain in the repository for reference.
 
-The two optional 1.1 outputs can work independently. Each identifies the source PDF by its task filename and SHA-256 digest. Page numbers start at one. A page reference supports navigation. Valid normalized rectangles add highlights. Missing or invalid enhancements leave a valid Markdown report readable.
-
-A successful job means the report was delivered. It does not certify that every check ran or establish misconduct. Reviewers should verify findings against the original material and record any remaining uncertainty.
-
-## Getting started
-
-Use the [3.1 deployment guide](v3/README.md) to prepare a Linux host, Docker Compose, MySQL and the two CLI executables. The initial setup creates a platform account. Create a domain administrator, then sign in as that administrator to configure a model, enable a trusted Skill and invite members. Keep private configuration, credentials, manuscripts, generated reports and backups outside this checkout.
-
-For a local frontend build with Node.js 22 or later, run the following from the repository root.
+To build the frontend from the repository root, use a recent Node.js release and keep the bundled PDF.js files in place.
 
 ```sh
-cd v3/frontend
-npm ci
+cd v4/ui
+npm ci --legacy-peer-deps
 npm run build
 ```
 
-For backend checks, run the integration suite on an isolated, migrated database as described in the deployment guide. The 3.1 application lives in [v3](v3/). It shares runner code with [app](app/). The earlier standalone web client and installation scripts target the 2.x workflow.
+For a permissions check, run `docker compose exec -T api python test_access.py` from the deployment directory against an isolated installation. The test rolls back its temporary records.
+
+### Review limits
+
+The pilot accepts PDF, DOCX, XLSX, PPTX, CSV, Markdown and plain text. Its built-in extraction uses text layers. Run OCR on scanned pages first and inspect images, formulas and tables in the source. A completed report records what the team delivered. Human reviewers should independently check consequential claims.
