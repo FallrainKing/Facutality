@@ -1,0 +1,47 @@
+name: facutality4
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--character-set-server=utf8mb4","--collation-server=utf8mb4_0900_bin","--max-allowed-packet=64M"]
+    environment:
+      MYSQL_USER: fac
+      MYSQL_DATABASE: fac4
+      MYSQL_PASSWORD_FILE: /run/secrets/db
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/root
+    secrets: [db,root]
+    volumes: ["dbdata:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD","mysqladmin","ping","-h","127.0.0.1"]
+      interval: 4s
+      retries: 30
+  api:
+    image: fac4-base:alt
+    restart: unless-stopped
+    working_dir: /srv
+    user: "${RUN_UID:-1000}:${RUN_GID:-1000}"
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,size=600m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 250
+    mem_limit: 2600m
+    ports: ["${WEB_BIND:-127.0.0.1:8611}:8080"]
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      CREWAI_DISABLE_TELEMETRY: "true"
+      CREWAI_TRACING_ENABLED: "false"
+      OTEL_SDK_DISABLED: "true"
+      PYTHONUNBUFFERED: "1"
+    volumes: ["./src:/srv:ro","./store:/store"]
+    secrets: [db,seal]
+    depends_on:
+      mysql: {condition: service_healthy}
+    command: ["python","-m","uvicorn","api:app","--host","0.0.0.0","--port","8080","--no-access-log"]
+secrets:
+  db: {file: ./private/db}
+  root: {file: ./private/root}
+  seal: {file: ./private/seal}
+volumes:
+  dbdata: {}

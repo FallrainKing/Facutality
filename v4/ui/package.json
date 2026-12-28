@@ -1,0 +1,1 @@
+{"name":"facutality4","private":true,"type":"module","scripts":{"build":"vite build"},"dependencies":{"@ag-ui/client":"^1.0.8","@ag-ui/core":"^1.0.8","@copilotkit/vue":"^1.93.2","@vitejs/plugin-vue":"^5.2.4","lucide-vue-next":"^0.562.0","markdown-it":"^14.4.1","vite":"^6.4.6","vue":"^3.5.48"}}
