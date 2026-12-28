@@ -1,107 +1,111 @@
-# Facutality 4.1
+# Facutality 4.2
 
-Facutality is a self-hosted workspace for multi-agent reviews. Describe a goal, attach the source material and select a team. A host assigns work to specialists, collects independent findings and can ask one specialist to check a disputed point. The report, source files, annotations and follow-up questions stay in one session.
+Facutality is a self-hosted workspace for reviewing papers and other documents with a panel of AI specialists. Describe a goal, attach the source material and choose a team and a model. A host assigns work, compares independent findings and writes a report. You can ask questions during the review, inspect cited passages and request a revised edition without losing the first one.
 
-## Documentation
+[User guide · PDF](docs/user-guide.zh-CN.pdf) · [Editable PowerPoint](docs/user-guide.zh-CN.pptx) · [Skill and expert development kit · ZIP](docs/Facutality-4.2-DevKit.zip) · [Installation and upgrades](v4/README.md)
 
-| Audience | Materials |
-| --- | --- |
-| New users | [User guide in Chinese (PDF)](docs/user-guide.zh-CN.pdf) · [Editable slides](docs/user-guide.zh-CN.pptx) |
-| Teams evaluating the product | [Architecture and workflow (PDF)](docs/product-overview.zh-CN.pdf) · [Presentation](docs/product-overview.zh-CN.pptx) |
-| Skill authors | [Developer manual](docs/skill-development.zh-CN.md) · [Workshop slides](docs/skill-development.zh-CN.pptx) · [PDF](docs/skill-development.zh-CN.pdf) |
-| Operators | [Installation and upgrade notes](v4/README.md) · [Application source](v4/) |
+The 17-slide Chinese guide covers the architecture, message flow and day-to-day workflow. It uses a fictional observation study. The development kit includes a separate exercise with synthetic group counts. Both examples can be shared without access to a running installation.
 
-The Chinese guides use a fictional observation study. No live accounts, model profiles or review transcripts are needed to follow the example.
+## Start a review
 
-## Reading a 4.1 expert card
+1. **Choose a model.** Open **模型连接** to test a personal connection or select one your administrator has shared. The connection test makes a short request. Check the execution record of the actual review to see which calls received responses.
+2. **Choose a team.** Use a shared team or open **专家与团队**. To build your own, import Skills, assign them to experts, then choose a host and independent specialists in the team library. Set a preferred model and team under **设置** if you use the same pair frequently.
+3. **Open a session.** Select **新建会话**, confirm the team and model, and drop in the documents. Give the team a question it can verify, such as “Can we compare the two averages if one group was only observed in the morning?”
+4. **Inspect the evidence.** Follow the host's assignments in **圆桌会议**. Open **查看依据** on an expert card to check the underlying evidence. A unique quotation can be highlighted in the PDF. If the reader can only locate a page, compare the text manually.
+5. **Keep the record.** In **综合报告**, choose a version before downloading the complete ZIP, exporting Markdown or printing to PDF. The bundle includes the report, discussion and available expert records and attachments.
 
-Each specialist has one card across all assigned Skills. Open **查看依据** to inspect the checklist, evidence and gaps. An expert who assessed two checks and lacked data for a third can finish with **2/3 assessed**. An issue counts as assessed, as does an uncertain finding supported by evidence. A missing required result remains a gap. Only optional checks explicitly marked inapplicable leave the denominator.
+### Decide what the next message should do
 
-- **Legacy Skills** continue to return written opinions. The interface leaves coverage unmeasured when no checklist exists.
-- **Model checks** arrive together after the independent response passes validation. **Script checks** can publish individual events while the sandbox runs.
-- **Evidence** links to a file and location. A unique matching PDF quote can be highlighted. When the text is ambiguous, inspect the cited page manually.
-- **Downloads** preserve the independent opinion, structured records, monitoring timestamps and declared attachments. A full report ZIP also includes the selected report version and its discussion. A later question does not rewrite a published report.
-
-## Run a first review
-
-1. **Prepare a team.** Accept a team shared by a supervisor, or create a model connection under Settings. Test the connection, add Skills, then create one host and at least one independent specialist. Each participant can use a different model and multiple Skills.
-2. **Start a session.** Choose the team and supply a goal, files or both. With files alone, Facutality supplies a general review goal. An example of a focused goal is “Can we compare these two measurement periods? Cite the source pages and identify missing conditions.”
-3. **Check the assignments.** The host produces a plan for the selected roster. Each specialist receives the source text, its own assignment and its own Skills. The first round does not include other specialists’ opinions.
-4. **Intervene when needed.** Address a question to the host or a specialist. The application records it immediately and handles it at a stage boundary. Requests already in flight can still finish and incur charges.
-5. **Verify the report.** Open the original PDF, check the cited pages, add an annotation or quote a passage into a question. Select the report version before downloading the complete ZIP, exporting Markdown or using the browser’s print dialog to save a PDF.
-
-| Intent | Control in the Chinese interface | Effect |
+| Intent | Action | Result |
 | --- | --- | --- |
-| Add a requirement during review | 圆桌会议 → 选择接收人 → 发送 | Queues the question and incorporates the response into the summary. |
-| Understand an existing conclusion | 仅追问 | Answers using the selected report and conversation history. The report stays unchanged. |
-| Check a point against the source again | 补查并修订 | The chosen participant revisits the source and the host creates a new report version. Prior versions remain available. |
+| Add a question while the panel works | Send a message during the review | The question waits for a scheduling point. Work already in progress continues. |
+| Explain a conclusion | 仅追问 | The response draws on the report and conversation. The report stays unchanged. |
+| Check a detail or new attachment | 单次核查 | The selected participant checks the material and replies without replacing the report. Adding a Skill or a file switches an explanation to this mode. |
+| Publish a revision | 补查并修订 | The participant rechecks the evidence and the host produces a new report version. Earlier versions remain available. |
 
-## How a roundtable runs
+Messages go to the host by default. Type `@` to choose an available expert or `/` to choose a visible Skill or built-in method. Use the model menu to switch connections for a request or select **设为本会话默认** to keep the choice for that session. A change applies to subsequent work. It does not reroute an in-flight request.
 
-![The host assigns independent work, handles queued questions and optionally requests a cross-check before reporting. Follow-ups preserve the report while rechecks produce a new version.](docs/diagrams/multi-agent-flow.svg)
+## Sharing and access
 
-[Open the scheduling diagram](docs/diagrams/multi-agent-flow.svg) · [Chinese version, guide page 5](docs/diagrams/operation-flow.png)
+Teams, experts and Skills can be reused with different models. A small example illustrates the two separate grants. A methods group can publish its review team to another domain. Members of the receiving domain can run that team with a personal connection or a model shared by their own supervisor.
 
-A team has one host and one to eight other specialists. Its settings allow one to three rounds and one to five concurrent specialists. The round limit is a ceiling. The host can end the discussion early if no targeted cross-check is needed. The progress bar counts independent opinions delivered, so a full bar can precede the final report.
+| Resource | What recipients get |
+| --- | --- |
+| Skill, expert or team | A published version with its dependencies. A team includes the host, specialists and their Skills. It excludes model connections, uploaded documents and conversations. Publish again to distribute edits. |
+| Model connection | Permission to make calls through the owner's connection. Recipients cannot see the credential or grant it to others. The owner pays for use. New 4.2 grants have no application-level usage cap and remain available until revoked or access changes. |
+| Session | The owner can participate and revise. Domain administrators can inspect sessions assigned to their domain. Super administrators can inspect sessions across the organization. Supervisory access is read-only. Sharing a team grants no access to a session. |
+
+All roles can configure their own resources. Peers cannot browse each other's private sessions. A link to a session, report version or PDF page preserves navigation state and still requires access. The PDF reader can reuse up to three documents in memory during a browser session. Signing out clears this cache.
+
+## Read progress and results
+
+The [dashboard](v4/ui/Dashboard.vue) combines recent sessions with 7-day and 30-day trends, expert participation, model responses, reported token use and review gaps. Open a session's execution record for individual calls and script status. Provider usage receipts may differ from billing records.
+
+Each expert has one card across all assigned Skills. If two checks have supporting evidence and a third is blocked, the card can show **2/3 assessed** after the expert has finished. A documented issue or an uncertain finding counts as assessed. Only optional checks explicitly marked inapplicable leave the denominator. Missing required results remain gaps. A finished session does not establish that every claim in the paper is correct.
+
+Script checks can report progress as they run. Model checks are validated when the independent response arrives. Plain-text Skills still work, with no invented coverage percentage.
 
 ## Architecture
 
-![Vue and CopilotKit communicate with FastAPI. A job poller runs CrewAI Flow in the application process. MySQL and file storage persist the workspace, while an isolated broker runs scripts.](docs/diagrams/system-architecture.svg)
+![The browser subscribes to session updates. FastAPI, a job poller and CrewAI Flow coordinate the review. MySQL and file storage persist the session. A separate broker launches disposable script containers.](docs/diagrams/system-architecture.svg)
 
-[Open the architecture diagram](docs/diagrams/system-architecture.svg) · [Chinese version, guide page 4](docs/diagrams/system-architecture.png)
+[Chinese architecture diagram](docs/diagrams/system-architecture.png) · User guide, slide 2
 
 | Component | Responsibility |
 | --- | --- |
-| [Vue workspace](v4/ui/App.vue) and [PDF.js reader](v4/ui/Reader.vue) | Session navigation, team settings, continuous reading, annotations and report versions. |
-| [CopilotKit and AG-UI](v4/ui/Feed.vue) | A self-managed HTTP agent subscribes to state snapshots over server-sent events. The UI then reads committed session data. |
-| [FastAPI](v4/api.py) and [MySQL](v4/db.py) | Authentication, access checks, configuration snapshots, queued commands, events, model receipts and versioned outputs. Uploaded files and extracted text live in separate file storage. |
-| [CrewAI Flow](v4/runner.py) | The in-process poller claims jobs. The flow coordinates planning, independent work, cross-checks and synthesis. The model adapter supports OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. |
-| [Skill broker](v4/sandbox.py) | A host-side service launches a disposable Docker container for the designated Python entry point. Script containers have no network access. The web application does not need the Docker socket. |
+| [Vue workspace](v4/ui/App.vue), [composer](v4/ui/Composer.vue) and [PDF.js reader](v4/ui/Reader.vue) | Session routes, attachments, expert and Skill selection, source annotations and version navigation. |
+| [CopilotKit and AG-UI](v4/ui/Feed.vue) | A self-managed HTTP agent receives state notifications over server-sent events. The client reads committed session data after updates. |
+| [FastAPI](v4/api.py), [access rules](v4/governance.py) and [MySQL](v4/db.py) | Authentication, domains, resource versions, grants, queued commands, evidence, receipts and reports. Uploaded originals and text layers live in separate file storage. |
+| [CrewAI Flow](v4/runner.py) | An in-process poller claims jobs. The flow coordinates planning, independent work, targeted cross-checks and synthesis. It supports OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. |
+| [Skill broker](v4/sandbox.py) | A host service launches a disposable, network-disabled Docker container for the fixed Python entry point. The API container has no Docker socket. |
 
-The pilot uses a single API process and a single job poller. Refreshing the browser does not submit another job. If a provider response is lost, check the execution record before retrying. The application blocks automatic replay when a previous charge is uncertain.
+## Message flow
 
-## Extend a team
+![The host assigns independent work, collects evidence and can request a cross-check before producing a versioned report.](docs/diagrams/multi-agent-flow.svg)
 
-Create a text Skill or import a ZIP containing one or more Skill directories. Each directory needs a UTF-8 `SKILL.md`. The example below shows one package.
+[Chinese scheduling diagram](docs/diagrams/operation-flow.png) · User guide, slide 5
 
-```text
-review-method/
-  SKILL.md
-  facutality.json     # optional checklist manifest for 4.1
-  references/
-    checklist.md
-  scripts/
-    run.py
+A team contains one host and one to eight independent specialists. The team can allow one to three rounds and one to five concurrent specialists. The host can finish early. A full independent-review progress bar can precede the final report.
+
+Refreshing the browser does not submit another job. If a provider response is lost, inspect the execution record before retrying. The application blocks automatic replay when a previous charge is uncertain.
+
+## Develop a Skill or an expert
+
+Download the [4.2 development kit](docs/Facutality-4.2-DevKit.zip) and unpack the outer archive. Import only **demo-skills.zip** in the Skill library. Use the role descriptions under `experts/` to create the three experts in the UI. The team recipe is a reference for manual setup. Upload just `fixtures/study.txt` and `fixtures/groups.csv` as review material.
+
+The kit contains guidance for a host, a model-based specialist and a Python-based specialist, plus JSON Schemas, example responses, a static package checker and an offline test suite. The offline tests run the sample script and replay simulated model responses. They require no provider credentials.
+
+```sh
+# Run from the unpacked kit on macOS, Linux or WSL with Python 3.11 or 3.12
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python tools/pack.py demo-skills.zip
+python tools/selftest.py
 ```
 
-- **Host Skills** should respect the phase-specific output format. Planning requires a JSON mapping from exact specialist names to distinct assignments. A later routing step can select a specialist and a question. The final report uses Markdown.
-- **Specialist Skills** should define the task, evidence requirements and how to report uncertainty. Each expert can bind one to eight Skills.
-- **Script Skills** use the fixed `scripts/run.py` entry point. The broker supplies the files under `input/` and returns bounded standard output to the agent. Install only trusted packages. See the [integration contract](v4/README.md#integration-contract) for limits.
-
-For schema examples, event limits and evidence requirements, read the [Skill author manual](docs/skill-development.zh-CN.md). Manifest version `1.0` is supported by application version 4.1.
-
-## Access and data handling
-
-All three roles can run their own sessions and configure their own teams. Members see their own work. Administrators can inspect their members’ work, and super administrators can inspect the full organization. Supervisors have read-only access to subordinate sessions.
-
-Shared teams require explicit adoption. A recipient receives a copy of the team configuration and a revocable model grant, without the provider key. The sharing account pays for granted calls. A usage threshold is not a hard spending cap. Reported token counts come from model responses and may differ from provider billing.
-
-**Before uploading sensitive material**, confirm that the configured provider is approved to receive it. The model can receive extracted text and Skill output. Local script isolation does not keep model requests on the host. Keep all deployment secrets, user files, backups, acceptance captures and private profiles outside the repository.
+Each expert can bind one to eight Skills. Application 4.2 uses manifest version `"1.0"`. A text Skill needs only `SKILL.md`. For structured checks add `facutality.json` alongside it. A script Skill also needs `scripts/run.py`. Review code before executing a package. See the [integration contract](v4/README.md#integration-contract) and [result validator](v4/contracts.py).
 
 ## Install and verify
 
-Start with the [4.1 deployment instructions](v4/README.md). For a new installation, create a fresh database and private storage. Version 4 does not import v3 accounts or reports. For a 4.0 upgrade, back up the existing database and file store, then update the web application and the script broker together. Startup adds the delivery and download tables. Run `python test_contracts.py` in the application environment to check the 4.1 contract.
-
-To build the frontend from the repository root, use a recent Node.js release and keep the bundled PDF.js files in place.
+Follow the [4.2 deployment guide](v4/README.md) for Docker Compose, MySQL and the script broker. Keep the API and broker on the same release. Use a single API process and job poller. Back up the database, file store and private configuration together before upgrading.
 
 ```sh
-cd v4/ui
+cd v4
+python test_contracts.py
+cd ui
 npm ci --legacy-peer-deps
 npm run build
 ```
 
-For a permissions check, run `docker compose exec -T api python test_access.py` from the deployment directory against an isolated installation. The test rolls back its temporary records.
+The frontend build needs the bundled `web/vendor/pdfjs` directory. Run the Python tests in the application environment. For database-backed permissions checks, run `docker compose exec -T api python test_access.py` in an **isolated deployment**. Initialization can apply migrations before the access tests roll back their fixtures.
 
-### Review limits
+### Material and privacy limits
 
-The pilot accepts PDF, DOCX, XLSX, PPTX, CSV, Markdown and plain text. Its built-in extraction uses text layers. Run OCR on scanned pages first and inspect images, formulas and tables in the source. A completed report records what the team delivered. Human reviewers should independently check consequential claims.
+Supported documents include PDF, DOCX, XLSX, PPTX, CSV, Markdown and plain text. Scanned pages may need OCR. JPEG, PNG and WebP attachments require a model that accepts images. Upload up to eight files at once, with a 30 MB limit per file and an 8 MB limit per image. A session can contain up to 64 files. Proxy and model limits may be lower.
+
+The selected provider can receive extracted text, attached images, Skill instructions and script output. Confirm authorization before submitting sensitive material. Keep credentials, deployment files, backups and real review records outside the repository. A human reviewer should check the evidence behind consequential findings.
+
+### Earlier materials
+
+The [4.1 product overview](docs/product-overview.zh-CN.pdf) and [Skill author workshop](docs/skill-development.zh-CN.pdf) cover the earlier workflow. Use the 4.2 guide and development kit above for current sharing and configuration instructions.

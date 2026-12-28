@@ -41,6 +41,7 @@ reports/
 !/docs/user-guide.zh-CN.pptx
 *.xlsx
 *.zip
+!/docs/Facutality-4.2-DevKit.zip
 *.jsonl
 *.har
 *.local.json

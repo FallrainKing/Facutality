@@ -12,7 +12,7 @@ import {
   Plus,
   PanelsTopLeft,
   MessagesSquare,
-  Files,
+  Cpu,
   Users,
   Share2,
   ChartNoAxesCombined,
@@ -32,6 +32,9 @@ import {
   Pencil,
   Download,
 } from "lucide-vue-next";
+import Composer from "./Composer.vue";
+import Dashboard from "./Dashboard.vue";
+import { clearPapers } from "./pdfCache.js";
 import ExpertCard from "./ExpertCard.vue";
 import MarkdownIt from "markdown-it";
 const Reader = defineAsyncComponent(() => import("./Reader.vue"));
@@ -53,7 +56,7 @@ const desk = ref(),
     name: "",
     password: "",
     display: "",
-    token: location.hash.slice(1),
+    token: /^#[\w-]{32}$/.test(location.hash) ? location.hash.slice(1) : "",
   }),
   register = ref(!!login.value.token),
   who = ref(""),
@@ -78,10 +81,8 @@ const desk = ref(),
 const nav = [
   ["home", "工作看板", PanelsTopLeft],
   ["sessions", "我的会话", MessagesSquare],
-  ["files", "文件与成果", Files],
-  ["expert", "专家与团队", Users],
-  ["share", "共享中心", Share2],
-  ["stats", "统计分析", ChartNoAxesCombined],
+  ["team", "专家与团队", Users],
+  ["model", "模型连接", Cpu],
   ["org", "组织与成员", Network],
 ];
 const names = {
@@ -91,8 +92,8 @@ const names = {
     expert: "专家",
   },
   roles = ["超级管理员", "管理员", "普通用户"];
-const groups = { expert: "专家库", team: "我的团队", skill: "Skill 库" },
-  cfg = { settings: "执行默认值", model: "模型连接", account: "账户与安全" };
+const groups = { team: "团队库", expert: "专家库", skill: "Skill 库" },
+  cfg = { settings: "执行默认值", account: "账户与安全" };
 const tabs = {
   room: "圆桌会议",
   reader: "原文与批注",
@@ -152,7 +153,14 @@ const list = computed(() =>
   (desk.value?.rooms || []).filter(
     (x) =>
       (!who.value || x.owner === who.value) &&
-      x.title.toLowerCase().includes(search.value.toLowerCase()),
+      [
+        x.title,
+        ...(x.filenames || []),
+        x.version ? "综合报告 V" + x.version : "",
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(search.value.toLowerCase()),
   ),
 );
 const active = computed(() =>
@@ -238,7 +246,13 @@ async function api(path, data, method) {
     Date.now() - t,
   );
   if (!res.ok) {
-    if (res.status === 401) desk.value = null;
+    if (res.status === 403) clearPapers();
+    if (res.status === 401) {
+      clearPapers();
+      desk.value = null;
+      room.value = null;
+      initialized = false;
+    }
     throw Error(
       typeof x.detail === "string" ? x.detail : "请求失败 " + res.status,
     );
@@ -259,12 +273,101 @@ async function act(fn) {
 async function refresh() {
   desk.value = await api("desk");
   const m = me.value;
-  if (!who.value) who.value = m.id;
+  if (!initialized) {
+    who.value = m.id;
+    initialized = true;
+  }
   if (!item(team.value))
     team.value = item(m.prefs.team)?.id || get("team")[0]?.id || "";
 }
+let initialized = false,
+  restoring = false,
+  routeSeq = 0;
+const paths = {
+  home: "dashboard",
+  sessions: "sessions",
+  new: "new",
+  team: "library/teams",
+  expert: "library/experts",
+  skill: "library/skills",
+  model: "models",
+  org: "organization",
+  settings: "settings",
+  account: "settings/account",
+  share: "settings/legacy",
+};
+const sourceFilter = ref("");
+const defaultModel = computed(
+  () =>
+    me.value.prefs?.model ||
+    (get("model").length === 1 ? get("model")[0].id : ""),
+);
+function route(save = false) {
+  if (!desk.value || restoring) return;
+  let path = paths[page.value];
+  if (room.value) {
+    path =
+      "sessions/" +
+      room.value.id +
+      "/" +
+      (tab.value === "room" ? "chat" : tab.value);
+    if (tab.value === "reader" && room.value.files[paper.value])
+      path += "/" + room.value.files[paper.value].id + "?page=" + pg.value;
+    if (tab.value === "report" && report.value)
+      path += "/" + report.value.version;
+  }
+  if (path && location.hash !== "#/" + path)
+    history[save ? "replaceState" : "pushState"](null, "", "#/" + path);
+}
+async function restore() {
+  if (!desk.value) return;
+  const n = ++routeSeq;
+  restoring = true;
+  try {
+    const [path, query] = location.hash.slice(2).split("?"),
+      [base, id, key, v] = path.split("/");
+    if (base === "sessions" && id && /^[a-f0-9]{24}$/.test(id)) {
+      if (room.value?.id !== id) {
+        const a = await api("rooms/" + id);
+        if (n !== routeSeq) return;
+        setRoom(a);
+      }
+      tab.value = Object.hasOwn(tabs, key) ? key : "room";
+      version.value = tab.value === "report" ? Number(v) || 0 : 0;
+      paper.value = Math.max(
+        0,
+        room.value.files.findIndex((f) => f.id === v),
+      );
+      const requested = Number(new URLSearchParams(query).get("page"));
+      pg.value = requested || 1;
+      mark.value = requested ? { page: pg.value } : null;
+    } else go(Object.keys(paths).find((k) => paths[k] === path) || "home");
+  } catch (e) {
+    show(e.message);
+    go("home");
+  } finally {
+    await nextTick();
+    if (n === routeSeq) {
+      restoring = false;
+      route(true);
+    }
+  }
+}
+window.addEventListener("popstate", restore);
+window.addEventListener("hashchange", () => {
+  if (!restoring) restore();
+});
+watch([tab, version, paper], () => route());
+watch(pg, () => {
+  if (tab.value === "reader") route(true);
+});
 api("session")
-  .then((s) => s && refresh())
+  .then(async (s) => {
+    if (s) {
+      await refresh();
+      await restore();
+    }
+  })
   .catch(() => {})
   .finally(() => (authReady.value = true));
 async function sign() {
@@ -276,14 +379,16 @@ async function sign() {
   await api("login", login.value);
   login.value.password = "";
   await refresh();
-  go("home");
+  await restore();
 }
 async function logout() {
+  clearPapers();
   await api("logout", {});
   location.replace("/");
 }
 function go(p) {
   page.value = p;
+  sourceFilter.value = "";
   navOpen.value = false;
   edit.value = null;
   share.value = null;
@@ -294,11 +399,22 @@ function go(p) {
     settings.value = {
       display: me.value.display,
       team: me.value.prefs.team || "",
+      model: me.value.prefs.model || "",
+      cache: me.value.prefs.cache || "session",
     };
-  if (p === "new") who.value = me.value.id;
+  if (p === "new") {
+    who.value = me.value.id;
+    goal.value = "";
+    target.value = "";
+  }
+  if (p !== "meeting") route();
 }
 async function open(id, t = "room") {
   const a = await api("rooms/" + id);
+  setRoom(a, t);
+  route();
+}
+function setRoom(a, t = "room") {
   go("meeting");
   room.value = a;
   tab.value = t;
@@ -352,15 +468,40 @@ function bottom() {
 watch(tab, (v) => {
   if (v === "room") bottom();
 });
-async function start() {
+const send = (x, attachments, reset) =>
+  act(async () => {
+    if (page.value === "new") {
+      if (!team.value) return show("请选择团队");
+      await start(x, attachments);
+    } else {
+      const id = room.value.id,
+        form = new FormData();
+      form.append(
+        "payload",
+        JSON.stringify({
+          ...x,
+          cmd: crypto.randomUUID(),
+          version: version.value || room.value.version,
+        }),
+      );
+      for (const f of attachments) form.append("files", f);
+      await api("rooms/" + id + "/message", form);
+      await sync();
+      bottom();
+    }
+    reset();
+  });
+async function start(x, attachments) {
   const form = new FormData();
   form.append(
     "goal",
-    goal.value.trim() || "按团队技能全面审查附件，提供依据、分歧与建议。",
+    x.text || "按团队技能全面审查附件，提供依据、分歧与建议。",
   );
   form.append("team", team.value);
   form.append("cmd", crypto.randomUUID());
-  for (let f of files.value) form.append("files", f);
+  form.append("connection", x.connection);
+  form.append("skills", JSON.stringify(x.skills));
+  for (let f of attachments) form.append("files", f);
   const a = await api("rooms", form);
   goal.value = "";
   files.value = [];
@@ -373,6 +514,7 @@ function locate(m) {
   const i = room.value.files.findIndex((f) => f.id === m.file);
   if (i < 0) return show("没有对应原文");
   paper.value = i;
+  pg.value = m.page || 1;
   mark.value = anchor.value = m;
   tab.value = "reader";
   if (!m.rects.length && !m.snippet) show("已定位到原页，未找到唯一的原文匹配");
@@ -429,7 +571,10 @@ async function command(op, t, id = room.value.id) {
     mode.value = "say";
     bottom();
   }
-  if (op === "delete") go("sessions");
+  if (op === "delete") {
+    clearPapers();
+    go("sessions");
+  }
   if (room.value) await sync();
   await refresh();
 }
@@ -445,10 +590,12 @@ function change(kind, a) {
             url: "",
             protocol: "responses",
             model: "",
-            context: 131072,
-            limit: 16384,
+            context: null,
+            limit: null,
+            auto: true,
+            vision: false,
           },
-          expert: { role: "", skills: [], model: get("model")[0]?.id || "" },
+          expert: { role: "", skills: [] },
           team: { host: "", experts: [], rounds: 2, parallel: 2 },
           skill: { prompt: "" },
         }[kind],
@@ -496,7 +643,7 @@ function describe(x) {
   return x.kind === "expert"
     ? d.role
     : x.kind === "skill"
-      ? d.prompt.slice(0, 130)
+      ? (d.prompt || "").slice(0, 130)
       : x.kind === "team"
         ? "主持人 " +
           item(d.host)?.name +
@@ -505,10 +652,7 @@ function describe(x) {
           " 位专家　·　最多 " +
           d.rounds +
           " 轮"
-        : d.model +
-          " · " +
-          d.protocol +
-          (d.grant ? " · 授权使用" : " · 密钥已保存");
+        : d.model + " · " + d.protocol + (d.vision ? " · 支持图片" : "");
 }
 function quote(s) {
   tab.value = "room";
@@ -531,13 +675,39 @@ function rename(id) {
   let s = prompt("会话名称");
   if (s) act(() => command("rename", s, id));
 }
+const source = (x) => (x.data.grant ? "上级共享" : x.source || "个人");
+const domainName = (m) =>
+  desk.value.domains.find((d) => d.id === m.domain)?.name || "";
+async function renameDomain(m) {
+  const name = prompt("域名称", domainName(m))?.trim();
+  if (name) {
+    await api("domain/" + m.domain, { name });
+    await refresh();
+  }
+}
+async function revoke(g) {
+  if (confirm("撤销后，接收者不能再使用此分享。")) {
+    await api("grants/" + g.id, null, "DELETE");
+    await refresh();
+  }
+}
+async function useDefault(x) {
+  await api("settings", {
+    ...me.value.prefs,
+    display: me.value.display,
+    [x.kind]: x.id,
+  });
+  if (x.kind === "team") team.value = x.id;
+  await refresh();
+  show("已设为默认");
+}
 </script>
 <template>
   <div v-if="toast" id="toast" role="status">{{ toast }}</div>
   <div v-if="!desk" class="loginbg">
     <form v-if="authReady" class="login box" @submit.prevent="act(sign)">
       <div class="brand">
-        <i><Feather /></i>Facutality <small>4.1</small>
+        <i><Feather /></i>Facutality <small>4.2</small>
       </div>
       <h1>{{ register ? "邀请注册" : "登录工作空间" }}</h1>
       <template v-if="register"
@@ -557,7 +727,7 @@ function rename(id) {
       <button class="primary" :disabled="busy">
         {{ register ? "加入组织" : "登录" }}
       </button>
-      <p>工作会话和报告对组织上级可见。</p>
+
       <button type="button" class="text" @click="register = !register">
         {{ register ? "已有账号，登录" : "使用邀请注册" }}
       </button>
@@ -566,14 +736,14 @@ function rename(id) {
   <template v-else>
     <aside :class="{ open: navOpen }">
       <div class="brand">
-        <i><Feather /></i>Facutality <small>4.1</small>
+        <i><Feather /></i>Facutality <small>4.2</small>
       </div>
       <button class="primary" @click="go('new')"><Plus /> 新建会话</button>
       <button
         v-for="[id, n, icon] of nav"
         :key="id"
         class="nav"
-        :class="{ sel: page === id || (id === 'expert' && page in groups) }"
+        :class="{ sel: page === id || (id === 'team' && page in groups) }"
         @click="go(id)"
       >
         <component :is="icon" />{{ n }}
@@ -620,15 +790,16 @@ function rename(id) {
         <small v-if="room">{{
           own ? room.team : "只读 · " + display(room.owner)
         }}</small>
-        <select v-else-if="members.length > 1" class="compact" v-model="who">
+        <select
+          v-else-if="members.length > 1 && ['home', 'sessions'].includes(page)"
+          class="compact"
+          v-model="who"
+        >
           <option value="">全部可见</option>
           <option v-for="m of members" :value="m.id">
             {{ m.display }}{{ me.id === m.id ? " · 我" : "" }}
           </option>
         </select>
-        <button class="text" title="最近动态" @click="go('home')">
-          <Bell />
-        </button>
       </header>
       <template v-if="room">
         <Live
@@ -646,7 +817,7 @@ function rename(id) {
             {{ n }}
           </button>
         </div>
-        <div class="mainroom" v-if="tab === 'room'">
+        <div class="mainroom" v-show="tab === 'room'">
           <div class="chat">
             <div class="feed" ref="feed">
               <div class="msg" v-for="e of msgs" :key="e.seq">
@@ -661,6 +832,12 @@ function rename(id) {
                 <div>
                   <strong>{{ e.actor }}</strong><small
                     >{{ captions[e.kind] }} · {{ dt(e.ts) }}</small
+                  >
+                  <small v-if="e.kind === 'question' && e.meta.model"
+                    >{{ e.meta.model }} ·
+                    {{
+                      [...e.meta.skills, ...e.meta.attachments].join(" · ")
+                    }}</small
                   >
                   <ExpertCard
                     v-if="
@@ -677,7 +854,9 @@ function rename(id) {
                     @locate="locate"
                     @ask="
                       (s) => {
-                        target = e.meta.agent;
+                        target =
+                          room.batches?.find((a) => a.id === e.meta.agent)
+                            ?.actor || e.meta.agent;
                         quote(s);
                       }
                     "
@@ -717,7 +896,7 @@ function rename(id) {
                       v-if="own"
                       class="text"
                       @click="
-                        target = e.meta.agent || '';
+                        target = e.meta.actor_id || e.meta.agent || '';
                         quote(e.body);
                       "
                     >
@@ -745,60 +924,19 @@ function rename(id) {
                 从已完成步骤恢复
               </button>
             </div>
-            <form
+            <Composer
               v-if="own && !['stopped', 'failed'].includes(room.status)"
-              class="composer"
-              @submit.prevent="act(() => command(mode, draft))"
-            >
-              <textarea
-                v-model="draft"
-                :placeholder="
-                  room.version
-                    ? '基于报告继续追问…'
-                    : '向主持人插话，或选择指定专家…'
-                "
-                @keydown.ctrl.enter.prevent="$event.target.form.requestSubmit()"
-              ></textarea>
-              <div class="row">
-                <select class="compact" v-model="target">
-                  <option value="">@ 主持人</option>
-                  <option v-for="a of room.actors.slice(1)" :value="a.id">
-                    @ {{ a.name }}
-                  </option>
-                </select>
-                <select class="compact" v-if="room.version" v-model="mode">
-                  <option value="say">仅追问</option>
-                  <option value="supplement">补查并修订</option>
-                </select>
-                <div class="push" />
-                <button
-                  type="button"
-                  v-if="!room.version"
-                  @click="
-                    act(() =>
-                      command(room.status === 'paused' ? 'resume' : 'pause'),
-                    )
-                  "
-                >
-                  {{ room.status === "paused" ? "继续" : "暂停" }}
-                </button>
-                <button
-                  type="button"
-                  v-if="active"
-                  @click="act(() => command('stop'))"
-                >
-                  停止
-                </button>
-                <button
-                  class="primary"
-                  :disabled="
-                    busy || !draft.trim() || room.status === 'answering'
-                  "
-                >
-                  <ArrowUp />发送
-                </button>
-              </div>
-            </form>
+              :key="room.id"
+              v-model:text="draft"
+              v-model:target="target"
+              :room="room"
+              :items="desk.items"
+              :tab="tab"
+              :busy="busy"
+              @send="send"
+              @control="(op) => act(() => command(op))"
+              @notify="show"
+            />
           </div>
           <div class="rail">
             <h2>会议进度</h2>
@@ -861,9 +999,9 @@ function rename(id) {
             </p>
           </div>
         </div>
-        <div v-else-if="tab === 'logs'" class="page">
+        <div v-if="tab === 'logs'" class="page">
           <h2>模型调用与 Skill 记录</h2>
-          <p>请求用量来自接口回执。未返回的用量单独标记。</p>
+
           <div
             v-for="a of room.actors.filter((a) => room.cards?.[a.id])"
             class="hint"
@@ -904,23 +1042,18 @@ function rename(id) {
               </tbody>
             </table>
           </div>
-          <details class="field" v-for="c in room.calls">
+          <details v-for="c in room.calls" class="field">
             <summary>
-              {{ c.actor }} · {{ c.details.protocol }} · {{ c.state }} ·
-              {{ c.details.skills?.join(" / ") }}
+              {{ c.actor }} · {{ c.details.protocol }} · {{ c.state }}
             </summary>
-            请求模型 {{ c.model }} · ID {{ c.receipt || "未返回" }}
-            <p>
-              输入 {{ c.details.input }} · 输出 {{ c.details.output }} ·
-              请求摘要 {{ c.details.hash }}
-            </p>
+            <small
+              >{{ c.model }} · 输入 {{ c.details.input ?? "—" }} · 输出
+              {{ c.details.output ?? "—" }}</small
+            >
           </details>
-          <div
-            v-for="e in room.events.filter((e) => e.kind === 'skill.script')"
-            class="hint"
-          >
-            脚本 {{ e.body }} · 退出码 {{ e.meta.status }}
-          </div>
+          <p v-for="e in room.events.filter((e) => e.kind === 'skill.script')">
+            {{ e.body }} · {{ e.meta.status === 0 ? "已执行" : "失败" }}
+          </p>
         </div>
         <div v-else-if="tab === 'report'" class="page">
           <article class="wide" v-if="report">
@@ -981,15 +1114,23 @@ function rename(id) {
               v-if="room.files[paper]?.name.toLowerCase().endsWith('.pdf')"
               :key="room.files[paper].id"
               :file="{ ...room.files[paper], url: fileUrl(room.files[paper]) }"
+              :account="me.id"
+              :policy="me.prefs.cache"
+              @page="(n) => (pg = n)"
               :can-ask="own"
               :marks="marks"
               :selection="mark"
-              live
+              :live="true"
               @notify="show"
               @quote="fromPaper"
               @ask="fromPaper"
               @add="(v) => act(() => annotate(v))"
               @select="(m) => (mark = m)"
+            />
+            <img
+              v-else-if="room.files[paper]?.image"
+              :src="fileUrl(room.files[paper])"
+              style="max-width: 100%; object-fit: contain"
             />
             <pre
               v-else-if="
@@ -1050,14 +1191,13 @@ function rename(id) {
             </div>
           </div>
         </div>
-        <div v-else class="page">
+        <div v-else-if="tab === 'files'" class="page">
           <h2>原始材料</h2>
           <div v-for="(f, i) of room.files" class="bar field">
             <div>
               {{ f.name }}
               <p>
-                {{ f.pages }} 页 / 段 · {{ f.characters }} 字符 · SHA256
-                {{ f.hash.slice(0, 12) }}
+                {{ f.image ? "图片" : f.pages + " 页 / 段" }}
               </p>
             </div>
             <button
@@ -1073,43 +1213,23 @@ function rename(id) {
         </div>
       </template>
       <div v-else class="page">
-        <template v-if="['home', 'sessions', 'files', 'stats'].includes(page)">
-          <div class="bar">
-            <h1>{{ label }}</h1>
+        <template v-if="['home', 'sessions'].includes(page)">
+          <Dashboard
+            v-if="page === 'home'"
+            :person="who"
+            :domains="me.lvl === 0 ? desk.domains : []"
+            :api="api"
+            @open="(id) => act(() => open(id))"
+            @notify="show"
+          />
+          <div v-else class="bar section">
             <input
-              v-if="['sessions', 'files'].includes(page)"
               class="compact"
-              placeholder="搜索会话或文件"
+              placeholder="搜索会话、文件或报告"
               v-model="search"
-            /><button
-              v-else-if="page === 'home'"
-              class="primary"
-              @click="go('new')"
-            >
-              <Plus />发起圆桌
+            /><button class="primary" @click="go('new')">
+              <Plus />新建会话
             </button>
-          </div>
-          <div class="metric" v-if="page === 'home' || page === 'stats'">
-            <div
-              class="box"
-              v-for="(v, k) in page === 'stats'
-                ? {
-                    模型请求: totals[0],
-                    已响应: totals[1],
-                    '已知 tokens': totals[2],
-                    用量未知: totals[3],
-                  }
-                : {
-                    审查中: list.filter((x) => x.status === 'running').length,
-                    需处理: list.filter((x) =>
-                      ['failed', 'paused'].includes(x.status),
-                    ).length,
-                    已交付报告: list.reduce((s, x) => s + x.version, 0),
-                    我的团队: get('team').length,
-                  }"
-            >
-              {{ k }}<b>{{ v.toLocaleString() }}</b>
-            </div>
           </div>
           <h2 v-if="page === 'home'">最近会话</h2>
           <div class="list" v-if="list.length">
@@ -1136,6 +1256,13 @@ function rename(id) {
                       "
                     >
                       {{ s.title.slice(0, 45) }}
+                    </button>
+                    <button
+                      class="text"
+                      v-if="s.filenames?.length"
+                      @click="act(() => open(s.id, 'files'))"
+                    >
+                      材料 {{ s.filenames.length }}
                     </button>
                   </td>
                   <td>{{ display(s.owner) }}</td>
@@ -1203,46 +1330,9 @@ function rename(id) {
               <ChevronRight />
             </button>
           </div>
-          <template v-if="page === 'home'"
-            ><h2 class="section">最近动态</h2>
-            <div
-              class="field bar"
-              v-for="s of desk.shares.filter(
-                (s) => s.target === me.id && s.state === 'offered',
-              )"
-            >
-              {{ s.sender }} 分享了 {{ s.name
-              }}<button class="text" @click="go('share')">查看分享</button>
-            </div>
-            <div class="field bar" v-for="s of list.slice(0, 4)">
-              <span>{{ s.title }} · {{ states[s.status] }}</span
-              ><button
-                class="text"
-                @click="act(() => open(s.id, s.version ? 'report' : 'room'))"
-              >
-                {{ s.version ? "打开报告" : "查看进度" }}
-              </button>
-            </div>
-            <p v-if="!list.length">暂无任务消息</p></template
-          >
         </template>
-        <form v-if="page === 'new'" class="wide" @submit.prevent="act(start)">
-          <h1>新建会话</h1>
+        <div v-if="page === 'new'" class="wide">
           <div class="box card">
-            <h3>本次目标</h3>
-            <textarea
-              class="card"
-              v-model="goal"
-              placeholder="描述希望专家完成的任务，留空则全面审查上传的材料"
-            ></textarea
-            ><label>材料</label
-            ><label class="attach"
-              ><Paperclip />选择文件 · PDF、Office、CSV、Markdown、TXT<input
-                type="file"
-                multiple
-                @change="files = [...$event.target.files]"
-            /></label>
-            <div class="chip" v-for="f of files">{{ f.name }}</div>
             <div class="bar section">
               <h3>参会团队</h3>
               <button type="button" class="text" @click="go('team')">
@@ -1268,32 +1358,23 @@ function rename(id) {
                   item(i)
                     ?.data.skills.map((k) => item(k)?.name)
                     .join(" · ")
-                }}</span
-                ><small>{{ item(item(i)?.data.model)?.name }}</small>
+                }}</span>
               </div>
             </div>
-            <div class="bar section">
-              <small>文字层审查 · 模型将收到所选材料。扫描页请先 OCR。</small
-              ><button
-                class="primary"
-                :disabled="busy || !team || (!goal.trim() && !files.length)"
-              >
-                <Play />开始会议
-              </button>
-            </div>
+            <Composer
+              v-model:text="goal"
+              v-model:target="target"
+              :team="team"
+              :items="desk.items"
+              :busy="busy"
+              :default-model="defaultModel"
+              @send="send"
+              @notify="show"
+            />
           </div>
-        </form>
-        <template v-if="page in groups || page in cfg">
-          <div class="bar">
-            <h1>{{ label }}</h1>
-            <button
-              class="text"
-              @click="go(page in groups ? 'model' : 'expert')"
-            >
-              {{ page in groups ? "模型连接" : "专家与团队" }}<ChevronRight />
-            </button>
-          </div>
-          <div class="tabs subnav">
+        </div>
+        <template v-if="page in groups || page in cfg || page === 'model'">
+          <div class="tabs subnav" v-if="page !== 'model'">
             <button
               v-for="(n, k) in page in groups ? groups : cfg"
               :class="{ current: page === k }"
@@ -1304,9 +1385,22 @@ function rename(id) {
           </div>
           <template v-if="page in names"
             ><div class="bar section">
-              <h2>
-                {{ names[page] }} <small>{{ get(page).length }}</small>
-              </h2>
+              <div class="row wrap">
+                <input
+                  class="compact"
+                  v-model="search"
+                  placeholder="搜索名称"
+                /><select class="compact" v-model="sourceFilter">
+                  <option value="">全部来源</option>
+                  <option>个人</option>
+                  <option v-if="page === 'model'">上级共享</option>
+                  <template v-else
+                    ><option>本域</option>
+                    <option>跨域</option>
+                    <option>全组织</option></template
+                  >
+                </select>
+              </div>
               <div class="row">
                 <label v-if="page === 'skill'" class="attach"
                   >导入 ZIP<input
@@ -1321,20 +1415,43 @@ function rename(id) {
               </div>
             </div>
             <div v-if="test" class="hint">{{ test }}</div>
-            <div v-for="x in get(page)" class="box card">
+            <div
+              v-for="x in get(page).filter(
+                (a) =>
+                  a.name.toLowerCase().includes(search.toLowerCase()) &&
+                  (!sourceFilter || source(a) === sourceFilter),
+              )"
+              :key="x.id"
+              class="box card"
+            >
               <div class="bar">
                 <h3>
-                  {{ x.name }} <small>V{{ x.rev }}</small>
+                  {{ x.name }} <small>{{ source(x) }}</small>
+                  <span v-if="x.invalid" class="tag amber">已失效</span
+                  ><span
+                    v-if="x.id === me.prefs.model || x.id === me.prefs.team"
+                    class="tag"
+                    >默认</span
+                  >
                 </h3>
                 <div class="row wrap">
                   <button
-                    v-if="page === 'model'"
+                    v-if="page === 'model' && !x.invalid"
                     class="text"
                     @click="act(() => ping(x.id))"
                   >
                     测试连接
                   </button>
-                  <a v-if="page === 'skill'" :href="'/api/zip/' + x.id"
+                  <button
+                    class="text"
+                    v-if="['model', 'team'].includes(page)"
+                    @click="act(() => useDefault(x))"
+                  >
+                    设为默认
+                  </button>
+                  <a
+                    v-if="page === 'skill' && !x.shared"
+                    :href="'/api/zip/' + x.id"
                     >下载 ZIP</a
                   >
                   <button
@@ -1348,26 +1465,52 @@ function rename(id) {
                     使用团队
                   </button>
                   <button
-                    v-if="me.lvl < 2 && !x.data.grant"
+                    v-if="
+                      !x.shared &&
+                      !x.data.grant &&
+                      (x.kind !== 'model' || me.lvl < 2)
+                    "
                     class="text"
-                    @click="share = { id: x.id, target: '', cap: 200000 }"
+                    @click="
+                      share = { id: x.id, audience: 'domain', target: '' }
+                    "
                   >
                     分享
                   </button>
-                  <button v-if="!x.data.grant" @click="change(page, x)">
+                  <button
+                    v-if="!x.shared && !x.data.grant"
+                    @click="change(page, x)"
+                  >
                     编辑</button
-                  ><button class="danger" @click="act(() => del(x))">
+                  ><button
+                    v-if="!x.shared && !x.data.grant"
+                    class="danger"
+                    @click="act(() => del(x))"
+                  >
                     删除
                   </button>
                 </div>
               </div>
-              <p class="desc">{{ describe(x) }}</p>
+              <p v-if="describe(x)" class="desc">{{ describe(x) }}</p>
+              <div
+                class="row"
+                v-for="g in desk.grants.filter((g) => g.asset === x.id)"
+              >
+                <small>{{
+                  g.audience === "all"
+                    ? "全组织"
+                    : g.audience === "user"
+                      ? display(g.target)
+                      : desk.domains.find((d) => d.id === g.target)?.name
+                }}</small
+                ><button class="text" @click="act(() => revoke(g))">
+                  撤销分享
+                </button>
+              </div>
               <div v-if="page === 'expert'">
-                <span class="chip">{{ item(x.data.model)?.name }}</span><span
-                  v-for="id in x.data.skills"
-                  class="chip"
-                  >{{ item(id)?.name }}</span
-                >
+                <span v-for="id in x.data.skills" class="chip">{{
+                  item(id)?.name
+                }}</span>
               </div>
               <div v-if="page === 'team'">
                 <span class="chip" v-for="i of x.data.experts">{{
@@ -1377,7 +1520,6 @@ function rename(id) {
             </div>
             <div v-if="!get(page).length" class="box card empty">
               尚未添加{{ names[page] }}
-              <p>先配置模型与 Skill，再创建专家并组建团队。</p>
             </div></template
           >
           <form
@@ -1386,6 +1528,7 @@ function rename(id) {
             @submit.prevent="
               act(async () => {
                 await api('settings', settings);
+                clearPapers();
                 if (settings.password) location.reload();
                 else {
                   await refresh();
@@ -1402,9 +1545,27 @@ function rename(id) {
                   {{ a.name }}
                 </option>
               </select>
-              <p>
-                在团队中设置讨论轮次和并发，在专家中选择模型与 Skill。
-              </p></template
+              <label>默认模型</label
+              ><select v-model="settings.model">
+                <option value="">每次选择</option>
+                <option v-for="m in get('model')" :value="m.id">
+                  {{ m.name }} · {{ source(m) }}
+                </option>
+              </select>
+              <label>原文缓存</label
+              ><select v-model="settings.cache">
+                <option value="session">本次登录期间</option>
+                <option value="private">私有缓存，每次重验权限</option>
+                <option value="off">关闭</option>
+              </select>
+              <button
+                type="button"
+                class="text"
+                v-if="desk.shares.length"
+                @click="go('share')"
+              >
+                旧版共享记录
+              </button></template
             >
             <template v-else
               ><label>真实姓名</label><input v-model="settings.display" /><label
@@ -1418,7 +1579,7 @@ function rename(id) {
         </template>
         <div v-if="page === 'share'">
           <h1>共享中心</h1>
-          <p>采用后创建独立副本，共享模型按授权调用。不会自动更换默认团队。</p>
+
           <div v-for="s of desk.shares" class="box card">
             <h3>{{ s.name }} · {{ s.sender }} → {{ display(s.target) }}</h3>
             <p>
@@ -1446,7 +1607,11 @@ function rename(id) {
         </div>
         <div v-if="page === 'org'">
           <div class="bar">
-            <h1>组织与成员</h1>
+            <input
+              class="compact"
+              v-model="search"
+              placeholder="搜索域、姓名或账号"
+            />
             <button
               v-if="me.lvl < 2"
               class="primary"
@@ -1471,10 +1636,29 @@ function rename(id) {
           <div
             class="box card"
             v-for="parent of members.filter(
-              (m) => m.lvl === 1 || m.id === me.id,
+              (m) =>
+                (m.lvl === 1 || m.id === me.id) &&
+                (!search ||
+                  [
+                    m.display,
+                    m.name,
+                    domainName(m),
+                    ...members
+                      .filter((x) => x.parent === m.id)
+                      .map((x) => x.display + x.name),
+                  ]
+                    .join(' ')
+                    .includes(search)),
             )"
           >
             <div class="bar">
+              <button
+                class="text"
+                v-if="parent.lvl === 1"
+                @click="act(() => renameDomain(parent))"
+              >
+                {{ domainName(parent) }} <Pencil />
+              </button>
               <b>{{ parent.display }} · {{ parent.name }}</b
               ><small>{{ roles[parent.lvl] }}</small
               ><button
@@ -1532,7 +1716,7 @@ function rename(id) {
         class="box"
         @submit.prevent="
           act(async () => {
-            await api('share', share);
+            await api('grants', share);
             share = null;
             await refresh();
             show('已分享');
@@ -1540,17 +1724,49 @@ function rename(id) {
         "
       >
         <h2>分享 {{ item(share.id).name }}</h2>
-        <label>接收人</label
-        ><select required v-model="share.target">
+        <label>共享范围</label
+        ><select v-model="share.audience" @change="share.target = ''">
+          <option value="domain">指定域</option>
+          <option v-if="me.lvl < 2" value="user">指定成员</option>
+          <option v-if="item(share.id).kind !== 'model'" value="all">
+            全组织
+          </option>
+        </select>
+        <select
+          v-if="share.audience === 'domain'"
+          required
+          v-model="share.target"
+        >
+          <option value="">选择域</option>
           <option
-            v-for="m in members.filter((m) => m.id !== me.id)"
+            v-for="d in desk.domains.filter(
+              (d) =>
+                item(share.id).kind !== 'model' ||
+                me.lvl === 0 ||
+                d.id === desk.domain,
+            )"
+            :value="d.id"
+          >
+            {{ d.name }}
+          </option>
+        </select>
+        <select
+          v-if="share.audience === 'user'"
+          required
+          v-model="share.target"
+        >
+          <option value="">选择成员</option>
+          <option
+            v-for="m in members.filter((m) => m.id !== me.id && m.active)"
             :value="m.id"
           >
-            {{ m.display }}
-          </option></select
-        ><label>每个模型授权用量阈值 · 七天有效，单次请求可能超过剩余额度</label
-        ><input type="number" min="1" v-model="share.cap" />
-        <p>团队将连同 Skill、专家及模型调用权一起分享。费用由分享人承担。</p>
+            {{ m.display }} · {{ m.name }}
+          </option>
+        </select>
+        <p v-if="item(share.id).kind === 'model'">
+          你承担调用费用，授权不限量，直到撤销。
+        </p>
+        <p v-else>共享当前版本及其依赖，不含模型和会话。</p>
         <div class="bar section">
           <button type="button" @click="share = null">取消</button
           ><button class="primary">分享</button>
@@ -1582,12 +1798,27 @@ function rename(id) {
             v-model="edit.key"
             :placeholder="edit.saved ? '•••••••• 已保存，留空保留' : ''"
             autocomplete="off" />
-          <div class="cols">
+          <label class="check"
+            ><input
+              type="checkbox"
+              v-model="edit.data.vision"
+            />支持图片输入</label
+          >
+          <label class="check"
+            ><input
+              type="checkbox"
+              v-model="edit.data.auto"
+            />使用服务端最大上下文</label
+          >
+          <div
+            v-if="!edit.data.auto || edit.data.protocol === 'messages'"
+            class="cols"
+          >
             <div>
               <label>最大输出 tokens</label
               ><input type="number" v-model="edit.data.limit" />
             </div>
-            <div>
+            <div v-if="!edit.data.auto">
               <label>上下文 tokens</label
               ><input type="number" v-model="edit.data.context" />
             </div></div
@@ -1599,16 +1830,10 @@ function rename(id) {
             required
             v-model="edit.data.prompt"
           ></textarea>
-          <p>保存后新会话使用新版本，历史会话保留启动时的指令。</p></template
-        >
+        </template>
         <template v-if="edit.kind === 'expert'"
           ><label>角色与职责</label
           ><textarea v-model="edit.data.role" required></textarea
-          ><label>模型连接</label
-          ><select v-model="edit.data.model" required>
-            <option v-for="a in get('model')" :value="a.id">
-              {{ a.name }}
-            </option></select
           ><label>绑定 Skill · 可多选</label
           ><label class="check" v-for="s in get('skill')"
             ><input

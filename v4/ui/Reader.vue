@@ -18,10 +18,19 @@ import {
   Search,
   PanelLeft,
 } from "lucide-vue-next";
+import { acquire } from "./pdfCache.js";
 import Sheet from "./Sheet.vue";
 const notify = (message) => emit("notify", message);
-const props = defineProps(["file", "marks", "selection", "live", "canAsk"]);
-const emit = defineEmits(["select", "add", "quote", "ask", "notify"]);
+const props = defineProps([
+  "file",
+  "marks",
+  "selection",
+  "live",
+  "canAsk",
+  "policy",
+  "account",
+]);
+const emit = defineEmits(["select", "add", "quote", "ask", "notify", "page"]);
 const num = ref(1),
   zoom = ref(1),
   area = ref(),
@@ -38,7 +47,8 @@ const count = computed(() => pages.value.length);
 const size = computed(() =>
   Math.min(3200, Math.max(220, width.value - 32) * zoom.value),
 );
-const key = "fac4-reader:" + props.file.id;
+const key = "fac4-reader:" + props.account + props.file.id;
+let ticket;
 let task,
   doc,
   observer,
@@ -75,6 +85,7 @@ function record() {
     else r = m - 1;
   }
   num.value = l;
+  emit("page", l);
   anchor = {
     page: l,
     fraction: (a.scrollTop - offset(sheet(l))) / sheet(l).clientHeight,
@@ -176,14 +187,20 @@ onMounted(async () => {
     const lib = (pdf.value = await import(/* @vite-ignore */ src));
     if (dead) return;
     lib.GlobalWorkerOptions.workerSrc = "/pdfjs/legacy/build/pdf.worker.mjs";
-    task = lib.getDocument({
-      url: props.file.url,
-      cMapUrl: "/pdfjs/cmaps/",
-      cMapPacked: true,
-      standardFontDataUrl: "/pdfjs/standard_fonts/",
-      wasmUrl: "/pdfjs/wasm/",
-      isEvalSupported: false,
-    });
+    ticket = acquire(
+      key,
+      () =>
+        lib.getDocument({
+          url: props.file.url,
+          cMapUrl: "/pdfjs/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "/pdfjs/standard_fonts/",
+          wasmUrl: "/pdfjs/wasm/",
+          isEvalSupported: false,
+        }),
+      props.policy,
+    );
+    task = ticket.task;
     doc = await task.promise;
     const all = [];
     for (let i = 1; i <= doc.numPages; i += 12) {
@@ -216,7 +233,7 @@ onBeforeUnmount(() => {
   dead = true;
   cancelAnimationFrame(scrollFrame);
   observer?.disconnect();
-  task?.destroy();
+  if (ticket?.dispose) task?.destroy();
 });
 </script>
 <template>

@@ -1,5 +1,5 @@
 from db import *
-import contracts
+import contracts, governance
 import re, io, zipfile, base64, ipaddress, socket
 from urllib.parse import urlsplit
 
@@ -59,6 +59,8 @@ def destination(d):
 
 
 def model(c, owner, i):
+    if one(c, "select id from model_grants where id=%s", i):
+        return governance.shared_model(c, owner, i)
     a = asset(c, owner, i, "model")
     if a["data"].get("grant"):
         g = check(
@@ -81,55 +83,7 @@ def model(c, owner, i):
     return a
 
 
-def snapshot(c, owner, i):
-    team = asset(c, owner, i, "team")
-    t = team["data"]
-    profiles = []
-    for k in [t["host"]] + t["experts"]:
-        x = asset(c, owner, k, "expert")
-        e = x["data"]
-        m = model(c, owner, e["model"])
-        skills = []
-        for j in e["skills"]:
-            a = asset(c, owner, j, "skill")
-            s = a["data"]
-            skills.append(
-                dict(
-                    id=j,
-                    name=a["name"],
-                    rev=a["rev"],
-                    prompt=s["prompt"],
-                    refs=s.get("refs", {}),
-                    hash=sha(dump([s["prompt"], s.get("archive", {})])),
-                    script=s.get("script", ""),
-                    archive=s.get("archive", {}) if s.get("script") else {},
-                )
-            )
-        contracts.initial({"skills": skills}, [])
-        profiles.append(
-            dict(
-                id=k,
-                name=x["name"],
-                rev=x["rev"],
-                role=e["role"],
-                model=e["model"],
-                modelRev=m["rev"],
-                skills=skills,
-            )
-        )
-    require(
-        len(set(x["name"] for x in profiles)) == len(profiles),
-        "同一团队的专家名称须不同",
-    )
-    return dict(
-        name=team["name"],
-        id=i,
-        rev=team["rev"],
-        host=profiles[0],
-        experts=profiles[1:],
-        rounds=t.get("rounds", 2),
-        parallel=t.get("parallel", 2),
-    )
+snapshot = governance.snapshot
 
 
 def clean(c, u, kind, x, old=None):
@@ -148,7 +102,7 @@ def clean(c, u, kind, x, old=None):
             "至少选择一项且不能重复",
         )
         for j in a:
-            asset(c, u, j, ref)
+            governance.resolve(c, u, j, ref)
         return a
 
     if kind == "team":
@@ -158,7 +112,7 @@ def clean(c, u, kind, x, old=None):
             rounds=int(d.get("rounds", 2)),
             parallel=int(d.get("parallel", 2)),
         )
-        asset(c, u, v["host"], "expert")
+        governance.resolve(c, u, v["host"], "expert")
         require(
             v["host"] not in v["experts"]
             and 1 <= v["rounds"] <= 3
@@ -167,10 +121,7 @@ def clean(c, u, kind, x, old=None):
         )
         return v
     if kind == "expert":
-        asset(c, u, txt("model"), "model")
-        return dict(
-            role=txt("role", 6000), model=txt("model"), skills=ids("skills", "skill")
-        )
+        return dict(role=txt("role", 6000), skills=ids("skills", "skill"))
     if kind == "skill":
         return {
             k: v
@@ -182,8 +133,10 @@ def clean(c, u, kind, x, old=None):
         protocol=txt("protocol"),
         url=txt("url", 500),
         model=txt("model"),
-        limit=int(d.get("limit", 16384)),
-        context=int(d.get("context", 131072)),
+        vision=d.get("vision") is True,
+        auto=d.get("auto") is True,
+        limit=int(d.get("limit") or 16384),
+        context=int(d.get("context") or 131072),
     )
     require(256 <= v["limit"] < v["context"] <= 10000000, "请检查最大输出和上下文")
     endpoint(v)

@@ -50,6 +50,11 @@ def request(d, key, msg):
             messages=[x for x in msg if x["role"] != "system"],
             max_tokens=d["limit"],
         )
+    if d.get("auto") and p in ("responses", "chat"):
+        payload.pop("max_tokens", None)
+        payload.pop("max_output_tokens", None)
+        if p == "responses":
+            payload["truncation"] = "disabled"
     with httpx.Client(timeout=httpx.Timeout(300, connect=12), trust_env=False) as cl:
         res = cl.post(
             url, json=payload, headers=headers, extensions={"sni_hostname": host}
@@ -97,8 +102,44 @@ def request(d, key, msg):
     )
 
 
+def visual(d, msg, r, files):
+    if not files:
+        return msg
+    require(d.get("vision"), "当前连接不支持图片")
+    protocol = d["protocol"]
+    parts = []
+    for f in files:
+        raw = Path(
+            "/store", r + "-" + f["id"] + Path(f["name"]).suffix.lower()
+        ).read_bytes()
+        mime = "image/" + f["image"]
+        data = base64.b64encode(raw).decode()
+        url = "data:" + mime + ";base64," + data
+        if protocol == "responses":
+            parts.append(dict(type="input_image", image_url=url))
+        elif protocol == "chat":
+            parts.append(dict(type="image_url", image_url=dict(url=url)))
+        else:
+            parts.append(
+                dict(
+                    type="image", source=dict(type="base64", media_type=mime, data=data)
+                )
+            )
+    return msg + [dict(role="user", content=parts)]
+
+
 def invoke(
-    owner, i, msg, r="", job="", step="test", actor="连接测试", rev=None, details=None
+    owner,
+    i,
+    msg,
+    r="",
+    job="",
+    step="test",
+    actor="连接测试",
+    rev=None,
+    details=None,
+    images=None,
+    profile=None,
 ):
     cid = uid()
     job = job or uid()
@@ -110,15 +151,22 @@ def invoke(
             if prev["state"] == "ok":
                 return prev["output"]
             raise Fault("上次请求结果未确认，未自动重复调用")
+        if profile:
+            governance.authorize(c, owner, profile)
         a = model(c, owner, i)
         check(not rev or rev == a["rev"], "模型版本已变化，请新建会话")
-        grant = asset(c, owner, i)["data"].get("grant", "")
+        grant = (
+            i
+            if one(c, "select id from model_grants where id=%s", i)
+            else asset(c, owner, i)["data"].get("grant", "")
+        )
         d = a["data"] | dict(_id=a["id"], _owner=a["owner"])
         key = cipher.decrypt(a["cred"].encode()).decode()
-        size = len(dump(msg).encode())
-        if size > d["context"]:
+        size = len(dump(msg).encode()) + len(images or []) * 2048
+        if not d.get("auto") and size > d["context"]:
             raise Fault("保守估算输入超出模型上下文，请选更长上下文；未截断原文")
-        d["limit"] = min(d["limit"], d["context"] - size)
+        if not d.get("auto"):
+            d["limit"] = min(d["limit"], d["context"] - size)
         if d["limit"] < 256:
             raise Fault("输出空间不足")
         ts = now()
@@ -155,7 +203,7 @@ def invoke(
                 **meta,
             )
     try:
-        ans, actual, tokens, receipt, usage = request(d, key, msg)
+        ans, actual, tokens, receipt, usage = request(d, key, visual(d, msg, r, images))
     except Exception as exc:
         error = (
             str(exc) if isinstance(exc, Fault) else "接口未确认 · " + type(exc).__name__
@@ -209,7 +257,7 @@ class Bridge(BaseLLM):
         )
 
 
-def scripts(r, job, profile, step, delivery=None):
+def scripts(r, job, profile, step, delivery=None, files=None):
     out = []
     for s in profile["skills"]:
         if not s.get("script"):
@@ -221,10 +269,6 @@ def scripts(r, job, profile, step, delivery=None):
             continue
         import socket
 
-        with tx() as c:
-            files = json.loads(
-                one(c, "select files from rooms where id=%s", r)["files"]
-            )
         bundle = {
             **s["archive"],
             "SKILL.md": base64.b64encode(s["prompt"].encode()).decode(),
@@ -282,24 +326,71 @@ class Round(Flow):
         self.host = self.t["host"]
         self.people = self.t["experts"]
         self.goal = a["goal"]
-        self.files = json.loads(a["files"])
-        self.doc = "\n".join(
-            "文件 "
-            + x["name"]
-            + " [ID "
-            + x["id"]
-            + "]"
-            + "\n"
-            + Path("/store", f"{self.r}-{x['id']}.txtdata").read_text()
-            for x in json.loads(a["files"])
-        )
         self.fail = None
+        self.files = self.inputs(j)
+
+    def inputs(self, j):
+        with tx() as c:
+            if one(c, "select job from job_actors where job=%s", j["id"]):
+                chosen = {
+                    x["file_id"]
+                    for x in rows(
+                        c, "select file_id from job_files where job=%s", j["id"]
+                    )
+                }
+            else:
+                chosen = None
+            fs = json.loads(
+                one(c, "select files from rooms where id=%s", self.r)["files"]
+            )
+        return [x for x in fs if chosen is None or x["id"] in chosen]
+
+    def participant(self, j, who):
+        with tx() as c:
+            a = one(
+                c,
+                "select profile from job_actors where job=%s and actor=%s",
+                j["id"],
+                who,
+            )
+            if a:
+                return json.loads(a["profile"])
+        return next((a for a in self.people if a["id"] == who), self.host)
+
+    def answer(self, j, p, step, prompt, req):
+        files = self.inputs(j)
+        if not req.get("audit"):
+            return self.ask(p, step, prompt, step != "follow", files=files, job=j["id"])
+        d = dl.begin(self.r, p, files)
+        if d["delivered"]:
+            return dl.spec.brief(d)
+        ans = self.ask(p, step, prompt, True, d, files=files, job=j["id"])
+        return dl.deliver(self.r, p, d, ans)
 
     def say(self, kind, actor, text="", **kw):
         with tx() as c:
             emit(c, self.r, kind, actor, text, **kw)
 
-    def ask(self, p, step, task, with_doc=False, delivery=None):
+    def ask(self, p, step, task, with_doc=False, delivery=None, files=None, job=None):
+        job = job or self.j["id"]
+        if files is None:
+            files = self.files
+        with tx() as c:
+            governance.authorize(c, self.owner, p)
+        images = [x for x in files if x.get("image")] if with_doc else []
+        doc = (
+            "\n".join(
+                "文件 "
+                + x["name"]
+                + " [ID "
+                + x["id"]
+                + "]\n"
+                + Path("/store", self.r + "-" + x["id"] + ".txtdata").read_text()
+                for x in files
+            )
+            if with_doc
+            else ""
+        )
         gate(self.r)
         sk = p["skills"]
         dig = [s["hash"][:12] for s in sk]
@@ -307,7 +398,7 @@ class Round(Flow):
             prev = one(
                 c,
                 "select output from calls where job=%s and step=%s and state='ok'",
-                self.j["id"],
+                job,
                 step,
             )
         if prev:
@@ -321,7 +412,9 @@ class Round(Flow):
                     + dl.spec.brief(previous)
                 )
         tools = (
-            scripts(self.r, self.j["id"], p, step, delivery) if step != "follow" else []
+            scripts(self.r, job, p, step, delivery, files)
+            if step != "follow" or delivery
+            else []
         )
         skill = "\n".join(
             "SKILL.md · "
@@ -333,7 +426,10 @@ class Round(Flow):
             for s in sk
         )
         meta = dict(
-            skills=dig, agent=p["id"], document=sha(self.doc) if with_doc else None
+            skills=dig,
+            agent=p.get("source_id", p["id"]),
+            image_count=len(images),
+            document=sha(doc) if with_doc else None,
         )
         self.say(
             "skill.load", p["name"], "、".join(s["name"] for s in sk), step=step, **meta
@@ -345,11 +441,13 @@ class Round(Flow):
                 p["model"],
                 msg,
                 self.r,
-                self.j["id"],
+                job,
                 step,
                 p["name"],
                 p["modelRev"],
                 meta,
+                images,
+                p,
             )
 
         agent = Agent(
@@ -370,11 +468,7 @@ class Round(Flow):
             + task
             + "\n"
             + ("脚本输出：" + dump(tools) if tools else "")
-            + (
-                "\n以下是完整材料的文字层，不含原始图片：\n" + self.doc
-                if with_doc
-                else ""
-            )
+            + ("\n以下为文字层，独立图片按文件顺序另附：\n" + doc if with_doc else "")
         )
         return agent.kickoff(prompt + dl.instructions(delivery)).raw
 
@@ -532,22 +626,29 @@ class Round(Flow):
             if not j:
                 return
             req = json.loads(j["body"])
-            p = next(
-                (a for a in self.people if a["id"] == req.get("target")), self.host
-            )
+            p = self.participant(j, req.get("target"))
             self.say("accepted", p["name"], "正在处理插话", cmd=j["id"])
-            ans = self.ask(
+            ans = self.answer(
+                j,
                 p,
                 "insert-" + j["id"],
                 "对本轮新增问题直接给出约150字答复，提供证据，供主持人纳入报告。问题："
                 + req["text"]
                 + "\n已发布意见："
                 + dump(self.notes),
-                True,
+                req,
             )
             with tx() as c:
                 run(c, "update jobs set state='done' where id=%s", j["id"])
-                emit(c, self.r, "insertion", p["name"], ans, cmd=j["id"])
+                emit(
+                    c,
+                    self.r,
+                    "insertion",
+                    p["name"],
+                    ans,
+                    cmd=j["id"],
+                    actor_id=req.get("target"),
+                )
             self.notes["插话 " + req["text"]] = {"答复人": p["name"], "答复": ans}
 
     @listen(exchange)
@@ -634,7 +735,7 @@ class Round(Flow):
 
     def follow(self, a):
         req = json.loads(self.j["body"])
-        p = next((x for x in self.people if x["id"] == req.get("target")), self.host)
+        p = self.participant(self.j, req.get("target"))
         with tx() as c:
             v = req.get("version") or a["version"]
             orig = one(
@@ -651,7 +752,8 @@ class Round(Flow):
                 self.r,
             )
         extra = self.j["kind"] == "supplement"
-        ans = self.ask(
+        ans = self.answer(
+            self.j,
             p,
             "supplement" if extra else "follow",
             "针对已有报告 V"
@@ -659,7 +761,7 @@ class Round(Flow):
             + " 和历史对话简明回答最新问题。"
             + (
                 "重新核对原文，给出需要补充的内容。"
-                if extra
+                if extra or req.get("audit")
                 else "仅解释，勿声称重新核查。"
             )
             + "\n平台执行记录。cross 的 actor 是实际交叉复核人，以此核对署名，勿与原始发现人混淆。\n"
@@ -670,11 +772,23 @@ class Round(Flow):
             + dump(prev[::-1])
             + "\n最新："
             + req["text"],
-            extra,
+            req,
         )
         gate(self.r)
-        self.say("reply", p["name"], ans, cmd=self.j["id"], version=v)
+        self.say(
+            "reply",
+            p["name"],
+            ans,
+            cmd=self.j["id"],
+            version=v,
+            actor_id=req.get("target"),
+        )
         if extra:
+            if req.get("connection"):
+                if req["target"] == self.host["id"]:
+                    self.host.update(model=p["model"], modelRev=p["modelRev"])
+                else:
+                    self.host = self.participant(self.j, self.host["id"])
             self.notes = {
                 "原报告": orig,
                 "补查意见（未单独发布）": ans,

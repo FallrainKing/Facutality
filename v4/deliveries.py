@@ -130,7 +130,16 @@ def deliver(r, p, d, answer):
     note = spec.brief(d)
     with tx() as c:
         save(c, r, p["id"], d, "expert.delivered", warnings=len(d["warnings"]))
-        emit(c, r, "review", p["name"], note[:1500], agent=p["id"], phase="independent")
+        if not p.get("source_id"):
+            emit(
+                c,
+                r,
+                "review",
+                p["name"],
+                note[:1500],
+                agent=p["id"],
+                phase="independent",
+            )
     return note
 
 

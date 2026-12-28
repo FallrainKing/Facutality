@@ -35,6 +35,15 @@ def bundle(c, a, v, agent):
     snap = json.loads(a["snap"])
     files = json.loads(a["files"])
     agents = [x for x in snap["experts"] if not agent or x["id"] == agent]
+    if agent and not agents:
+        row = one(
+            c,
+            "select j.profile from review_deliveries d join job_actors j on j.job=d.job and j.actor=d.actor where d.room=%s and d.agent=%s",
+            r,
+            agent,
+        )
+        if row:
+            agents = [json.loads(row["profile"])]
     check(agents)
     report = (
         None
@@ -45,6 +54,19 @@ def bundle(c, a, v, agent):
             404,
         )
     )
+    if report:
+        files = [x for x in files if x.get("ts", 0) <= report["ts"]]
+        for b in rows(
+            c,
+            "select j.profile from review_deliveries d join job_actors j on j.job=d.job and j.actor=d.actor join jobs k on k.id=j.job join deliveries l on l.room=d.room and l.agent=d.agent where d.room=%s and k.kind in ('insert','supplement') and k.state='done' and l.updated<=%s order by d.ts",
+            r,
+            report["ts"],
+        ):
+            agents.append(json.loads(b["profile"]))
+    elif agent:
+        record = dl.load(c, r, agent)
+        if record:
+            files = [x for x in files if x["id"] in record["files"]]
     index = {"inputs": files, "experts": [], "scope": "independent", "version": v}
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         if report:

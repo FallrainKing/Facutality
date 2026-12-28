@@ -101,7 +101,22 @@ def room(c, u, r, edit=False):
             r,
         )
     )
-    check(a["owner"] == u["id"] or (not edit and a["owner"] in scope(c, u)))
+    if a["owner"] != u["id"]:
+        check(
+            not edit
+            and (
+                u["lvl"] == 0
+                or (
+                    u["lvl"] == 1
+                    and one(
+                        c,
+                        "select room from room_domains where room=%s and domain_id=%s",
+                        r,
+                        u["id"],
+                    )
+                )
+            )
+        )
     return a
 
 
@@ -174,6 +189,9 @@ def create(c, owner, kind, name, data, key="", ident=None):
         now(),
     )
     trace("asset.create", owner=owner, kind=kind, id=i)
+    import governance
+
+    governance.index_asset(c, i)
     return i
 
 
@@ -194,6 +212,10 @@ def init():
             "outputs(room char(24),version int,body mediumtext,ts bigint,primary key(room,version))",
         ]:
             run(c, "create table if not exists " + q)
+
+    import governance
+
+    governance.migrate()
 
 
 def bootstrap():

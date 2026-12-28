@@ -31,7 +31,11 @@ async def secure(req, call):
         {
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
-            "Cache-Control": "private,no-store",
+            "Cache-Control": (
+                "private,no-cache,must-revalidate"
+                if res.headers.get("x-fac-pdf")
+                else "private,no-store"
+            ),
             "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         }
     )
@@ -56,7 +60,7 @@ app.include_router(review_api.router(U))
 def health():
     with tx() as c:
         run(c, "select 1")
-    return {"version": "4.1"}
+    return {"version": "4.2"}
 
 
 failed = collections.defaultdict(list)
@@ -148,6 +152,7 @@ def register(x: dict):
             a["issuer"],
             now(),
         )
+        governance.membership(c)
         run(c, "delete from invites where token=%s", sha(x["token"]))
     return {"ok": True}
 
@@ -171,10 +176,22 @@ def settings(x: dict, u=U):
             run(c, "delete from logins where owner=%s", u["id"])
         else:
             require(0 < len(x["display"].strip()) < 70)
+            prefs = json.loads(
+                one(c, "select prefs from members where id=%s", u["id"])["prefs"]
+            )
+            if x.get("team"):
+                governance.resolve(c, u["id"], x["team"], "team")
+            if x.get("model"):
+                model(c, u["id"], x["model"])
+            prefs.update(
+                team=x.get("team", ""),
+                model=x.get("model", ""),
+                cache=x.get("cache", "session"),
+            )
             run(
                 c,
                 "update members set prefs=%s,display=%s where id=%s",
-                dump(dict(team=x.get("team", ""))),
+                dump(prefs),
                 x["display"],
                 u["id"],
             )
@@ -199,9 +216,17 @@ def desk(u=U):
         )
         rooms = rows(
             c,
-            "select id,owner,title,status,version,updated from rooms where owner in %s and not removed order by updated desc",
+            "select id,owner,title,status,version,updated,files from rooms where owner in %s and not removed order by updated desc",
             ids,
         )
+        if u["lvl"] == 1:
+            rooms = rows(
+                c,
+                "select r.id,r.owner,r.title,r.status,r.version,r.updated,r.files from rooms r join room_domains d on d.room=r.id where d.domain_id=%s and not r.removed order by r.updated desc",
+                u["id"],
+            )
+        for roomrow in rooms:
+            roomrow["filenames"] = [f["name"] for f in json.loads(roomrow.pop("files"))]
         items = rows(
             c,
             'select id,name,kind,rev,updated,data,cred!="" as saved from assets where owner=%s and not removed order by updated desc',
@@ -222,9 +247,20 @@ def desk(u=U):
             u["id"],
             u["id"],
         )
-        u["prefs"] = json.loads(u["prefs"])
+        u["prefs"] = (
+            json.loads(u["prefs"]) if isinstance(u["prefs"], str) else u["prefs"]
+        )
+        for m in members:
+            m["domain"] = governance.group(c, m["id"])
+        extra = governance.catalog(c, u, items)
         return dict(
-            me=u, members=members, rooms=rooms, items=items, stats=stats, shares=shares
+            me=u,
+            members=members,
+            rooms=rooms,
+            items=items,
+            stats=stats,
+            shares=shares,
+            **extra
         )
 
 
@@ -257,6 +293,7 @@ def save(x: dict, u=U):
                 now(),
                 i,
             )
+            governance.index_asset(c, i)
             trace("asset.update", id=i, kind=kind)
         else:
             i = create(c, o, kind, name, d, key)
@@ -267,13 +304,19 @@ def save(x: dict, u=U):
 def delete(i: str, u=U):
     with tx() as c:
         a = asset(c, u["id"], i)
-        for z in rows(
-            c,
-            "select name,data from assets where owner=%s and id!=%s and not removed",
-            u["id"],
-            i,
-        ):
-            require(i not in z["data"], "仍由「" + z["name"] + "」使用，请先解除引用")
+        q = "select a.name from assets a join (select team_id parent_id,expert_id child_id from team_experts union all select expert_id,skill_id from expert_skills) z on z.parent_id=a.id where z.child_id=%s and not a.removed limit 1"
+        z = one(c, q, i)
+        if z:
+            require(False, "仍由「" + z["name"] + "」使用")
+        require(
+            not one(
+                c,
+                "select 1 from published_items p join asset_versions v on v.id=p.version_id join resource_grants g on g.id=p.grant_id where v.asset_id=%s and g.revoked is null",
+                i,
+            ),
+            "请先撤销相关分享",
+        )
+        run(c, "update model_grants set revoked=%s where connection_id=%s", now(), i)
         if a["kind"] == "model":
             for t in rows(
                 c,
@@ -330,29 +373,32 @@ def archive(i: str, u=U):
     )
 
 
-@app.post("/api/share")
-def share(x: dict, u=U):
+@app.get("/api/metrics")
+def metrics(days: int = 7, person: str = "", domain: str = "", u=U):
     with tx() as c:
-        o = u["id"]
-        a = asset(c, o, x["id"])
-        check(
-            x["target"] in scope(c, u)
-            and x["target"] != o
-            and not a["data"].get("grant")
-        )
-        cap = int(x.get("cap", 200000))
-        require(cap > 0)
-        run(
-            c,
-            "insert into shares values(%s,%s,%s,%s,'offered',%s,%s,%s)",
-            uid(),
-            o,
-            x["target"],
-            a["id"],
-            cap,
-            now() + 604800000,
-            now(),
-        )
+        return governance.analytics(c, u, days, person, domain)
+
+
+@app.post("/api/grants")
+def publish(x: dict, u=U):
+    with tx() as c:
+        return governance.publish(c, u, x)
+
+
+@app.delete("/api/grants/{i}")
+def revoke(i: str, u=U):
+    with tx() as c:
+        return governance.revoke(c, u["id"], i)
+
+
+@app.post("/api/domain/{i}")
+def rename_domain(i: str, x: dict, u=U):
+    name = str(x.get("name", "")).strip()
+    require(0 < len(name) <= 100)
+    with tx() as c:
+        check(u["lvl"] == 0 or u["lvl"] == 1 and i == u["id"])
+        run(c, "update domains set name=%s where id=%s", name, i)
+    return {"ok": True}
 
 
 @app.post("/api/share/{i}")
@@ -435,6 +481,8 @@ def start_room(
     goal: str = Form(...),
     cmd: str = Form(...),
     files: list[UploadFile] = File(default=[]),
+    connection: str = Form(""),
+    skills: str = Form("[]"),
     u=U,
 ):
     require(
@@ -448,28 +496,13 @@ def start_room(
         prev = one(c, "select room from jobs where id=%s", cmd)
         if prev:
             return dict(id=room(c, u, prev["room"])["id"])
-        t = snapshot(c, u["id"], team)
+        t = snapshot(c, u["id"], team, connection, json.loads(skills))
     try:
-        for f in files:
-            name = Path(f.filename).name[:180]
-            i = uid()
-            raw = f.file.read(30000001)
-            require(len(raw) <= 30000000, "单文件限 30 MB")
-            p = Path("/store", r + "-" + i + Path(name).suffix.lower())
+        fs = governance.attach(r, files, cmd)
+        if any(f.get("image") for f in fs):
             require(
-                p.suffix in [".pdf", ".md", ".csv", ".txt", ".docx", ".pptx", ".xlsx"],
-                "格式不支持",
-            )
-            p.write_bytes(raw)
-            try:
-                text, n = extract(p)
-            except HTTPException:
-                raise
-            except Exception:
-                raise HTTPException(422, "无法提取文件文字，请检查格式和加密设置")
-            Path("/store", r + "-" + i + ".txtdata").write_text(text)
-            fs.append(
-                dict(id=i, name=name, pages=n, hash=sha(raw), characters=len(text))
+                all(p["vision"] for p in [t["host"]] + t["experts"]),
+                "当前模型不能读图，请切换视觉模型",
             )
         with tx() as c:
             run(
@@ -490,6 +523,17 @@ def start_room(
                 r,
                 now(),
             )
+            run(
+                c,
+                "insert into room_domains values(%s,%s)",
+                r,
+                governance.group(c, u["id"]),
+            )
+            if connection:
+                run(c, "insert into room_model_selection values(%s,%s)", r, connection)
+            for p in [t["host"]] + t["experts"]:
+                governance.log_profile(c, cmd, p)
+            governance.bind_files(c, r, cmd, fs)
             emit(
                 c,
                 r,
@@ -519,6 +563,15 @@ def detail(r: str, u=U):
             for p in [t["host"]] + t["experts"]
         ]
         a["cards"] = deliveries.summaries(c, r)
+        a["batches"] = rows(
+            c,
+            "select agent id,name,actor from review_deliveries where room=%s order by ts",
+            r,
+        )
+        a["connection"] = (
+            one(c, "select connection_id from room_model_selection where room=%s", r)
+            or {}
+        ).get("connection_id", t["host"]["model"])
         a["events"] = rows(c, "select * from timeline where room=%s order by seq", r)
         for e in a["events"]:
             e["meta"] = json.loads(e["meta"])
@@ -574,20 +627,58 @@ async def feed(r: str, x: dict, u=U):
 
 
 @app.get("/api/rooms/{r}/files/{f}")
-def file(r: str, f: str, u=U):
+def file(r: str, f: str, req: Request, u=U):
     with tx() as c:
         a = room(c, u, r)
     b = check(next((x for x in json.loads(a["files"]) if x["id"] == f), None))
     ext = Path(b["name"]).suffix.lower()
+    headers = {}
+    if ext == ".pdf" and json.loads(u["prefs"]).get("cache") == "private":
+        headers = {
+            "x-fac-pdf": "1",
+            "ETag": '"' + sha(u["id"] + r + f + b["hash"]) + '"',
+            "Vary": "Cookie",
+        }
+        if req.headers.get("if-none-match") == headers["ETag"]:
+            return Response(status_code=304, headers=headers)
     return FileResponse(
         "/store/" + r + "-" + f + ext,
         filename=b["name"],
+        headers=headers,
         content_disposition_type="inline" if ext == ".pdf" else "attachment",
     )
 
 
+@app.post("/api/rooms/{r}/message")
+def message(
+    r: str, payload: str = Form(...), files: list[UploadFile] = File(default=[]), u=U
+):
+    x = json.loads(payload)
+    require(
+        x.get("op") in ["say", "check", "supplement"]
+        and re.fullmatch("[a-z0-9-]{20,36}", x["cmd"])
+    )
+    with tx() as c:
+        room(c, u, r, True)
+        if one(c, "select id from jobs where id=%s and room=%s", x["cmd"], r):
+            return {"ok": True}
+    fs = governance.attach(r, files, x["cmd"])
+    try:
+        res = command(r, x, u, fs)
+        if res.get("duplicate"):
+            governance.discard(r, fs)
+        return res
+    except Exception:
+        governance.discard(r, fs)
+        raise
+
+
 @app.post("/api/rooms/{r}")
-def command(r: str, x: dict, u=U):
+def command_api(r: str, x: dict, u=U):
+    return command(r, x, u)
+
+
+def command(r: str, x: dict, u, files=None):
     with tx() as c:
         a = room(c, u, r, True)
         op = x["op"]
@@ -595,7 +686,7 @@ def command(r: str, x: dict, u=U):
         i = x["cmd"]
         require(re.fullmatch("[a-z0-9-]{20,36}", i))
         if one(c, "select id from jobs where id=%s", i):
-            return {"ok": True}
+            return {"ok": True, "duplicate": True}
         if op in ["note", "rename", "delete", "pause", "resume", "stop", "retry"]:
             run(
                 c,
@@ -687,20 +778,16 @@ def command(r: str, x: dict, u=U):
             )
         else:
             msg = x.get("text", "").strip()
-            require(op in ["say", "supplement"] and 0 < len(msg) <= 6000)
+            require(op in ["say", "check", "supplement"] and 0 < len(msg) <= 6000)
             require(s in ["running", "paused", "complete"], "请等待当前回复")
             if op == "supplement":
                 require(s == "complete")
-            actors = json.loads(a["snap"])
-            who = next(
-                (p for p in actors["experts"] if p["id"] == x.get("target")),
-                actors["host"],
-            )
             kind = (
                 ("supplement" if op == "supplement" else "follow")
                 if s == "complete"
                 else "insert"
             )
+            x = governance.prepare(c, a, x, files or [], kind)
             if kind != "insert":
                 require(1 <= int(x.get("version") or a["version"]) <= a["version"])
                 run(c, "update rooms set status='answering' where id=%s", r)
@@ -718,9 +805,12 @@ def command(r: str, x: dict, u=U):
                 r,
                 "question",
                 u["display"],
-                "@" + who["name"] + " " + msg,
+                "@" + x["actor"] + " " + msg,
                 cmd=i,
                 phase=kind,
+                model=x["model"],
+                skills=x["skills"],
+                attachments=x["attachments"],
             )
         return {"ok": True}
 

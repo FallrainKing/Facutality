@@ -1,10 +1,10 @@
-# Facutality 4.1 • Roundtable
+# Facutality 4.2 • Roundtable
 
 Vue, CopilotKit (self-managed HttpAgent), AG-UI, FastAPI, CrewAI Flow, MySQL and isolated Python script containers. This is a pilot for the roundtable path. It does not read v3 accounts, sessions or reports. Run a single API replica with one Uvicorn worker. The same process hosts the durable job poller. An interrupted request becomes unconfirmed and is not automatically reissued.
 
 ## First installation
 
-Use a new private directory with Docker Compose, Python 3 and a recent Node.js release. Build the service image with the provided Dockerfile. Keep deployment secrets and all uploads outside the source tree. Copy the Python modules, compiled ui/dist and the compose file into the layout below. Use an existing TLS reverse proxy, pass all paths, allow uploads up to 40 MB and disable SSE response buffering. For development use localhost. The cookie is secure.
+Use a new private directory with Docker Compose, Python 3 and a recent Node.js release. Build the service image with the provided Dockerfile. Keep deployment secrets and all uploads outside the source tree. Copy the Python modules, compiled ui/dist and the compose file into the layout below. Use an existing TLS reverse proxy, pass all paths, set a request size limit that accommodates the intended upload batch and disable SSE response buffering. For development use localhost. The cookie is secure.
 
     : "${DEPLOY:?Set DEPLOY to an empty directory outside the repository}"
     docker build -t fac4-base:alt .
@@ -23,16 +23,26 @@ Use a new private directory with Docker Compose, Python 3 and a recent Node.js r
 
 Run src/sandbox.py as a supervised service under the deployment account with Docker access if script skills are enabled. Never mount the Docker socket inside the web service. Preserve the database, store and private directory together. Rotate bootstrap credentials through account settings. An internal model needs a deployment-side encrypted binding to its exact owner, connection ID, HTTPS URL, protocol and resolved address set. The editing API cannot create that binding.
 
-## Expert delivery in 4.1
+## Upgrade from 4.0 or 4.1
 
-See the [Skill author guide (Chinese)](../docs/skill-development.zh-CN.md). A Skill without a manifest retains text-only reporting. An optional facutality.json registers a named plan in model or script mode. Only script checks emit per-item progress during execution. Model results are validated together when a response arrives. Consult the check drawer for source references and unresolved items. ZIP reports include independent expert deliveries alongside the selected report version.
+1. Let current jobs finish. Stop new writes and take a matching backup of the database, file store and private configuration. Keep the previous application and broker together for rollback.
+2. Build the new frontend and deploy the Python modules, including `governance.py`, and the complete frontend bundle as one release. Update the host-side broker as well. Reuse the existing database volume, file store and encryption key. Skip first-time account creation.
+3. Start one API worker. On first startup, the migration creates domain and membership records, assigns existing sessions to domains, indexes asset versions and dependencies, and registers uploaded files. It preserves earlier expert model choices as fallback preferences. Review each account's preferred model before starting new work.
+4. Verify login, an existing report, a new session and access from a second account. Check model grants separately from team sharing. Retain the backup until verification is complete. If rollback is necessary, restore the matching services and data together.
 
-Deploy the API and sandbox broker together. Startup creates two additional MySQL tables for delivery projections and downloadable files. Back up the database and file store first. Run python test_contracts.py to verify validation rules.
+Version 4 does not migrate accounts or reports from version 3.
+
+## Expert delivery in 4.2
+
+See the [user guide](../docs/user-guide.zh-CN.pdf) and [Skill and expert development kit](../docs/Facutality-4.2-DevKit.zip). Plain-text Skills remain supported. A version `"1.0"` manifest describes a model or script checklist. Script checks may publish per-item updates during execution. Model results arrive together when the independent response is validated. Download a report ZIP for the selected version, expert records and available attachments.
 
 ## Integration contract
 
-- Add a model under settings and use the live test. Save one or more Skills. Import a ZIP with SKILL.md at the root or one per subdirectory. Other files are retained for re-export. Text references are passed as context. All bound Skills are loaded per turn.
-- A legacy scripts/run.py entry runs automatically in the isolated container before each assigned review or revision call, except explanation-only follow-ups. Its working directory contains the extracted skill and input/ with files named by index and original basename. No network, host directories, credentials or Docker socket are exposed to scripts. Exit with zero and print the result on stdout (first 16 KB used). The broker allows 40 seconds for a sandbox run. The broker runs only the designated entry point. It does not offer external web tools.
-- Add an expert with model, responsibilities and Skills. A host is a separate expert. Hosts should follow per-step JSON instructions for planning and routing, and output Markdown for the final report. Create a team with a host and one to eight experts.
-- The client submits a command ID, then subscribes to RUN_STARTED, STATE_SNAPSHOT and RUN_FINISHED. The event stream is a signal to read committed room state. Commands are independent of the SSE stream. A supplementary check creates a new report. A normal follow-up does not change the report.
-- Model prompts use extracted text. A packaged script can read the original files. The pilot neither validates image pixels nor independently verifies model billing. Admission thresholds on shared calls are not hard monetary caps. Unconfirmed upstream charges require manual reconciliation.
+- **Connections.** Add and test a connection from the model library. Choose a personal or authorized model when starting a session. A team freezes its published dependencies independently of any provider credential. The provider connection owner pays for shared use. New model grants do not impose an application-level quota. Use provider-side controls if a spending ceiling is needed.
+- **Teams.** Bind one to eight Skills to an expert and supply the role description. Select one host and one to eight other specialists. The host should follow the planning and routing JSON requested at each stage and write the final report in Markdown.
+- **Packages.** A ZIP may contain one to sixteen Skill directories. Each needs a UTF-8 `SKILL.md`. The ZIP and expanded contents are each limited to 5,000,000 bytes. The optional `facutality.json` sits beside the entry file. Text references are passed to the model.
+- **Scripts.** The broker runs `scripts/run.py` with no network, provider credentials, host mounts or Docker socket. Files appear under `input/` with an index and original basename. Structured scripts read `fac-inputs.json` and send newline-delimited events through `FAC_EVENT_FD`. Standard output supplies up to 16,000 bytes of context. The broker allows about 40 seconds per invocation. A normal explanation request does not rerun the checklist.
+- **Sessions.** Commands have independent identifiers. The client subscribes to `RUN_STARTED`, `STATE_SNAPSHOT` and `RUN_FINISHED` to refresh committed state. A single check preserves the report. A revision request produces a new version.
+- **Evidence.** Text extraction relies on readable document text. Separate image attachments require an image-capable connection. Check the cited passages and the provider's billing records independently.
+
+Run `python test_contracts.py` in the application environment. Only run `python test_access.py` on a disposable installation. Database initialization precedes the test transaction.
