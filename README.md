@@ -1,8 +1,26 @@
-# Facutality 4.0
+# Facutality 4.1
 
 Facutality is a self-hosted workspace for multi-agent reviews. Describe a goal, attach the source material and select a team. A host assigns work to specialists, collects independent findings and can ask one specialist to check a disputed point. The report, source files, annotations and follow-up questions stay in one session.
 
-**4.0 pilot** · [User guide in Chinese · PDF](docs/user-guide.zh-CN.pdf) · [PowerPoint](docs/user-guide.zh-CN.pptx) · [Deployment guide](v4/README.md) · [Source](v4/)
+## Documentation
+
+| Audience | Materials |
+| --- | --- |
+| New users | [User guide in Chinese (PDF)](docs/user-guide.zh-CN.pdf) · [Editable slides](docs/user-guide.zh-CN.pptx) |
+| Teams evaluating the product | [Architecture and workflow (PDF)](docs/product-overview.zh-CN.pdf) · [Presentation](docs/product-overview.zh-CN.pptx) |
+| Skill authors | [Developer manual](docs/skill-development.zh-CN.md) · [Workshop slides](docs/skill-development.zh-CN.pptx) · [PDF](docs/skill-development.zh-CN.pdf) |
+| Operators | [Installation and upgrade notes](v4/README.md) · [Application source](v4/) |
+
+The Chinese guides use a fictional observation study. No live accounts, model profiles or review transcripts are needed to follow the example.
+
+## Reading a 4.1 expert card
+
+Each specialist has one card across all assigned Skills. Open **查看依据** to inspect the checklist, evidence and gaps. An expert who assessed two checks and lacked data for a third can finish with **2/3 assessed**. An issue counts as assessed, as does an uncertain finding supported by evidence. A missing required result remains a gap. Only optional checks explicitly marked inapplicable leave the denominator.
+
+- **Legacy Skills** continue to return written opinions. The interface leaves coverage unmeasured when no checklist exists.
+- **Model checks** arrive together after the independent response passes validation. **Script checks** can publish individual events while the sandbox runs.
+- **Evidence** links to a file and location. A unique matching PDF quote can be highlighted. When the text is ambiguous, inspect the cited page manually.
+- **Downloads** preserve the independent opinion, structured records, monitoring timestamps and declared attachments. A full report ZIP also includes the selected report version and its discussion. A later question does not rewrite a published report.
 
 ## Run a first review
 
@@ -10,7 +28,7 @@ Facutality is a self-hosted workspace for multi-agent reviews. Describe a goal, 
 2. **Start a session.** Choose the team and supply a goal, files or both. With files alone, Facutality supplies a general review goal. An example of a focused goal is “Can we compare these two measurement periods? Cite the source pages and identify missing conditions.”
 3. **Check the assignments.** The host produces a plan for the selected roster. Each specialist receives the source text, its own assignment and its own Skills. The first round does not include other specialists’ opinions.
 4. **Intervene when needed.** Address a question to the host or a specialist. The application records it immediately and handles it at a stage boundary. Requests already in flight can still finish and incur charges.
-5. **Verify the report.** Open the original PDF, check the cited pages, add an annotation or quote a passage into a question. Select the report version before exporting Markdown or using the browser’s print dialog to save a PDF.
+5. **Verify the report.** Open the original PDF, check the cited pages, add an annotation or quote a passage into a question. Select the report version before downloading the complete ZIP, exporting Markdown or using the browser’s print dialog to save a PDF.
 
 | Intent | Control in the Chinese interface | Effect |
 | --- | --- | --- |
@@ -49,6 +67,7 @@ Create a text Skill or import a ZIP containing one or more Skill directories. Ea
 ```text
 review-method/
   SKILL.md
+  facutality.json     # optional checklist manifest for 4.1
   references/
     checklist.md
   scripts/
@@ -58,6 +77,8 @@ review-method/
 - **Host Skills** should respect the phase-specific output format. Planning requires a JSON mapping from exact specialist names to distinct assignments. A later routing step can select a specialist and a question. The final report uses Markdown.
 - **Specialist Skills** should define the task, evidence requirements and how to report uncertainty. Each expert can bind one to eight Skills.
 - **Script Skills** use the fixed `scripts/run.py` entry point. The broker supplies the files under `input/` and returns bounded standard output to the agent. Install only trusted packages. See the [integration contract](v4/README.md#integration-contract) for limits.
+
+For schema examples, event limits and evidence requirements, read the [Skill author manual](docs/skill-development.zh-CN.md). Manifest version `1.0` is supported by application version 4.1.
 
 ## Access and data handling
 
@@ -69,7 +90,7 @@ Shared teams require explicit adoption. A recipient receives a copy of the team 
 
 ## Install and verify
 
-Start with the [4.0 deployment instructions](v4/README.md). Use a fresh database and private storage. The 4.0 application does not import legacy accounts or reports. Earlier versions remain in the repository for reference.
+Start with the [4.1 deployment instructions](v4/README.md). For a new installation, create a fresh database and private storage. Version 4 does not import v3 accounts or reports. For a 4.0 upgrade, back up the existing database and file store, then update the web application and the script broker together. Startup adds the delivery and download tables. Run `python test_contracts.py` in the application environment to check the 4.1 contract.
 
 To build the frontend from the repository root, use a recent Node.js release and keep the bundled PDF.js files in place.
 
