@@ -95,6 +95,7 @@ function restore() {
   track();
 }
 watch(size, async () => {
+  if (!ready) return;
   await nextTick();
   restore();
 });
@@ -108,7 +109,8 @@ function jump(n, r) {
     offset(el) +
     (r ? el.clientHeight * (r[1] + r[3] / 2) - a.clientHeight / 2 : -12);
   if (r) a.scrollLeft = el.clientWidth * (r[0] + r[2] / 2) - a.clientWidth / 2;
-  track();
+  // Capture the new anchor before any resize watcher restores a stale page.
+  record();
 }
 function follow() {
   const x = props.selection;

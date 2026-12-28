@@ -1,4 +1,5 @@
 from resources import *
+import deliveries as dl
 from concurrent.futures import ThreadPoolExecutor
 import httpx, logging, sys, asyncio, contextlib, traceback
 from crewai import Agent, BaseLLM
@@ -208,10 +209,15 @@ class Bridge(BaseLLM):
         )
 
 
-def scripts(r, job, profile, step):
+def scripts(r, job, profile, step, delivery=None):
     out = []
     for s in profile["skills"]:
         if not s.get("script"):
+            continue
+        structured = dl.spec.manifest(s)
+        # An interjection or a cross-check can reference the independent
+        # delivery, but must never silently execute its checklist a second time.
+        if structured and not delivery and step != "supplement":
             continue
         import socket
 
@@ -229,13 +235,23 @@ def scripts(r, job, profile, step):
             bundle["input/" + str(i) + "-" + name] = base64.b64encode(
                 path.read_bytes()
             ).decode()
+        if structured:
+            bundle["fac-inputs.json"] = base64.b64encode(dump(files).encode()).decode()
         packet = dump(bundle).encode()
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(80)
             sock.connect("/store/sandbox.sock")
             sock.sendall(packet)
             sock.shutdown(socket.SHUT_WR)
-            res = json.loads(sock.makefile().read())
+            with sock.makefile() as stream:
+                for line in stream:
+                    res = json.loads(line)
+                    if "record" not in res:
+                        break
+                    if delivery:
+                        dl.record(r, profile["id"], delivery, s, res["record"])
+                else:
+                    raise Fault("脚本通道中断")
         with tx() as c:
             emit(
                 c,
@@ -248,6 +264,10 @@ def scripts(r, job, profile, step):
                 step=step,
             )
         if res["status"] != 0:
+            if delivery and s["id"] in delivery["skills"]:
+                dl.spec.warn(delivery, s["name"] + " 脚本失败，部分结果可能缺失")
+                out.append("脚本未正常完成")
+                continue
             raise Fault("Skill 脚本执行失败")
         out.append(res["out"])
     return out
@@ -262,9 +282,13 @@ class Round(Flow):
         self.host = self.t["host"]
         self.people = self.t["experts"]
         self.goal = a["goal"]
+        self.files = json.loads(a["files"])
         self.doc = "\n".join(
             "文件 "
             + x["name"]
+            + " [ID "
+            + x["id"]
+            + "]"
             + "\n"
             + Path("/store", f"{self.r}-{x['id']}.txtdata").read_text()
             for x in json.loads(a["files"])
@@ -275,7 +299,7 @@ class Round(Flow):
         with tx() as c:
             emit(c, self.r, kind, actor, text, **kw)
 
-    def ask(self, p, step, task, with_doc=False):
+    def ask(self, p, step, task, with_doc=False, delivery=None):
         gate(self.r)
         sk = p["skills"]
         dig = [s["hash"][:12] for s in sk]
@@ -288,7 +312,17 @@ class Round(Flow):
             )
         if prev:
             return prev["output"]
-        tools = scripts(self.r, self.j["id"], p, step) if step != "follow" else []
+        if not delivery and p["id"] != self.host["id"]:
+            with tx() as c:
+                previous = dl.load(c, self.r, p["id"])
+            if previous and previous["delivered"] and previous["plan"]:
+                task += (
+                    "\n独立核查已归档，请引用既有记录，勿重报检查事件。记录："
+                    + dl.spec.brief(previous)
+                )
+        tools = (
+            scripts(self.r, self.j["id"], p, step, delivery) if step != "follow" else []
+        )
         skill = "\n".join(
             "SKILL.md · "
             + s["name"]
@@ -342,7 +376,7 @@ class Round(Flow):
                 else ""
             )
         )
-        return agent.kickoff(prompt).raw
+        return agent.kickoff(prompt + dl.instructions(delivery)).raw
 
     def stage(self, fn):
         if self.fail:
@@ -375,6 +409,13 @@ class Round(Flow):
         except Exception:
             raise Fault("主持人分派格式不符或缺少专家，未自动重试。请核对主持人 Skill")
         gate(self.r)
+        with tx() as c:
+            if one(
+                c,
+                "select seq from timeline where room=%s and kind='dispatch' limit 1",
+                self.r,
+            ):
+                return
         self.say(
             "dispatch",
             self.host["name"],
@@ -390,6 +431,10 @@ class Round(Flow):
     def _independent(self):
         def do(p):
             task = self.tasks[p["name"]]
+            gate(self.r)
+            delivery = dl.begin(self.r, p, self.files)
+            if delivery["delivered"]:
+                return p["name"], dl.spec.brief(delivery)
             answer = self.ask(
                 p,
                 "review-" + p["id"],
@@ -397,12 +442,24 @@ class Round(Flow):
                 + task
                 + "。按 Skill 给出证据、判断和边界，约 300 字。",
                 True,
+                delivery,
             )
-            self.say("review", p["name"], answer, agent=p["id"], phase="independent")
-            return p["name"], answer
+            return p["name"], dl.deliver(self.r, p, delivery, answer)
 
         with ThreadPoolExecutor(max_workers=self.t["parallel"]) as pool:
             self.notes = dict(pool.map(do, self.people))
+        # A retry resumes after completed interjections, without billing again.
+        with tx() as c:
+            history = rows(
+                c,
+                "select j.body request,t.body reply,t.actor actor from jobs j join timeline t on t.room=j.room and t.kind='insertion' and json_unquote(json_extract(t.meta,'$.cmd'))=j.id where j.room=%s and j.kind='insert' and j.state='done' order by t.seq",
+                self.r,
+            )
+        for answered in history:
+            self.notes["插话 " + json.loads(answered["request"])["text"]] = {
+                "答复人": answered["actor"],
+                "答复": answered["reply"],
+            }
 
     @listen(independent)
     def exchange(self):
@@ -428,12 +485,17 @@ class Round(Flow):
             p = next((a for a in self.people if a["name"] == x.get("name")), None)
             if not p or not x.get("question"):
                 raise Fault("交叉核查对象不在团队")
-            self.say(
-                "route",
-                self.host["name"],
-                "@" + p["name"] + " " + x["question"],
-                agent=p["id"],
-            )
+            route_text = "@" + p["name"] + " " + x["question"]
+            with tx() as c:
+                if not one(
+                    c,
+                    "select seq from timeline where room=%s and kind='route' and body=%s limit 1",
+                    self.r,
+                    route_text,
+                ):
+                    emit(
+                        c, self.r, "route", self.host["name"], route_text, agent=p["id"]
+                    )
             out = self.ask(
                 p,
                 "cross" + str(n),
@@ -443,8 +505,19 @@ class Round(Flow):
                 + dump(self.notes),
                 True,
             )
-            self.notes["交叉核查" + str(n)] = out
-            self.say("cross", p["name"], out, agent=p["id"])
+            self.notes["交叉核查" + str(n)] = {
+                "实际复核人": p["name"],
+                "主持人指派": x["question"],
+                "答复": out,
+            }
+            with tx() as c:
+                if not one(
+                    c,
+                    "select seq from timeline where room=%s and kind='cross' and body=%s limit 1",
+                    self.r,
+                    out,
+                ):
+                    emit(c, self.r, "cross", p["name"], out, agent=p["id"])
             self.consume()
 
     def consume(self):
@@ -475,7 +548,7 @@ class Round(Flow):
             with tx() as c:
                 run(c, "update jobs set state='done' where id=%s", j["id"])
                 emit(c, self.r, "insertion", p["name"], ans, cmd=j["id"])
-            self.notes["插话 " + req["text"]] = ans
+            self.notes["插话 " + req["text"]] = {"答复人": p["name"], "答复": ans}
 
     @listen(exchange)
     def summary(self):
@@ -486,7 +559,7 @@ class Round(Flow):
         report = self.ask(
             self.host,
             "summary",
-            "基于全部独立意见、交叉核查、用户插话及回复，生成可直接交付的中文 Markdown 报告，保留来源页码、分歧、核查局限、建议。插话须单列回应并保留用户指定标记。不得伪造核验。约 700 字。记录："
+            "基于全部独立意见、交叉核查、用户插话及回复，生成可直接交付的中文 Markdown 报告正文，平台负责标题与版本号，不要自拟版本，保留来源页码、分歧、核查局限、建议。插话须单列回应并保留用户指定标记。复核人严格使用分派记录中的实际复核人，区分复核人与首次发现人。不得伪造核验。每个专家的检查数量只对该专家有效，平台会另列统计，不要自行汇总或输出覆盖率。明确表述数据不一致，并区分证据、假设与结论。约 700 字。记录："
             + dump(self.notes),
         )
         self.finish(report)
@@ -506,6 +579,28 @@ class Round(Flow):
                     self.r,
                 ):
                     v = a["version"] + 1
+                    # Keep the provider receipt intact. A version is issued by
+                    # the transaction, never inferred from conversational turns.
+                    body = re.sub(
+                        r"^#(?!#)[ \t]+[^\n]+\n+", "", report.strip(), count=1
+                    )
+                    report = f"# 圆桌审查报告 · V{v}\n\n" + body
+                    reviewers = rows(
+                        c,
+                        "select actor from timeline where room=%s and kind='cross' order by seq",
+                        self.r,
+                    )
+                    if reviewers:
+                        names = "、".join(
+                            str(x["actor"]).replace("\n", " ").replace("`", "")
+                            for x in reviewers
+                        )
+                        report = (
+                            report.rstrip()
+                            + "\n\n---\n\n平台执行记录 · 交叉复核人　`"
+                            + names
+                            + "`"
+                        )
                     run(
                         c,
                         "insert into outputs values(%s,%s,%s,%s)",
@@ -545,6 +640,11 @@ class Round(Flow):
             orig = one(
                 c, "select body from outputs where room=%s and version=%s", self.r, v
             )["body"]
+            execution = rows(
+                c,
+                "select kind,actor,body from timeline where room=%s and kind in ('review','route','cross','insertion','question','reply') order by seq",
+                self.r,
+            )
             prev = rows(
                 c,
                 "select actor,body from timeline where room=%s and kind in ('question','reply') order by seq desc limit 10",
@@ -562,6 +662,8 @@ class Round(Flow):
                 if extra
                 else "仅解释，勿声称重新核查。"
             )
+            + "\n平台执行记录。cross 的 actor 是实际交叉复核人，以此核对署名，勿与原始发现人混淆。\n"
+            + dump(execution)
             + "\n报告："
             + orig
             + "\n对话："
@@ -573,12 +675,18 @@ class Round(Flow):
         gate(self.r)
         self.say("reply", p["name"], ans, cmd=self.j["id"], version=v)
         if extra:
-            self.notes = {"原报告": orig, "更新": ans}
+            self.notes = {
+                "原报告": orig,
+                "补查意见（未单独发布）": ans,
+                "执行记录": execution,
+                "本次修订要求": req["text"],
+            }
             self.finish(
                 self.ask(
                     self.host,
                     "revision",
-                    "输出修订版完整报告，同时注明相对上版的变化。" + dump(self.notes),
+                    "输出简洁的完整修订报告，最多约900字。只输出正文，从二级标题开始。平台单独生成版本号和标题，正文禁止自行标记版本号或推测版本历史。补查答复是修订材料，不是已发布报告。相对原报告简要注明变化。以实际执行记录为准，review 为独立意见，cross 为实际复核人，insertion 为插话答复，reply 为事后答复。"
+                    + dump(self.notes),
                 )
             )
         else:

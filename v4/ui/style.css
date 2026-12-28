@@ -1040,12 +1040,16 @@ summary {
   padding: 14px;
 }
 .pdfpage .highlight {
+  position: absolute;
+  background: #ffbf0040;
+  z-index: 2;
   border-radius: 0;
   border: 0;
   padding: 0;
 }
 .pdfpage .focused {
-  background: #45a4ff66;
+  outline: 2px solid #ee9f16;
+  background: #ffc02866;
 }
 .pdfText span::selection {
   color: transparent;
@@ -1054,4 +1058,20 @@ summary {
   .sheetbox {
     height: 70vh;
   }
+}
+.fullbundle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ac);
+  text-decoration: none;
+  font-weight: 600;
+}
+.snippet {
+  height: 100%;
+  overflow: auto;
+  padding: 24px;
+  background: white;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

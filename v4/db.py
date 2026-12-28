@@ -189,6 +189,8 @@ def init():
             "timeline(seq bigint auto_increment primary key,room char(24),kind varchar(24),actor varchar(120),body mediumtext,meta mediumtext,ts bigint,index(room,seq))",
             "jobs(id char(36) primary key,room char(24),kind varchar(15),body text,state varchar(16),ts bigint, index(room,state))",
             "calls(id char(24) primary key,room char(24),owner char(24),job char(36),step varchar(100),actor varchar(120),model varchar(256),actual varchar(256),state varchar(16),tokens bigint,ts bigint,elapsed bigint,output mediumtext,receipt varchar(256),details text,grantid char(24),unique(job,step))",
+            "deliveries(room char(24), agent char(24), rev int, summary mediumtext, body longtext, updated bigint, primary key(room,agent))",
+            "delivery_files(room char(24),agent char(24),id varchar(96),content mediumblob,primary key(room,agent,id))",
             "outputs(room char(24),version int,body mediumtext,ts bigint,primary key(room,version))",
         ]:
             run(c, "create table if not exists " + q)
@@ -215,7 +217,9 @@ def bootstrap():
         if body.get("profile"):
             d = json.loads(cipher.decrypt(body["profile"].encode()))
             key = d.pop("key")
-            create(c, owner, "model", body.get("profile_name") or "Imported model", d, key)
+            create(
+                c, owner, "model", body.get("profile_name") or "Imported model", d, key
+            )
 
 
 if __name__ == "__main__":

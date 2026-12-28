@@ -32,6 +32,7 @@ import {
   Pencil,
   Download,
 } from "lucide-vue-next";
+import ExpertCard from "./ExpertCard.vue";
 import MarkdownIt from "markdown-it";
 const Reader = defineAsyncComponent(() => import("./Reader.vue"));
 const Live = defineAsyncComponent(() => import("./Live.vue"));
@@ -123,6 +124,7 @@ const captions = {
   note: "原文批注",
   goal: "审查目标",
   dispatch: "主持人分派",
+  "expert.started": "独立审查",
   review: "独立审查",
   route: "主持人转交",
   cross: "交叉核查",
@@ -162,7 +164,21 @@ const reviews = computed(
       room.value.events.filter((e) => e.kind === "review").map((e) => e.actor),
     ),
 );
-const msgs = computed(() => room.value.events.filter((e) => captions[e.kind]));
+const msgs = computed(() =>
+  room.value.events.filter((e, i, all) => {
+    if (!captions[e.kind]) return false;
+    if (e.kind === "review" && room.value.cards?.[e.meta.agent]) return false;
+    return (
+      e.kind !== "expert.started" ||
+      all.findIndex(
+        (t) => t.kind === e.kind && t.meta.agent === e.meta.agent,
+      ) === i
+    );
+  }),
+);
+const revision = (r) =>
+  Object.values(r.cards || {}).reduce((n, x) => n + x.rev, 0);
+
 const report = computed(
   () =>
     room.value?.reports.find((a) => a.version === version.value) ||
@@ -289,6 +305,7 @@ async function open(id, t = "room") {
   paper.value = 0;
   pg.value = 1;
   mark.value = null;
+  anchor.value = null;
   draft.value = "";
   target.value = "";
   version.value = 0;
@@ -297,11 +314,17 @@ async function open(id, t = "room") {
 }
 async function sync(ev) {
   const r = room.value;
-  if (!r || (ev && ev.seq <= r.events.at(-1)?.seq)) return;
+  if (
+    !r ||
+    (ev && ev.seq <= r.events.at(-1)?.seq && ev.revision === revision(r))
+  )
+    return;
   const a = await api("rooms/" + r.id);
   if (
     room.value?.id !== r.id ||
-    a.events.at(-1)?.seq < room.value.events.at(-1)?.seq
+    a.events.at(-1)?.seq < room.value.events.at(-1)?.seq ||
+    (a.events.at(-1)?.seq === room.value.events.at(-1)?.seq &&
+      revision(a) < revision(room.value))
   )
     return;
   const near =
@@ -344,14 +367,29 @@ async function start() {
   await refresh();
   await open(a.id);
 }
-const mark = ref();
+const mark = ref(),
+  anchor = ref();
+function locate(m) {
+  const i = room.value.files.findIndex((f) => f.id === m.file);
+  if (i < 0) return show("没有对应原文");
+  paper.value = i;
+  mark.value = anchor.value = m;
+  tab.value = "reader";
+  if (!m.rects.length && !m.snippet) show("已定位到原页，未找到唯一的原文匹配");
+}
+
 const marks = computed(() =>
   room.value.events
     .filter(
       (e) =>
         e.kind === "note" && e.meta.file === room.value.files[paper.value]?.id,
     )
-    .map((e) => ({ ...e.meta, id: e.seq, label: e.body, manual: true })),
+    .map((e) => ({ ...e.meta, id: e.seq, label: e.body, manual: true }))
+    .concat(
+      anchor.value?.file === room.value.files[paper.value]?.id && anchor.value
+        ? [anchor.value]
+        : [],
+    ),
 );
 function fromPaper(m) {
   quote("第 " + m.page + " 页 · " + (m.quote || m.label));
@@ -499,7 +537,7 @@ function rename(id) {
   <div v-if="!desk" class="loginbg">
     <form v-if="authReady" class="login box" @submit.prevent="act(sign)">
       <div class="brand">
-        <i><Feather /></i>Facutality <small>4.0</small>
+        <i><Feather /></i>Facutality <small>4.1</small>
       </div>
       <h1>{{ register ? "邀请注册" : "登录工作空间" }}</h1>
       <template v-if="register"
@@ -528,7 +566,7 @@ function rename(id) {
   <template v-else>
     <aside :class="{ open: navOpen }">
       <div class="brand">
-        <i><Feather /></i>Facutality <small>4.0</small>
+        <i><Feather /></i>Facutality <small>4.1</small>
       </div>
       <button class="primary" @click="go('new')"><Plus /> 新建会话</button>
       <button
@@ -624,7 +662,28 @@ function rename(id) {
                   <strong>{{ e.actor }}</strong><small
                     >{{ captions[e.kind] }} · {{ dt(e.ts) }}</small
                   >
+                  <ExpertCard
+                    v-if="
+                      e.kind === 'expert.started' && room.cards?.[e.meta.agent]
+                    "
+                    :card="room.cards[e.meta.agent]"
+                    :room="room.id"
+                    :agent="e.meta.agent"
+                    :api="api"
+                    :name="e.actor"
+                    :own="own"
+                    :state="room.status"
+                    @notify="show"
+                    @locate="locate"
+                    @ask="
+                      (s) => {
+                        target = e.meta.agent;
+                        quote(s);
+                      }
+                    "
+                  />
                   <div
+                    v-else
                     class="markdown"
                     :class="{
                       evidence: ['dispatch', 'insertion', 'reply'].includes(
@@ -805,6 +864,22 @@ function rename(id) {
         <div v-else-if="tab === 'logs'" class="page">
           <h2>模型调用与 Skill 记录</h2>
           <p>请求用量来自接口回执。未返回的用量单独标记。</p>
+          <div
+            v-for="a of room.actors.filter((a) => room.cards?.[a.id])"
+            class="hint"
+          >
+            {{ a.name }} ·
+            {{
+              room.cards[a.id].planned
+                ? "已评估 " +
+                  room.cards[a.id].assessed +
+                  " / " +
+                  room.cards[a.id].applicable
+                : "覆盖范围未统计"
+            }}
+            · {{ room.cards[a.id].delivered ? "已交付" : "未交付" }} ·
+            {{ dt(room.cards[a.id].updated) }}
+          </div>
           <div class="list">
             <table>
               <thead>
@@ -857,6 +932,14 @@ function rename(id) {
                 </option>
               </select>
               <div class="push" />
+              <a
+                class="fullbundle"
+                :href="
+                  '/api/rooms/' + room.id + '/bundle?version=' + report.version
+                "
+                download
+                ><Download />下载完整报告</a
+              >
               <button @click="download">下载 MD</button
               ><button @click="printPDF">导出 PDF</button
               ><button
@@ -869,6 +952,24 @@ function rename(id) {
               >
                 继续追问
               </button>
+            </div>
+            <div
+              class="row wrap field"
+              v-if="room.cards && Object.keys(room.cards).length"
+            >
+              <template v-for="a in room.actors.slice(1)" :key="a.id">
+                <span class="tag" v-if="room.cards[a.id]"
+                  >{{ a.name }} ·
+                  {{
+                    room.cards[a.id].planned
+                      ? "已评估 " +
+                        room.cards[a.id].assessed +
+                        "/" +
+                        room.cards[a.id].applicable
+                      : "覆盖未统计"
+                  }}</span
+                >
+              </template>
             </div>
             <div class="box card markdown" v-html="fmt(report.body)" />
           </article>
@@ -890,6 +991,12 @@ function rename(id) {
               @add="(v) => act(() => annotate(v))"
               @select="(m) => (mark = m)"
             />
+            <pre
+              v-else-if="
+                anchor?.snippet && anchor.file === room.files[paper]?.id
+              "
+              class="snippet"
+              >{{ anchor.snippet }}</pre>
             <p v-else>请从材料页下载原件。</p>
           </div>
           <div class="pad">
@@ -906,7 +1013,10 @@ function rename(id) {
                 </option>
               </select>
             </div>
-            <div class="evidence" v-for="m in marks">
+            <div class="evidence" v-for="m in marks.slice().reverse()">
+              <b v-if="!m.manual"
+                >{{ m.rects.length ? "原文匹配" : "页段定位" }} ·
+              </b>
               <button class="text" @click="mark = { ...m }">
                 第 {{ m.page }} 页
               </button>
@@ -917,7 +1027,7 @@ function rename(id) {
               </button>
             </div>
             <div
-              v-for="e in msgs.filter((e) =>
+              v-for="e in room.events.filter((e) =>
                 ['review', 'cross', 'insertion'].includes(e.kind),
               )"
               class="card"

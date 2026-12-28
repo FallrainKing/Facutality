@@ -1,4 +1,5 @@
 from db import *
+import contracts
 import re, io, zipfile, base64, ipaddress, socket
 from urllib.parse import urlsplit
 
@@ -99,11 +100,12 @@ def snapshot(c, owner, i):
                     rev=a["rev"],
                     prompt=s["prompt"],
                     refs=s.get("refs", {}),
-                    hash=sha(s["prompt"]),
+                    hash=sha(dump([s["prompt"], s.get("archive", {})])),
                     script=s.get("script", ""),
                     archive=s.get("archive", {}) if s.get("script") else {},
                 )
             )
+        contracts.initial({"skills": skills}, [])
         profiles.append(
             dict(
                 id=k,
@@ -245,6 +247,7 @@ def unpack(raw):
         )
         if "scripts/run.py" in part:
             data["script"] = data["archive"]["scripts/run.py"]
+        contracts.manifest(data)
         match = re.search(r"^name:\s*([^\n]+)", text, re.M)
         yield (
             (match.group(1) if match else root.strip("/").split("/")[-1] or "Skill")[

@@ -1,4 +1,5 @@
 from resources import *
+import review_api, deliveries
 from fastapi import FastAPI, Request, Response, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -48,13 +49,14 @@ def me(req: Request):
 
 
 U = Depends(me)
+app.include_router(review_api.router(U))
 
 
 @app.get("/api/health")
 def health():
     with tx() as c:
         run(c, "select 1")
-    return {"version": "4.0"}
+    return {"version": "4.1"}
 
 
 failed = collections.defaultdict(list)
@@ -516,6 +518,7 @@ def detail(r: str, u=U):
             dict(id=p["id"], name=p["name"], skills=[s["name"] for s in p["skills"]])
             for p in [t["host"]] + t["experts"]
         ]
+        a["cards"] = deliveries.summaries(c, r)
         a["events"] = rows(c, "select * from timeline where room=%s order by seq", r)
         for e in a["events"]:
             e["meta"] = json.loads(e["meta"])
@@ -548,11 +551,15 @@ async def feed(r: str, x: dict, u=U):
             with tx() as c:
                 a = room(c, u, r)
                 seq = one(c, "select max(seq) n from timeline where room=%s", r)["n"]
-            if seq != last:
-                last = seq
+                rev = one(c, "select sum(rev) n from deliveries where room=%s", r)["n"]
+            current = (seq, int(rev or 0))
+            if current != last:
+                last = current
                 yield evt(
                     "STATE_SNAPSHOT",
-                    snapshot=dict(room=r, seq=last, status=a["status"]),
+                    snapshot=dict(
+                        room=r, seq=seq, revision=current[1], status=a["status"]
+                    ),
                 )
             elif i % 20 == 0:
                 yield ": keepalive\n\n"
@@ -670,6 +677,14 @@ def command(r: str, x: dict, u=U):
             )
             run(c, "update jobs set state='queued' where room=%s and kind='start'", r)
             run(c, "update rooms set status='running' where id=%s", r)
+            emit(
+                c,
+                r,
+                "control",
+                u["display"],
+                "从已完成步骤恢复，复用已确认的模型回执",
+                status="running",
+            )
         else:
             msg = x.get("text", "").strip()
             require(op in ["say", "supplement"] and 0 < len(msg) <= 6000)

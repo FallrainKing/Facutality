@@ -1,10 +1,10 @@
 """Unprivileged local control socket. Only fixed, networkless jobs and stdin payloads."""
 
 from pathlib import Path
-import os, json, subprocess, socketserver, secrets
+import os, json, subprocess, socketserver, secrets, selectors, time
 
 SOCK = Path(__file__).resolve().parent.parent / "store" / "sandbox.sock"
-ENTRY = """
+ENTRY = r"""
 import base64, json, pathlib, subprocess, sys, resource, os
 root=pathlib.Path('/work')
 for key,data in json.load(sys.stdin).items():
@@ -13,9 +13,21 @@ for key,data in json.load(sys.stdin).items():
  p.parent.mkdir(exist_ok=True,parents=True)
  p.write_bytes(base64.b64decode(data,validate=True))
 resource.setrlimit(resource.RLIMIT_FSIZE,(8*1024*1024,)*2)
+# Separate data plane. A Skill never writes a broker status or a model receipt.
+rd,wr=os.pipe()
 with open('script.log','wb') as out:
- res=subprocess.run([sys.executable,'-I','scripts/run.py'],stdout=out,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,timeout=32)
-print(json.dumps(dict(status=res.returncode,out=open('script.log','rb').read(16000).decode('utf-8','replace'))))
+ child=subprocess.Popen([sys.executable,'-I','scripts/run.py'],stdout=out,stderr=subprocess.DEVNULL,stdin=subprocess.DEVNULL,pass_fds=(wr,),env=dict(os.environ,FAC_EVENT_FD=str(wr)))
+ os.close(wr)
+ with os.fdopen(rd,'rb') as pipe:
+  remaining=2000000
+  while True:
+   line=pipe.readline(524289)
+   if not line:break
+   remaining-=len(line)
+   if len(line)>524288 or remaining<0:raise ValueError()
+   print(json.dumps(dict(record=line.decode('utf8')),ensure_ascii=False),flush=True)
+ status=child.wait()
+print(json.dumps(dict(status=status,out=open('script.log','rb').read(16000).decode('utf-8','replace'))))
 """
 
 
@@ -52,16 +64,48 @@ class Handler(socketserver.StreamRequestHandler):
             ENTRY,
         ]
         result = dict(status=-1, out="")
+        proc = None
         try:
-            proc = subprocess.run(args, input=payload, capture_output=True, timeout=45)
-            if not proc.returncode:
-                result = json.loads(proc.stdout)
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "kill", name], capture_output=True)
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            proc.stdin.write(payload)
+            proc.stdin.close()
+            end = time.monotonic() + 40
+            pending = b""
+            budget = 5000000
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while sel.select(max(0, end - time.monotonic())):
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    budget -= len(chunk)
+                    if budget < 0 or time.monotonic() > end:
+                        raise TimeoutError()
+                    pending += chunk
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        data = json.loads(line)
+                        if "record" in data:
+                            self.wfile.write(line + b"\n")
+                        else:
+                            result = dict(
+                                status=int(data["status"]), out=str(data["out"])[:16000]
+                            )
+                if proc.wait(timeout=max(0.1, end - time.monotonic())):
+                    result = dict(status=-1, out="")
         except Exception:
-            pass
+            result = dict(status=-1, out="")
+            if proc and proc.poll() is None:
+                subprocess.run(["docker", "kill", name], capture_output=True, timeout=8)
+                proc.kill()
+                proc.wait()
         print("script sandbox", name, result["status"], flush=True)
-        self.wfile.write(json.dumps(result).encode())
+        self.wfile.write(json.dumps(result).encode() + b"\n")
 
 
 if __name__ == "__main__":
