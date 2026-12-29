@@ -32,6 +32,8 @@ import {
   Pencil,
   Download,
 } from "lucide-vue-next";
+import Groups from "./Groups.vue";
+import Security from "./Security.vue";
 import Actions from "./Actions.vue";
 import Plaza from "./Plaza.vue";
 import Composer from "./Composer.vue";
@@ -80,12 +82,15 @@ const desk = ref(),
   pg = ref(1),
   logs = ref([]),
   authReady = ref(false);
-const identity = ref({}),
+const factorRequired = ref(false),
+  security = ref(),
+  verifyCode = ref(""),
+  identity = ref({}),
   verifyPassword = ref("");
-async function externalLogin(link = false) {
+async function externalLogin(link = false, signup = false) {
   const result = await api(
-    "identity/" + (link ? "link" : "login"),
-    link ? { password: verifyPassword.value } : {},
+    "identity/" + (link ? "link" : signup ? "register" : "login"),
+    link ? { password: verifyPassword.value, code: verifyCode.value } : {},
   );
   verifyPassword.value = "";
   location.assign(result.url);
@@ -95,7 +100,8 @@ function identityStatus() {
     .then((x) => (identity.value = x))
     .catch(() => (identity.value = {}));
 }
-const personal = ref(sessionStorage.getItem("workspace") === "personal");
+const workspace = ref(sessionStorage.getItem("workspace") || "organization"),
+  personal = computed(() => workspace.value === "personal");
 const publishing = ref(),
   plaza = ref(),
   guest = ref(location.hash === "#/plaza");
@@ -238,7 +244,7 @@ async function api(path, data, method) {
     res = await fetch("/api/" + path, {
       method: method || (data ? "POST" : "GET"),
       headers: {
-        "X-Workspace": personal.value ? "personal" : "organization",
+        "X-Workspace": workspace.value,
         ...(data && !(data instanceof FormData)
           ? { "Content-Type": "application/json" }
           : {}),
@@ -259,7 +265,15 @@ async function api(path, data, method) {
     Date.now() - t,
   );
   if (!res.ok) {
-    if (res.status === 403) clearPapers();
+    if (res.status === 403) {
+      clearPapers();
+      if (path === "desk" && workspace.value !== "organization")
+        changeSpace("organization");
+      if (path.startsWith("rooms/") && room.value?.id === path.split("/")[1]) {
+        room.value = null;
+        go("home");
+      }
+    }
     if (res.status === 401) {
       guest.value = false;
       clearPapers();
@@ -288,7 +302,8 @@ async function refresh() {
   desk.value = await api("desk");
   const m = me.value;
   if (!initialized) {
-    who.value = m.lvl < 2 ? "" : m.id;
+    workspace.value = m.space || "organization";
+    who.value = m.level < 2 ? "" : m.id;
     initialized = true;
   }
   if (!item(team.value))
@@ -396,7 +411,13 @@ async function sign() {
     history.replaceState(null, "", location.pathname);
     register.value = false;
   }
-  await api("login", login.value);
+  const auth = await api("login", login.value);
+  if (auth.factor) {
+    factorRequired.value = true;
+    return;
+  }
+  login.value.code = "";
+  factorRequired.value = false;
   login.value.password = "";
   identityStatus();
   await refresh();
@@ -447,7 +468,7 @@ async function installed(k, id) {
   show("已添加到我的库");
 }
 function go(p) {
-  if (personal.value && ["org", "share"].includes(p)) p = "home";
+  if (personal.value && p === "share") p = "home";
   publishing.value = null;
   verifyPassword.value = "";
   page.value = p;
@@ -819,6 +840,12 @@ async function useDefault(x) {
         required
         :autocomplete="register ? 'new-password' : 'current-password'"
       />
+      <label v-if="factorRequired"
+        >动态码或恢复码<input
+          required
+          v-model.trim="login.code"
+          autocomplete="one-time-code"
+      /></label>
       <button class="primary" :disabled="busy">
         {{ register ? "加入组织" : "登录" }}
       </button>
@@ -830,9 +857,24 @@ async function useDefault(x) {
         :disabled="busy"
         @click="act(() => externalLogin())"
       >
-        使用组织账号登录
+        邮箱登录或找回密码
       </button>
-      <button type="button" class="text" @click="register = !register">
+      <button
+        v-if="identity.signup && !register"
+        class="text"
+        type="button"
+        @click="act(() => externalLogin(false, true))"
+      >
+        邮箱注册
+      </button>
+      <button
+        type="button"
+        class="text"
+        @click="
+          register = !register;
+          factorRequired = false;
+        "
+      >
         {{ register ? "已有账号，登录" : "使用邀请注册" }}
       </button>
       <button
@@ -856,19 +898,16 @@ async function useDefault(x) {
       <select
         class="workspace"
         aria-label="切换工作空间"
-        :value="personal ? 'personal' : 'organization'"
+        :value="workspace"
         @change="changeSpace($event.target.value)"
       >
-        <option value="organization">
-          {{
-            desk.domains.find((x) => x.id === desk.domain)?.name || "组织空间"
-          }}
-        </option>
+        <option v-if="me.lvl === 0" value="organization">组织总览</option>
+        <option v-for="g in desk.workspaces" :value="g.id">{{ g.name }}</option>
         <option value="personal">个人空间</option>
       </select>
       <button class="primary" @click="go('new')"><Plus /> 新建会话</button>
       <button
-        v-for="[id, n, icon] of nav.filter((n) => !personal || n[0] !== 'org')"
+        v-for="[id, n, icon] of nav"
         :key="id"
         class="nav"
         :class="{ sel: page === id || (id === 'team' && page in groups) }"
@@ -893,7 +932,9 @@ async function useDefault(x) {
       <div class="me">
         <span class="av">{{ me.display[0] }}</span>
         <div>
-          {{ me.display }}<br /><small>{{ roles[me.lvl] }}</small>
+          {{ me.display }}<br /><small>{{
+            personal ? "个人空间" : roles[me.level]
+          }}</small>
         </div>
         <div class="push" />
         <button class="text" title="退出" @click="act(logout)">
@@ -1469,7 +1510,7 @@ async function useDefault(x) {
           <Dashboard
             v-if="page === 'home'"
             :person="who"
-            :domains="me.lvl === 0 ? desk.domains : []"
+            :domains="me.lvl === 0 && !me.space ? desk.domains : []"
             :api="api"
             @open="(id) => act(() => open(id))"
             @notify="show"
@@ -1686,7 +1727,7 @@ async function useDefault(x) {
                       >
                     </template>
                     <button
-                      v-if="!personal && (page !== 'model' || me.lvl < 2)"
+                      v-if="!personal && (page !== 'model' || me.level < 2)"
                       @click="
                         share = {
                           id: x.id,
@@ -1759,12 +1800,20 @@ async function useDefault(x) {
               </button></template
             >
             <template v-else
-              ><label>真实姓名</label><input v-model="settings.display" /><label
-                >原密码</label
-              ><input type="password" v-model="settings.old" /><label
-                >新密码 · 留空保留</label
-              ><input type="password" v-model="settings.password"
-            /></template>
+              ><label>真实姓名</label
+              ><input v-model="settings.display" /><template
+                v-if="security?.local"
+                ><label>原密码</label
+                ><input type="password" v-model="settings.old" /><label
+                  >新密码 · 留空保留</label
+                ><input type="password" v-model="settings.password" />
+                <label v-if="security?.mfa && settings.password"
+                  >动态码<input
+                    autocomplete="one-time-code"
+                    v-model="settings.code"
+                    required
+                /></label> </template
+            ></template>
             <div class="row wrap section">
               <button class="primary">保存设置</button>
               <button
@@ -1781,12 +1830,20 @@ async function useDefault(x) {
               </button>
             </div>
           </form>
+          <Security
+            v-if="page === 'account'"
+            :api="api"
+            :info="security"
+            :identity="identity"
+            @update="(v) => (security = v)"
+            @notify="show"
+          />
           <form
-            v-if="page === 'account' && identity.enabled"
+            v-if="page === 'account' && identity.enabled && security?.local"
             class="preferences"
             @submit.prevent="act(() => externalLogin(true))"
           >
-            <h2>组织登录</h2>
+            <h2>绑定邮箱登录</h2>
             <p v-if="identity.bound">已绑定</p>
             <template v-else>
               <label for="confirm-link">验证当前账号密码</label>
@@ -1797,7 +1854,9 @@ async function useDefault(x) {
                 v-model="verifyPassword"
                 required
               />
-              <button class="section" :disabled="busy">绑定组织账号</button>
+              <label v-if="security.mfa"
+                >动态码<input v-model="verifyCode" required /></label
+              ><button class="section" :disabled="busy">绑定邮箱账号</button>
             </template>
           </form>
         </template>
@@ -1829,7 +1888,24 @@ async function useDefault(x) {
             </button>
           </div>
         </div>
-        <div v-if="page === 'org'">
+        <Groups
+          v-if="page === 'org'"
+          :me="me"
+          :api="api"
+          @switch="(g) => changeSpace(g)"
+          @notify="show"
+          @refresh="refresh"
+        />
+        <details
+          class="section"
+          v-if="
+            page === 'org' &&
+            me.lvl < 2 &&
+            !personal &&
+            (!me.space || me.space === me.id)
+          "
+        >
+          <summary>组织账号与注册邀请</summary>
           <div class="bar">
             <input
               class="compact"
@@ -1894,7 +1970,7 @@ async function useDefault(x) {
               >
                 查看会话</button
               ><button
-                v-if="parent.id !== me.id"
+                v-if="parent.id !== me.id && me.lvl === 0"
                 @click="
                   act(async () => {
                     await api('member/' + parent.id, {});
@@ -1921,6 +1997,7 @@ async function useDefault(x) {
               >
                 查看会话</button
               ><button
+                v-if="me.lvl === 0"
                 @click="
                   act(async () => {
                     await api('member/' + m.id, {});
@@ -1932,7 +2009,7 @@ async function useDefault(x) {
               </button>
             </div>
           </div>
-        </div>
+        </details>
       </div>
     </main>
     <div class="overlay" v-if="share">
@@ -1951,8 +2028,15 @@ async function useDefault(x) {
         <label>共享范围</label
         ><select v-model="share.audience" @change="share.target = ''">
           <option value="domain">指定课题组</option>
-          <option v-if="me.lvl < 2" value="user">指定成员</option>
-          <option v-if="item(share.id).kind !== 'model'" value="all">
+          <option v-if="me.level < 2" value="user">指定成员</option>
+          <option
+            v-if="
+              item(share.id).kind !== 'model' &&
+              me.original &&
+              (!me.space || me.space === me.id || me.space === me.parent)
+            "
+            value="all"
+          >
             全组织
           </option>
         </select>

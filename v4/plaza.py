@@ -24,6 +24,8 @@ from resources import clean
 from contracts import manifest
 
 SCHEMA = [
+    "release_assets(asset_id char(24) primary key,release_id char(24),index(release_id))",
+    "release_flags(release_id char(24),reporter char(24),reason varchar(500),ts bigint,closed bool default 0,primary key(release_id,reporter))",
     "publication_reviewers(person char(24) primary key)",
     "releases(id char(24) primary key, author char(24), source_id char(24), title varchar(120), kind varchar(12), version int, state varchar(16), digest char(64), body mediumtext, reviewer char(24), ts bigint, unique(source_id,version), index(state,ts), index(author))",
     "release_installs(person char(24), release_id char(24), asset_id char(24), ts bigint, primary key(person,release_id))",
@@ -43,6 +45,10 @@ def package(c, owner, root):
     def walk(i, expected=None):
         if i in seen:
             return seen[i]
+        require(
+            not one(c, "select 1 from release_assets where asset_id=%s", i),
+            "已安装的依赖请通过原作者版本分享",
+        )
         a = asset(c, owner, i, expected)
         d, kind = a["data"], a["kind"]
         require(kind in ("skill", "expert", "team"), "模型不能公开")
@@ -119,7 +125,16 @@ def submit(c, owner, i, digest):
 
 def moderate(c, person, rid, action):
     a = check(one(c, "select * from releases where id=%s for update", rid))
-    if action == "withdraw":
+    if action in ("ban", "dismiss"):
+        check(
+            reviewer(c, person)
+            and a["author"] != person
+            and a["state"] in ("public", "withdraw")
+        )
+        run(c, "update release_flags set closed=1 where release_id=%s", rid)
+        if action == "dismiss":
+            return
+    elif action == "withdraw":
         check(a["author"] == person and a["state"] in ("pending", "public"))
     else:
         check(reviewer(c, person) and person != a["author"])
@@ -176,6 +191,7 @@ def install(c, person, rid):
             )
             require(manifest(data).mode == "model")
         ids.append(create(c, person, kind, node["name"], data))
+        run(c, "insert into release_assets values(%s,%s)", ids[-1], rid)
     run(
         c,
         "replace into release_installs values(%s,%s,%s,%s)",
@@ -199,16 +215,65 @@ def router(auth):
                 "select id,kind,title,version,ts from releases where state='public' order by ts desc limit 200",
             )
 
+    @r.get("/reviewers")
+    def reviewers(u=auth):
+        check(u["lvl"] == 0)
+        with tx() as c:
+            return rows(
+                c,
+                "select m.id,m.name,m.display,p.person is not null as enabled from members m left join publication_reviewers p on p.person=m.id where m.active and m.lvl=1 order by m.display",
+            )
+
+    @r.post("/reviewers/{person}")
+    def set_reviewer(person: str, x: dict, u=auth):
+        check(u["lvl"] == 0 and person != u["id"])
+        require(type(x.get("enabled")) is bool)
+        with tx() as c:
+            check(
+                one(
+                    c,
+                    "select id from members where id=%s and active and lvl=1 for update",
+                    person,
+                )
+            )
+            run(
+                c,
+                "insert ignore into publication_reviewers values(%s)"
+                if x["enabled"]
+                else "delete from publication_reviewers where person=%s",
+                person,
+            )
+            trace(
+                "release.reviewer", owner=u["id"], person=person, enabled=x["enabled"]
+            )
+        return {"ok": True}
+
     @r.get("/manage")
     def manage(u=auth):
         with tx() as c:
             return rows(
                 c,
-                "select id,kind,title,version,state,author=%s as mine from releases where author=%s or (state='pending' and %s) order by ts desc",
+                "select id,kind,title,version,state,author=%s as mine,(select count(*) from release_flags f where f.release_id=r.id and not closed) flags from releases r where author=%s or (state in ('pending','public','withdraw') and %s) order by ts desc",
                 u["id"],
                 u["id"],
                 reviewer(c, u["id"]),
             )
+
+    @r.post("/{rid}/flag")
+    def report(rid: str, x: dict, u=auth):
+        reason = str(x.get("reason", "")).strip()
+        require(0 < len(reason) <= 500)
+        with tx() as c:
+            public(c, rid)
+            run(
+                c,
+                "replace into release_flags(release_id,reporter,reason,ts) values(%s,%s,%s,%s)",
+                rid,
+                u["id"],
+                reason,
+                now(),
+            )
+        return {"ok": True}
 
     @r.get("/preview/{i}")
     def preview(i: str, u=auth):
@@ -228,9 +293,22 @@ def router(auth):
             a = check(one(c, "select author,body,state from releases where id=%s", rid))
             check(
                 a["author"] == u["id"]
-                or (a["state"] == "pending" and reviewer(c, u["id"]))
+                or (
+                    a["state"] in ("pending", "public", "withdraw")
+                    and reviewer(c, u["id"])
+                )
             )
-            return json.loads(a["body"])
+            doc = json.loads(a["body"])
+            if a["author"] != u["id"]:
+                doc["reports"] = [
+                    v["reason"]
+                    for v in rows(
+                        c,
+                        "select reason from release_flags where release_id=%s and not closed order by ts desc limit 20",
+                        rid,
+                    )
+                ]
+            return doc
 
     @r.post("/{rid}/state")
     def decide(rid: str, x: dict, u=auth):

@@ -1,7 +1,7 @@
 """Workspace policy. An asset ID is private. A published version is a separate handle."""
 
 from db import *
-import contracts
+import contracts, spaces
 
 SCHEMA = [
     "domains(id char(24) primary key,admin_id char(24) unique,name varchar(110),active boolean default true)",
@@ -31,8 +31,10 @@ def membership(c):
     )
     run(
         c,
-        "insert ignore into membership select id,if(lvl=1,id,parent) from members where lvl>0",
+        "insert ignore into membership select id,if(lvl=1,id,parent) from members where lvl>0 and parent is not null",
     )
+
+    spaces.seed(c)
 
 
 def group(c, o):
@@ -77,12 +79,15 @@ def index_asset(c, i):
 
 
 def migrate():
-    import plaza, identity
+    import plaza, identity, accounts
 
     with tx() as c:
-        for q in SCHEMA + plaza.SCHEMA + identity.SCHEMA:
+        for q in (
+            SCHEMA + plaza.SCHEMA + identity.SCHEMA + spaces.SCHEMA + accounts.SCHEMA
+        ):
             run(c, "create table if not exists " + q)
     with tx() as c:
+        spaces.seed(c)
         if one(c, "select * from upgrade_log where version='4.2'"):
             return
         membership(c)
@@ -125,12 +130,36 @@ def allowed(c, o, g, model=False):
     issuer = one(c, "select * from members where id=%s and active=1", g["issuer"])
     if not issuer:
         return False
-    if model and (issuer["lvl"] >= 2 or o not in scope(c, issuer)):
+    bound = one(
+        c, "select gid from grant_groups where grant_id=%s", g.get("grant_id", g["id"])
+    )
+    space = getattr(c, "fac_space", group(c, o))
+    if space == PERSONAL:
+        return False
+    if bound:
+        gid = bound["gid"]
+        if space != gid or not spaces.role(c, o, gid):
+            return False
+        authority = spaces.role(c, g["issuer"], gid)
+        if issuer["lvl"] != 0 and (not authority or (model and authority != 1)):
+            return False
+        return g["audience"] == "domain" or (
+            g["audience"] == "user" and g["target"] == o
+        )
+    if not spaces.original(c, o) or space != group(c, o):
+        return False
+    if space and not spaces.role(c, o, space):
+        return False
+    if model and (
+        issuer["lvl"] >= 2
+        or o not in scope(c, issuer)
+        or (issuer["lvl"] == 1 and spaces.role(c, issuer["id"], space) != 1)
+    ):
         return False
     return (
         g["audience"] == "all"
         or g["audience"] == "domain"
-        and group(c, o) == g["target"]
+        and space == g["target"]
         or g["audience"] == "user"
         and o == g["target"]
     )
@@ -192,14 +221,22 @@ def resolve(c, o, i, kind=None):
 
 def publish(c, u, x):
     o = u["id"]
+    spaces.bind(c, u)
     k = x["id"]
     a = asset(c, o, k)
     is_model = a["kind"] == "model"
     aud = x["audience"]
     target = x.get("target", "")
     require(aud in ("domain", "user", "all"))
+    space = u.get("space")
+    check(not u.get("personal"))
     if aud == "domain":
         check(one(c, "select id from domains where id=%s and active=1", target))
+        if "space" in u and space != target:
+            check(
+                u["lvl"] == 0
+                or (not is_model and spaces.original(c, o) and group(c, o) == space)
+            )
     if aud == "user":
         check(
             target != o
@@ -207,21 +244,34 @@ def publish(c, u, x):
         )
         check(target in scope(c, u) or group(c, o) and group(c, o) == group(c, target))
     if aud == "all":
+        check(spaces.original(c, o) and (not space or space == group(c, o)))
         target = ""
     if is_model:
-        check(not a["data"].get("grant") and u["lvl"] < 2 and aud != "all")
+        check(
+            not a["data"].get("grant") and u.get("level", u["lvl"]) < 2 and aud != "all"
+        )
         if aud == "domain":
-            check(u["lvl"] == 0 or target == group(c, o))
+            check(u["lvl"] == 0 or target == (space or group(c, o)))
+    bound = (
+        (target if aud == "domain" else space)
+        if "space" in u and aud != "all"
+        else None
+    )
+    if bound and u["lvl"] != 0 and not spaces.role(c, o, bound):
+        bound = None
     table = "model_grants" if is_model else "resource_grants"
     col = "connection_id" if is_model else "asset_id"
+    # A direct grant to the same person can coexist in multiple groups.
     run(
         c,
-        f"update {table} set revoked=%s where issuer=%s and {col}=%s and audience=%s and target=%s and revoked is null",
+        f"update {table} t set revoked=%s where issuer=%s and {col}=%s and audience=%s and target=%s and revoked is null and coalesce((select gid from grant_groups where grant_id=t.id),%s) <=> %s",
         now(),
         o,
         k,
         aud,
         target,
+        group(c, o) if aud == "user" and "space" in u else None,
+        bound,
     )
     g = uid()
     run(
@@ -234,6 +284,8 @@ def publish(c, u, x):
         target,
         now(),
     )
+    if bound:
+        run(c, "insert into grant_groups values(%s,%s)", g, bound)
     if not is_model:
         handles = {}
 
@@ -300,7 +352,7 @@ def shared_model(c, o, i):
 
 def catalog(c, u, items):
     o = u["id"]
-    dom = group(c, o)
+    dom = u.get("space", group(c, o))
     for a in items:
         if a["kind"] == "expert":
             a["data"].pop("model", None)
@@ -324,6 +376,18 @@ def catalog(c, u, items):
             dom or "",
         ):
             if g["issuer"] == o:
+                binding = one(
+                    c, "select gid from grant_groups where grant_id=%s", g["id"]
+                )
+                if (
+                    u.get("personal")
+                    or binding
+                    and binding["gid"] != dom
+                    or not binding
+                    and dom
+                    and dom != group(c, o)
+                ):
+                    continue
                 grants.append(
                     dict(
                         id=g["id"],
@@ -362,20 +426,28 @@ def catalog(c, u, items):
                         a["data"] = {}
                     a["source"] = (
                         "本域"
-                        if dom and dom == group(c, g["issuer"])
+                        if dom
+                        and (
+                            dom == group(c, g["issuer"])
+                            or g["target"] == dom
+                            or spaces.role(c, g["issuer"], dom)
+                        )
                         else ("全组织" if g["audience"] == "all" else "跨域")
                     )
                     items.append(a)
     return dict(
         grants=grants,
         domain=dom,
-        domains=rows(c, "select id,name from domains where active=1 order by name"),
+        domains=rows(c, "select id,name from domains where active=1 order by name")
+        if spaces.original(c, o)
+        else spaces.choices(c, u),
     )
 
 
 def skill(c, o, j):
     a = resolve(c, o, j, "skill")
     s = a["data"]
+    check(not s.get("script") or spaces.original(c, o), "新注册成员暂不支持执行脚本")
     return dict(
         id=j,
         name=a["name"],
@@ -457,6 +529,16 @@ def authorize(c, o, p):
     for i in [p.get("source_id", p["id"]), p.get("team_id")] + [
         s["id"] for s in p["skills"]
     ]:
+        if i:
+            check(
+                not one(
+                    c,
+                    "select 1 from release_assets a join releases r on r.id=a.release_id where (a.asset_id=%s or a.asset_id in (select v.asset_id from published_items p join asset_versions v on v.id=p.version_id where p.handle=%s)) and r.state='ban'",
+                    i,
+                    i,
+                ),
+                "此资源版本已被安全封禁",
+            )
         if i and one(c, "select handle from published_items where handle=%s", i):
             resolve(c, o, i)
 
@@ -503,6 +585,9 @@ def snapshot(c, owner, i, connection="", extra=None):
     a = resolve(c, owner, i, "team")
     d = a["data"]
     prefs = json.loads(one(c, "select prefs from members where id=%s", owner)["prefs"])
+    space = getattr(c, "fac_space", None)
+    if space and space != group(c, owner):
+        prefs = prefs.get("group_defaults", {}).get(space, {})
     people = []
     for k in [d["host"]] + d["experts"]:
         p = profile(c, owner, k)
@@ -617,6 +702,7 @@ def prepare(c, a, x, files, kind):
 
     r = a["id"]
     o = a["owner"]
+    spaces.bind_room(c, o, r)
     cmd = x["cmd"]
     t = json.loads(a["snap"])
     host_id = t["host"]["id"]
@@ -691,7 +777,7 @@ def analytics(c, u, days, person, domain):
         check(person in ids)
         ids = [person]
     if domain:
-        check(u["lvl"] == 0 or group(c, u["id"]) == domain)
+        check(u["lvl"] == 0 or u.get("space", group(c, u["id"])) == domain)
     ids = [r["id"] for r in visible_rooms(c, u, person, domain, True)]
     if not ids:
         return {}

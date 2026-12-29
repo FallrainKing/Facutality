@@ -17,6 +17,7 @@ const states = {
   public: "已公开",
   withdraw: "已撤回",
   reject: "未通过",
+  ban: "已封禁",
 };
 const scope = ref(props.guest || props.personal ? "public" : "group"),
   kind = ref(""),
@@ -101,10 +102,18 @@ watch(
     if (x) inspect(x, true);
   },
 );
+function ban() {
+  if (confirm("封禁后不能再运行相关版本，确定继续？")) submit("ban");
+}
 function submit(action) {
   perform(async () => {
     const x = detail.value;
-    if (action === "submit") {
+    if (action === "flag") {
+      const reason = prompt("请说明需要复核的问题")?.trim();
+      if (!reason) return;
+      await props.api("plaza/" + x.id + "/flag", { reason });
+      emit("notify", "已提交举报");
+    } else if (action === "submit") {
       await props.api("plaza/submit/" + x.id, {
         license: "CC0-1.0",
         digest: x.digest,
@@ -198,7 +207,14 @@ defineExpose({ resume });
         {{ x.kind === "team" ? "使用团队" : "在库中查看" }}
       </button>
       <button v-else class="text" @click="inspect(x)">
-        {{ scope === "manage" && !x.mine ? "审核" : "查看内容"
+        {{
+          scope === "manage" && !x.mine
+            ? x.state === "pending"
+              ? "审核"
+              : x.flags
+                ? "处理举报"
+                : "管理版本"
+            : "查看内容"
         }}<ChevronRight />
       </button>
     </article>
@@ -252,6 +268,18 @@ defineExpose({ resume });
           {{ m.label }} · {{ m.required ? "必查" : "可选" }}
         </p>
       </details>
+      <div
+        v-if="
+          scope === 'manage' &&
+          !detail.mine &&
+          ['public', 'withdraw'].includes(detail.state)
+        "
+        class="section"
+      >
+        <p v-for="reason in detail.body.reports">{{ reason }}</p>
+        <button v-if="detail.flags" @click="submit('dismiss')">解除举报</button>
+        <button class="danger" @click="ban">封禁版本</button>
+      </div>
       <details>
         <summary>完整发布文件</summary>
         <pre>{{ JSON.stringify(detail.body, null, 2) }}</pre>
@@ -273,6 +301,7 @@ defineExpose({ resume });
         <a class="row" :href="'/api/plaza/' + detail.id + '/download'" download
           ><ArrowDownToLine />下载 JSON</a
         >
+        <button v-if="!guest" @click="submit('flag')">举报</button>
         <button class="primary" :disabled="busy" @click="submit('install')">
           {{ guest ? "登录后添加" : "添加到我的库" }}
         </button>
@@ -285,7 +314,7 @@ defineExpose({ resume });
         >
           撤回发布
         </button>
-        <template v-if="!detail.mine"
+        <template v-if="!detail.mine && detail.state === 'pending'"
           ><button @click="submit('reject')">退回</button
           ><button class="primary" @click="submit('public')">
             审核通过并公开

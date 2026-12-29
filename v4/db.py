@@ -83,8 +83,29 @@ def user(c, t):
 
 
 def scope(c, u):
+    if u.get("personal"):
+        return [u["id"]]
+    if u.get("space"):
+        if u["level"] == 2:
+            return [u["id"]]
+        return [u["id"]] + [
+            x["person"]
+            for x in rows(
+                c,
+                "select person from group_members where gid=%s and active=1 and person<>%s",
+                u["space"],
+                u["id"],
+            )
+        ]
+
     if u["lvl"] == 0:
-        return [x["id"] for x in rows(c, "select id from members")]
+        return [
+            x["id"]
+            for x in rows(
+                c,
+                "select id from members where id not in (select person from new_members) or id in (select person from group_members where active=1)",
+            )
+        ]
     return [u["id"]] + (
         [x["id"] for x in rows(c, "select id from members where parent=%s", u["id"])]
         if u["lvl"] == 1
@@ -125,7 +146,13 @@ def visible_rooms(c, u, person="", domain="", ids_only=False):
     else:
         sql += "not (d.domain_id <=> %s)"
         args = [PERSONAL]
-        if u["lvl"] == 1:
+        if u.get("space"):
+            sql += " and d.domain_id=%s"
+            args.append(u["space"])
+            if u["level"] == 2:
+                sql += " and r.owner=%s"
+                args.append(u["id"])
+        elif u["lvl"] == 1:
             sql += " and d.domain_id=%s"
             args.append(u["id"])
         elif u["lvl"] == 2:
@@ -147,30 +174,21 @@ def room(c, u, r, edit=False):
             r,
         )
     )
-    if a["owner"] != u["id"]:
-        check(
-            one(
-                c,
-                "select room from room_domains where room=%s and not (domain_id <=> %s)",
-                r,
-                PERSONAL,
-            )
-        )
-        check(
-            not edit
-            and (
-                u["lvl"] == 0
-                or (
-                    u["lvl"] == 1
-                    and one(
-                        c,
-                        "select room from room_domains where room=%s and domain_id=%s",
-                        r,
-                        u["id"],
-                    )
-                )
-            )
-        )
+    import spaces
+
+    domain = check(one(c, "select domain_id from room_domains where room=%s", r))[
+        "domain_id"
+    ]
+    if domain == PERSONAL:
+        check(a["owner"] == u["id"])
+    elif u["lvl"] != 0:
+        role = spaces.role(c, u["id"], domain)
+        check(role and (a["owner"] == u["id"] or (role == 1 and not edit)))
+    elif edit:
+        check(a["owner"] == u["id"])
+    if "space" in u and u["space"] and domain != u["space"] and u["lvl"] != 0:
+        check(False, "请先切换到该会话所属空间")
+    c.fac_space = domain
     return a
 
 

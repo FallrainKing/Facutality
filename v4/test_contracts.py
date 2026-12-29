@@ -71,6 +71,16 @@ class Contract(unittest.TestCase):
         self.assertEqual(s.card(self.d)["assessed"], 1)
         self.assertFalse(self.d["warnings"])
 
+    def test_paragraph_is_not_page(self):
+        e = self.check["evidence"][0]
+        e.update(page=3, locator="6.1 Machine Translation 第2段")
+        s.accept(self.d, self.check, [], "script")
+        self.assertEqual(self.d["checks"]["a.one"]["evidence"][0]["page"], 3)
+
+    def test_conflicting_page(self):
+        self.check["evidence"][0].update(page=3, locator="第2页 第3段")
+        self.assertRaises(ValueError, s.accept, self.d, self.check, [], "script")
+
     def test_old(self):
         d = s.initial(dict(skills=[{}]), [])
         s.finish(d, "opinion")

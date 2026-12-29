@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from urllib.parse import parse_qs, urlsplit
 from fastapi.testclient import TestClient
 from db import *
-import api, governance, plaza, identity, io, zipfile
+import api, governance, plaza, identity, io, zipfile, spaces, accounts
 
 
 def suite():
@@ -48,6 +48,8 @@ def suite():
 
         with (
             patch.object(api, "tx", connection),
+            patch.object(spaces, "tx", connection),
+            patch.object(accounts, "tx", connection),
             patch.object(plaza, "tx", connection),
             patch.object(identity, "tx", connection),
         ):
@@ -173,7 +175,16 @@ def suite():
                 supervisor.post(url + "/state", json={"action": "public"}).status_code
                 == 403
             )
-            run(c, "insert into publication_reviewers values(%s),(%s)", owner, manager)
+            assert admin.get("/api/plaza/reviewers").status_code == 403
+            path = "/api/plaza/reviewers/" + manager
+            assert admin.post(path, json={"enabled": True}).status_code == 403
+            assert supervisor.post(path, json={"enabled": True}).is_success
+            assert supervisor.post(path, json={"enabled": False}).is_success
+            assert (
+                admin.post(url + "/state", json={"action": "public"}).status_code == 403
+            )
+            assert supervisor.post(path, json={"enabled": True}).is_success
+            run(c, "insert into publication_reviewers values(%s)", owner)
             assert a.post(url + "/state", json={"action": "public"}).status_code == 403
             assert admin.post(url + "/state", json={"action": "public"}).is_success
             assert any(x["id"] == rid for x in guest.get("/api/plaza").json())
@@ -187,6 +198,8 @@ def suite():
             new = b.post(url + "/install").json()["id"]
             assert new == b.post(url + "/install").json()["id"] and new != t
             assert room_request(b, new, model(peer), private).is_success
+            assert b.post(url + "/flag", json={"reason": "需核实"}).is_success
+            assert admin.post(url + "/state", json={"action": "dismiss"}).is_success
             assert a.post(url + "/state", json={"action": "withdraw"}).is_success
             assert (
                 guest.get(url + "/download").status_code == 404
@@ -195,6 +208,11 @@ def suite():
             print(
                 "PASS release preview, independent review, frozen dependency graph, install, reuse, withdrawal"
             )
+            assert b.post(url + "/flag", json={"reason": "不应公开"}).status_code == 404
+            assert admin.post(url + "/state", json={"action": "ban"}).is_success
+            assert guest.get(url + "/download").status_code == 404
+            assert not room_request(b, new, model(peer), private).is_success
+            print("PASS moderation ban prevents reuse")
             package = io.BytesIO()
             with zipfile.ZipFile(package, "w") as z:
                 z.writestr("SKILL.md", "test")
@@ -220,7 +238,8 @@ def suite():
                 z = zipfile.ZipFile(io.BytesIO(a.get("/api/zip/" + i + suffix).content))
                 assert sorted(z.namelist()) == ["SKILL.md", expected]
             print("PASS legacy ZIP import and reversible exports")
-            assert not guest.get("/api/identity").json()["enabled"]
+            with patch.dict(os.environ, FAC_OIDC_ISSUER=""):
+                assert not guest.get("/api/identity").json()["enabled"]
             with (
                 patch.dict(
                     os.environ,
@@ -257,6 +276,105 @@ def suite():
                 assert identity.identify(c, issuer, "subject", "", "") == owner
                 denied(identity.identify, c, issuer, "SUBJECT", "", "")
                 denied(identity.identify, c, "other", "subject", "", "")
+            second = post(admin, "groups", dict(name="test group"))["id"]
+            headers = {"X-Workspace": second}
+            new_user = person(2)
+            run(c, "insert into new_members values(%s)", new_user)
+            external = browser(new_user)
+            assert external.get("/api/desk").json()["me"]["personal"]
+            assert not external.get("/api/desk").json()["items"]
+            for client in (a, b, external):
+                invitation = post(admin, "groups/" + second + "/invite", {})
+                post(client, "groups/join", invitation)
+                assert (
+                    client.post("/api/groups/join", json=invitation).status_code == 403
+                )
+            assert not a.get("/api/desk", headers=headers).json()["rooms"]
+            assert not any(
+                i["id"] == shared
+                for i in a.get("/api/desk", headers=headers).json()["items"]
+            )
+            assert room_request(a, t, shared, headers).status_code == 403
+            assert a.get("/api/rooms/" + gid, headers=headers).status_code == 403
+            assert not external.get("/api/desk", headers=headers).json()["items"]
+            assert (
+                b.post(
+                    "/api/groups/" + second + "/member",
+                    json=dict(id=owner, action="promote"),
+                ).status_code
+                == 403
+            )
+            post(
+                admin, "groups/" + second + "/member", dict(id=owner, action="promote")
+            )
+            assert a.get("/api/desk", headers=headers).json()["me"]["level"] == 1
+            assert a.get("/api/desk").json()["me"]["level"] == 2
+            for i in (own, t):
+                assert a.post(
+                    "/api/grants",
+                    headers=headers,
+                    json=dict(id=i, audience="domain", target=second),
+                ).is_success
+            # Direct grants must be scoped per group even for the same pair.
+            direct = dict(id=t, audience="user", target=peer)
+            first = post(a, "grants", direct)["id"]
+            other = a.post("/api/grants", headers=headers, json=direct).json()["id"]
+            assert first != other
+            assert not one(c, "select revoked from resource_grants where id=%s", first)[
+                "revoked"
+            ]
+            assert any(
+                i["id"] == other
+                for i in a.get("/api/desk", headers=headers).json()["grants"]
+            )
+            assert not any(
+                i["id"] == other for i in a.get("/api/desk").json()["grants"]
+            )
+            inventory = external.get("/api/desk", headers=headers).json()["items"]
+            group_model = next(i["id"] for i in inventory if i["kind"] == "model")
+            group_team = next(i["id"] for i in inventory if i["kind"] == "team")
+            fresh = room_request(external, group_team, group_model, headers).json()[
+                "id"
+            ]
+            assert a.get("/api/rooms/" + fresh, headers=headers).is_success
+            assert b.get("/api/rooms/" + fresh, headers=headers).status_code == 403
+            post(
+                admin,
+                "groups/" + second + "/member",
+                dict(id=new_user, action="remove"),
+            )
+            assert external.get("/api/rooms/" + fresh).status_code == 403
+            assert external.get("/api/desk", headers=headers).status_code == 403
+            assert a.get("/api/rooms/" + fresh, headers=headers).is_success
+            print(
+                "PASS multi-group role switch, one-time invite, external member, cross-group billing, removal"
+            )
+            import pyotp
+
+            pwd = uid()
+            run(c, "update members set pw=%s where id=%s", ph.hash(pwd), peer)
+            seed = post(b, "security/factor/begin", dict(password=pwd))["seed"]
+            code = pyotp.TOTP(seed).now()
+            codes = post(b, "security/factor/confirm", dict(password=pwd, code=code))[
+                "codes"
+            ]
+            assert len(codes) == 8
+            z = browser()
+            assert post(z, "login", dict(name=peer, password=pwd))["factor"]
+            assert (
+                z.post(
+                    "/api/login", json=dict(name=peer, password=pwd, code=code)
+                ).status_code
+                == 403
+            )
+            assert post(z, "login", dict(name=peer, password=pwd, code=codes[0]))["ok"]
+            assert (
+                z.post(
+                    "/api/login", json=dict(name=peer, password=pwd, code=codes[0])
+                ).status_code
+                == 403
+            )
+            print("PASS TOTP enrollment, replay rejection, single-use recovery code")
             another = browser(owner)
             post(a, "logout-others", {})
             assert (

@@ -155,9 +155,7 @@ def accept(d, raw, findings, source, skill=None):
     for e in c.evidence:
         if e.file_id not in d["files"]:
             raise ValueError("file")
-        n = re.search(
-            r"第\s*(\d+)\s*[页段]|(?:^|\b)p(?:age)?\.?\s*(\d+)", e.locator, re.I
-        )
+        n = re.search(r"第\s*(\d+)\s*页|(?:^|\b)p(?:age)?\.?\s*(\d+)", e.locator, re.I)
         if n:
             v = int(n.group(1) or n.group(2))
             if e.page is not None and e.page != v:
@@ -246,8 +244,14 @@ def finish(d, answer):
                 ):
                     raise ValueError("conflicting findings")
                 accept(d, c, linked or nested, "model")
-            except (ValueError, TypeError, KeyError, AttributeError):
-                warn(d, f"模型第 {no + 1} 条检查未通过校验")
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                reason = {
+                    "file": "材料编号不匹配",
+                    "page": "页码冲突或越界",
+                    "scope": "检查项未登记或重复",
+                    "evidence": "缺少证据",
+                }.get(str(exc), "字段或引用无效")
+                warn(d, f"模型第 {no + 1} 条检查未通过校验（{reason}）")
         if any(
             not isinstance(f, dict) or d["findings"].get(f.get("id")) != f for f in ff
         ):

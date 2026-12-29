@@ -41,7 +41,7 @@ reports/
 !/docs/user-guide.zh-CN.pptx
 *.xlsx
 *.zip
-!/docs/Facutality-4.2-DevKit.zip
+!/docs/Factuality-4.3-DevKit.zip
 *.jsonl
 *.har
 *.local.json
@@ -55,3 +55,9 @@ v3/private/
 v3/data/
 v3/runtime/
 *.pyc
+
+# Workspace runtime and identity provider secrets
+v4/private/
+v4/store/
+v4/.env*
+v4/*-realm.json

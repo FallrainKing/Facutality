@@ -63,6 +63,10 @@ def model(c, owner, i):
         return governance.shared_model(c, owner, i)
     a = asset(c, owner, i, "model")
     if a["data"].get("grant"):
+        check(
+            getattr(c, "fac_space", None) not in (PERSONAL,)
+            and getattr(c, "fac_space", None) in (None, governance.group(c, owner))
+        )
         g = check(
             one(
                 c,

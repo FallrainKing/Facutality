@@ -1,5 +1,5 @@
 from resources import *
-import review_api, deliveries, plaza, identity
+import review_api, deliveries, plaza, identity, spaces, accounts, idproxy
 from fastapi import FastAPI, Request, Response, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +30,8 @@ async def secure(req, call):
     if int(req.headers.get("content-length") or "0") > 40000000:
         return Response(status_code=413)
     res = await call(req)
+    if req.url.path.startswith("/identity/"):
+        return res
     res.headers.update(
         {
             "X-Content-Type-Options": "nosniff",
@@ -53,21 +55,27 @@ def invalid(req, exc):
 def me(req: Request):
     with tx() as c:
         u = user(c, req.cookies.get("fac4"))
-        u["personal"] = req.headers.get("x-workspace") == "personal"
-        return u
+        if req.url.path.startswith("/api/rooms/") and not req.headers.get(
+            "x-workspace"
+        ):
+            return u
+        return spaces.select(c, u, req.headers.get("x-workspace", "organization"))
 
 
 U = Depends(me)
 app.include_router(review_api.router(U))
 app.include_router(plaza.router(U))
 app.include_router(identity.router(U))
+app.include_router(accounts.router(U))
+app.include_router(spaces.router(U))
+idproxy.configure(app)
 
 
 @app.get("/api/health")
 def health():
     with tx() as c:
         run(c, "select 1")
-    return {"version": "4.3-dev"}
+    return {"version": "4.3"}
 
 
 failed = collections.defaultdict(list)
@@ -95,7 +103,15 @@ def login(req: Request, x: dict, res: Response):
         except Exception:
             failed[name].append(now())
             raise HTTPException(401, "账号或密码错误")
-        identity.issue(c, a["id"], res)
+        if accounts.enabled(c, a["id"]):
+            if not x.get("code"):
+                return {"factor": True}
+            try:
+                accounts.factor(c, a["id"], x["code"])
+            except HTTPException:
+                failed[name].append(now())
+                raise
+        identity.issue(c, a["id"], res, req.headers.get("user-agent", ""))
         return {"ok": True}
 
 
@@ -123,6 +139,7 @@ def invite(u=U):
     check(u["lvl"] < 2)
     t = secrets.token_urlsafe(24)
     with tx() as c:
+        check(u["lvl"] == 0 or spaces.role(c, u["id"], u["id"]) == 1)
         run(
             c,
             "insert into invites values(%s,%s,%s,%s)",
@@ -146,6 +163,10 @@ def register(x: dict):
             ),
             "邀请无效或过期",
         )
+        issuer = check(
+            one(c, "select id,lvl from members where id=%s and active=1", a["issuer"])
+        )
+        check(issuer["lvl"] == 0 or spaces.role(c, issuer["id"], issuer["id"]) == 1)
         require(
             re.fullmatch(r"[A-Za-z0-9._-]{3,48}", x["name"])
             and len(x["password"]) >= 12
@@ -174,7 +195,10 @@ def register(x: dict):
 @app.post("/api/settings")
 def settings(x: dict, u=U):
     with tx() as c:
+        spaces.bind(c, u)
         if x.get("password"):
+            accounts.throttle("password" + u["id"])
+            accounts.factor(c, u["id"], x.get("code"))
             a = one(c, "select pw from members where id=%s", u["id"])
             try:
                 ph.verify(a["pw"], x.get("old", ""))
@@ -201,7 +225,7 @@ def settings(x: dict, u=U):
                 for i in (x.get("team"), x.get("model")):
                     if i:
                         governance.owned_tree(c, u["id"], i)
-            defaults = prefs.setdefault("personal", {}) if u.get("personal") else prefs
+            defaults = spaces.defaults(c, u, prefs)
             defaults.update(
                 team=x.get("team", ""),
                 model=x.get("model", ""),
@@ -219,7 +243,19 @@ def settings(x: dict, u=U):
 @app.post("/api/member/{i}")
 def toggle(i: str, u=U):
     with tx() as c:
-        check(i != u["id"] and i in scope(c, u))
+        check(
+            i != u["id"] and u["lvl"] == 0 and i in scope(c, u),
+            "仅超级管理员可停用整个账号，请使用课题组移出功能",
+        )
+        check(
+            not one(
+                c,
+                "select 1 from group_members a where a.person=%s and a.role_id=1 and a.active and not exists(select 1 from group_members b join members m on m.id=b.person where b.gid=a.gid and b.active and m.active and b.role_id=1 and b.person<>a.person)",
+                i,
+            ),
+            "请先为课题组指定其他管理员",
+            409,
+        )
         run(c, "update members set active=1-active where id=%s", i)
         run(c, "delete from logins where owner=%s", i)
 
@@ -227,6 +263,7 @@ def toggle(i: str, u=U):
 @app.get("/api/desk")
 def desk(u=U):
     with tx() as c:
+        spaces.bind(c, u)
         ids = [u["id"]] if u.get("personal") else scope(c, u)
         members = rows(
             c,
@@ -275,9 +312,12 @@ def desk(u=U):
             shares = []
         else:
             extra = governance.catalog(c, u, items)
+            u["prefs"] = spaces.defaults(c, u, u["prefs"])
             u["prefs"].pop("personal", None)
+            u["prefs"].pop("group_defaults", None)
         return dict(
             me=u,
+            workspaces=spaces.choices(c, u),
             members=members,
             rooms=rooms,
             items=items,
@@ -295,6 +335,7 @@ def save(x: dict, u=U):
     o = u["id"]
     require(0 < len(name) <= 110, "请填写名称")
     with tx() as c:
+        spaces.bind(c, u)
         old = asset(c, o, i, kind) if i else None
         check(not old or not old["data"].get("grant"))
         d = clean(c, o, kind, x, old and old["data"])
@@ -358,7 +399,7 @@ def test(i: str, u=U):
     from runner import invoke, Fault
 
     try:
-        invoke(u["id"], i, [{"role": "user", "content": "Only reply OK"}])
+        invoke(u["id"], i, [{"role": "user", "content": "Only reply OK"}], workspace=u)
     except Fault as e:
         raise HTTPException(422, str(e))
     with tx() as c:
@@ -375,7 +416,13 @@ def upload(file: UploadFile, u=U):
     require(len(raw) <= 5000000)
     with tx() as c:
         try:
-            return [create(c, u["id"], "skill", k, v) for k, v in unpack(raw)]
+            items = list(unpack(raw))
+            if not spaces.original(c, u["id"]):
+                require(
+                    not any(v.get("script") for k, v in items),
+                    "公开注册账号暂不支持脚本执行",
+                )
+            return [create(c, u["id"], "skill", k, v) for k, v in items]
         except ValueError as exc:
             raise HTTPException(
                 422, "Skill 清单无效" if len(str(exc)) > 120 else str(exc)
@@ -434,7 +481,7 @@ def rename_domain(i: str, x: dict, u=U):
     name = str(x.get("name", "")).strip()
     require(0 < len(name) <= 100)
     with tx() as c:
-        check(u["lvl"] == 0 or u["lvl"] == 1 and i == u["id"])
+        spaces.manage(c, u, i)
         run(c, "update domains set name=%s where id=%s", name, i)
     return {"ok": True}
 
@@ -531,6 +578,7 @@ def start_room(
     r = uid()
     fs = []
     with tx() as c:
+        spaces.bind(c, u)
         prev = one(c, "select room from jobs where id=%s", cmd)
         if prev:
             return dict(id=room(c, u, prev["room"])["id"])
@@ -574,7 +622,9 @@ def start_room(
                 c,
                 "insert into room_domains values(%s,%s)",
                 r,
-                PERSONAL if u.get("personal") else governance.group(c, u["id"]),
+                PERSONAL
+                if u.get("personal")
+                else u.get("space", governance.group(c, u["id"])),
             )
             if connection:
                 run(c, "insert into room_model_selection values(%s,%s)", r, connection)

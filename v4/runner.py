@@ -140,12 +140,17 @@ def invoke(
     details=None,
     images=None,
     profile=None,
+    workspace=None,
 ):
     cid = uid()
     job = job or uid()
     if r:
         gate(r)
     with tx() as c:
+        if r:
+            governance.spaces.bind_room(c, owner, r)
+        elif workspace:
+            governance.spaces.bind(c, workspace)
         prev = one(c, "select * from calls where job=%s and step=%s", job, step)
         if prev:
             if prev["state"] == "ok":
@@ -376,6 +381,7 @@ class Round(Flow):
         if files is None:
             files = self.files
         with tx() as c:
+            governance.spaces.bind_room(c, self.owner, self.r)
             governance.authorize(c, self.owner, p)
         images = [x for x in files if x.get("image")] if with_doc else []
         doc = (

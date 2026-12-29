@@ -1,6 +1,7 @@
 """Opt-in Keycloak login for existing members. No email or name matching."""
 
-import os
+import os, accounts
+from db import uid
 import secrets
 from urllib.parse import urlsplit
 
@@ -31,10 +32,18 @@ SCHEMA = [
 ]
 
 
-def issue(c, person, res):
+def issue(c, person, res, agent=""):
     t = secrets.token_urlsafe(32)
     run(c, "insert into logins values(%s,%s,%s)", sha(t), person, now() + 86400000)
     res.set_cookie("fac4", t, secure=True, httponly=True, samesite="lax", max_age=86400)
+    run(
+        c,
+        "insert into login_devices values(%s,%s,%s,%s)",
+        sha(t),
+        uid(),
+        now(),
+        agent[:100],
+    )
     trace("login", owner=person)
 
 
@@ -58,17 +67,22 @@ def client(issuer, client_id):
     from authlib.integrations.starlette_client import OAuth
 
     endpoint = issuer + "/protocol/openid-connect"
+    back = (
+        "http://keycloak:8080/identity/realms/factuality/protocol/openid-connect"
+        if os.getenv("FAC_BUILTIN_IDENTITY") == "1"
+        else endpoint
+    )
     return OAuth().register(
         name="keycloak",
         client_id=client_id,
         client_secret=secret("oidc").decode(),
         authorize_url=endpoint + "/auth",
-        access_token_url=endpoint + "/token",
-        jwks_uri=endpoint + "/certs",
+        access_token_url=back + "/token",
+        jwks_uri=back + "/certs",
         issuer=issuer,
         id_token_signing_alg_values_supported=["RS256"],
         client_kwargs={
-            "scope": "openid",
+            "scope": "openid profile email",
             "code_challenge_method": "S256",
             "timeout": 10,
         },
@@ -135,12 +149,17 @@ def router(auth):
                         cfg[0].encode(),
                     )
                 )
-        return {"enabled": True, "bound": bound}
+        return {
+            "enabled": True,
+            "bound": bound,
+            "signup": os.getenv("FAC_SIGNUP") == "1",
+            "account": cfg[0] + "/account/",
+        }
 
-    async def start(res, link=""):
+    async def start(res, link="", register=False):
         issuer, callback, cid = check(configuration())
         result = await client(issuer, cid).create_authorization_url(
-            callback, prompt="login"
+            callback, prompt="create" if register else "login"
         )
         browser = secrets.token_urlsafe(32)
         payload = dict(
@@ -157,7 +176,7 @@ def router(auth):
                 sha(result["state"]),
                 sha(browser),
                 cipher.encrypt(dump(payload).encode()).decode(),
-                now() + 300000,
+                now() + 900000,
             )
         res.set_cookie(
             "__Host-fac-login",
@@ -165,7 +184,7 @@ def router(auth):
             secure=True,
             httponly=True,
             samesite="lax",
-            max_age=300,
+            max_age=900,
         )
         return {"url": result["url"]}
 
@@ -173,14 +192,17 @@ def router(auth):
     async def login(res: Response):
         return await start(res)
 
+    @r.post("/register")
+    async def register(res: Response):
+        check(os.getenv("FAC_SIGNUP") == "1")
+        return await start(res, register=True)
+
     @r.post("/link")
     async def link(x: dict, res: Response, u=auth):
+        accounts.throttle("link" + u["id"])
         with tx() as c:
-            a = one(c, "select pw from members where id=%s", u["id"])
-        try:
-            ph.verify(a["pw"], x.get("password", ""))
-        except Exception:
-            check(False, "请验证原密码")
+            accounts.password(c, u, x)
+            accounts.factor(c, u["id"], x.get("code"))
         return await start(res, u["id"])
 
     @r.get("/callback")
@@ -208,11 +230,51 @@ def router(auth):
             )
             with tx() as c:
                 cookie = req.cookies.get("fac4", "")
+                check(
+                    claims.get("email_verified") is True and claims.get("email"),
+                    "请先验证邮箱",
+                )
+                if (
+                    not data["link"]
+                    and os.getenv("FAC_SIGNUP") == "1"
+                    and not one(
+                        c,
+                        "select person from external_identities where issuer=%s and subject=%s",
+                        issuer.encode(),
+                        claims["sub"].encode(),
+                    )
+                ):
+                    person = uid()
+                    display = str(
+                        claims.get("name") or claims.get("given_name") or "新成员"
+                    )[:60]
+                    run(
+                        c,
+                        "insert into members(id,name,display,pw,lvl,prefs,ts) values(%s,%s,%s,'!',2,'{}',%s)",
+                        person,
+                        "member-" + person[:12],
+                        display,
+                        now(),
+                    )
+                    run(c, "insert into new_members values(%s)", person)
+                    run(
+                        c,
+                        "insert into external_identities values(%s,%s,%s,%s)",
+                        issuer.encode(),
+                        claims["sub"].encode(),
+                        person,
+                        now(),
+                    )
+                    trace("identity.registered", owner=person)
                 person = identify(c, issuer, claims["sub"], data["link"], cookie)
+                if not data["link"]:
+                    # auth_time is optional. End stale app sessions even when
+                    # the provider omits it after a password reset.
+                    run(c, "delete from logins where owner=%s", person)
                 run(c, "delete from logins where token=%s", sha(cookie))
-                issue(c, person, res)
-        except Exception:
-            trace("identity.rejected")
+                issue(c, person, res, req.headers.get("user-agent", ""))
+        except Exception as exc:
+            trace("identity.rejected", reason=type(exc).__name__)
             res = RedirectResponse("/#/identity-error", 303)
         res.delete_cookie(
             "__Host-fac-login", secure=True, httponly=True, samesite="lax"

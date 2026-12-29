@@ -1,0 +1,50 @@
+services:
+  identity-db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_USER: identity
+      MYSQL_DATABASE: identity
+      MYSQL_PASSWORD_FILE: /run/secrets/identity_db
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/identity_root
+    secrets: [identity_db, identity_root]
+    volumes: ["identity-data:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      retries: 40
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    restart: unless-stopped
+    depends_on:
+      identity-db: {condition: service_healthy}
+    entrypoint: ["/bin/bash","-ec"]
+    command:
+      - 'export KC_DB_PASSWORD="$$(cat /run/secrets/identity_db)"; exec /opt/keycloak/bin/kc.sh start --import-realm'
+    secrets: [identity_db]
+    environment:
+      KC_DB: mysql
+      KC_CACHE: local
+      KC_DB_URL: jdbc:mysql://identity-db:3306/identity?allowPublicKeyRetrieval=true&useSSL=false
+      KC_DB_USERNAME: identity
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_RELATIVE_PATH: /identity
+      KC_HOSTNAME: ${FAC_APP_ORIGIN:?HTTPS origin}/identity
+      KC_PROXY_HEADERS: xforwarded
+      KC_LOG_LEVEL: warn
+    volumes: ["./private/realm.json:/opt/keycloak/data/import/factuality-realm.json:ro"]
+    mem_limit: 1600m
+  api:
+    environment:
+      FAC_OIDC_ISSUER: ${FAC_APP_ORIGIN}/identity/realms/factuality
+      FAC_APP_ORIGIN: ${FAC_APP_ORIGIN}
+      FAC_OIDC_CLIENT: factuality-web
+      FAC_BUILTIN_IDENTITY: "1"
+      FAC_SIGNUP: ${FAC_SIGNUP:-0}
+    secrets: [oidc]
+secrets:
+  identity_db: {file: ./private/identity-db}
+  identity_root: {file: ./private/identity-root}
+  oidc: {file: ./private/oidc}
+volumes:
+  identity-data: {}

@@ -1,20 +1,27 @@
-# Factuality 4.3 (development)
+# Factuality 4.3
 
-Factuality is a self-hosted workspace for reviewing papers and other documents with a panel of AI specialists. Describe a goal, attach the source material and choose a team and a model. A host assigns work, compares independent findings and writes a report. You can ask questions during the review, inspect cited passages and request a revised edition without losing the first one.
+Factuality is a self-hosted workspace for reviewing research papers and supporting data with a panel of AI specialists. Give the panel a question and the source material. A host delegates work, compares independent findings and writes a report. Open the cited passages, ask a specialist to check a detail, or request a new edition while keeping the previous one.
 
-4.2 reference material · [User guide · PDF](docs/user-guide.zh-CN.pdf) · [Editable PowerPoint](docs/user-guide.zh-CN.pptx) · [Skill and expert development kit · ZIP](docs/Facutality-4.2-DevKit.zip) · [Installation and upgrades](v4/README.md)
+| For | Start here |
+| --- | --- |
+| Reviewers and group leads | [Chinese user guide · PDF](docs/user-guide.zh-CN.pdf) · [Editable PowerPoint](docs/user-guide.zh-CN.pptx) |
+| Skill and expert authors | [Development kit · ZIP](docs/Factuality-4.3-DevKit.zip) · [Input and output specification · Chinese](docs/skill-development.zh-CN.md) |
+| Operators | [Installation and upgrades](v4/README.md) · [Workspaces and identity](v4/README.md#43-workspaces-and-identity) |
 
-The 17-slide Chinese guide covers the architecture, message flow and day-to-day workflow. It uses a fictional observation study. The development kit includes a separate exercise with synthetic group counts. Both examples can be shared without access to a running installation.
+The 26-slide guide and kit use fictional examples. No access to a running installation is required to read the guide or run the kit's offline exercises. The project now uses the spelling **Factuality**. The repository name, existing service identifiers and storage volumes keep their historical spelling for compatibility.
 
-## What changed in the 4.3 preview
+## Choose a workspace
 
-The new spelling is **Factuality**. The repository name, service identifiers and existing data volumes keep their original names.
+**New to the installation?** When email signup is enabled, choose **邮箱注册**, verify the address and follow the prompts to enroll an authenticator and set a password. The new account starts in **个人空间** with no group memberships or shared model access. Use **邮箱登录或找回密码** for email sign-in and recovery. Existing local accounts can still use their username and password, enroll a TOTP authenticator under **设置 → 账户与安全**, save single-use recovery codes and review signed-in devices.
 
-- Start from recent sessions on the dashboard. Expand **趋势与明细** for activity and model statistics.
-- Use the sidebar to switch between your existing organization and **个人空间**. Your own resources are available in both. Personal reviews use only your own models and dependencies. Organization supervisors cannot inspect them. The preview supports one existing group per user.
-- Browse **资源广场** to use group shares or inspect an approved public team, expert or Skill. Installation creates independent copies with local IDs. Configure a model before starting a review.
-- Public release is a separate, explicit action under the resource's **…** menu. An independent reviewer must approve the exact preview. The pilot supports text and model checklists. It excludes attachments, scripts and model connections.
-- Local accounts still require invitations. An optional Keycloak integration supports binding existing accounts. See [preview operations and boundaries](v4/README.md#43-preview).
+**Joining a group?** A group administrator generates a single-use code under **组织与成员**. Enter it within 24 hours and choose **加入课题组**. A group code adds a membership to an existing account. A registration invitation creates a local account. The two codes serve different purposes.
+
+| Workspace | Who can read your sessions | Available resources |
+| --- | --- | --- |
+| Personal | You alone, including when a supervisor has organization-wide access | Your own models and resources, including installed public copies |
+| Research group | You, that group's administrators and organization super administrators | Your library and the grants available in the selected group |
+
+Use the sidebar selector to switch groups. The same person can administer one group and be a member in another. Each workspace keeps its own defaults. Existing sessions stay in the workspace where they were created. Group administrators can invite, promote, demote and remove members. Each group must retain an active administrator.
 
 ## Start a review
 
@@ -31,21 +38,25 @@ The new spelling is **Factuality**. The repository name, service identifiers and
 | Add a question while the panel works | Send a message during the review | The question waits for a scheduling point. Work already in progress continues. |
 | Explain a conclusion | 仅追问 | The response draws on the report and conversation. The report stays unchanged. |
 | Check a detail or new attachment | 单次核查 | The selected participant checks the material and replies without replacing the report. Adding a Skill or a file switches an explanation to this mode. |
-| Publish a revision | 补查并修订 | The participant rechecks the evidence and the host produces a new report version. Earlier versions remain available. |
+| Create a revision | 补查并修订 | The participant rechecks the evidence and the host produces a new report version. Earlier versions remain available. |
 
 Messages go to the host by default. Type `@` to choose an available expert or `/` to choose a visible Skill or built-in method. Use the model menu to switch connections for a request or select **设为本会话默认** to keep the choice for that session. A change applies to subsequent work. It does not reroute an in-flight request.
 
-## Sharing and access
+## Reuse a team or share your own
 
-Teams, experts and Skills can be reused with different models. A small example illustrates the two separate grants. A methods group can publish its review team to another domain. Members of the receiving domain can run that team with a personal connection or a model shared by their own supervisor.
+A team defines **who reviews what**. A model connection determines **which provider receives the request and who pays**. Sharing a team, publishing a Skill or sending a session link grants no access to the owner's credentials.
 
-| Resource | What recipients get |
-| --- | --- |
-| Skill, expert or team | A published version with its dependencies. A team includes the host, specialists and their Skills. It excludes model connections, uploaded documents and conversations. Publish again to distribute edits. |
-| Model connection | Permission to make calls through the owner's connection. Recipients cannot see the credential or grant it to others. The owner pays for use. New 4.2 grants have no application-level usage cap and remain available until revoked or access changes. |
-| Session | The owner can participate and revise. Domain administrators can inspect sessions assigned to their domain. Super administrators can inspect organizational sessions. Personal sessions are visible only to their owners. Supervisory access is read-only. Sharing a team grants no access to a session. |
+| Goal | What to do | Effect |
+| --- | --- | --- |
+| Use a group resource | Open **资源广场 → 本组** or filter the resource library by source. Choose **使用团队**. | You use the shared version and its dependencies. Select an authorized model separately. |
+| Share a resource | In the group workspace, open the resource's **… → 分享** menu and select an available audience. | Recipients get a versioned dependency set. Share again to distribute later edits. Use **撤销分享** to end the grant. |
+| Share a model | As an administrator, open **模型连接 → … → 分享** and choose a group or member. | The connection owner pays. Recipients cannot read the key or forward the grant. There is no application-level spending cap on new grants. |
+| Add a public release | Open **资源广场 → 公开 → 查看内容**. Guests can download JSON. Signed-in users can choose **添加到我的库**. | Installation creates local copies of the selected version and its dependencies. It does not start a review. |
+| Publish publicly | Open **… → 公开发布**, examine the full preview, confirm rights to release all content under CC0 and submit. | An independent reviewer must approve the submitted version. Publication excludes models, session data, scripts and additional files. |
 
-All roles can configure their own resources. Peers cannot browse each other's private sessions. A link to a session, report version or PDF page preserves navigation state and still requires access. The PDF reader can reuse up to three documents in memory during a browser session. Signing out clears this cache.
+A super administrator appoints eligible reviewers under **组织与成员 → 公开资源审核员**. The initial reviewer list is empty. Reviewers use **资源广场 → 发布管理** to inspect submissions and handle reports. Authors cannot approve their own submissions. Withdrawal stops new downloads and installations. A safety ban also blocks subsequent execution of the affected version inside Factuality. Neither can recall offline copies.
+
+Access to another person's group session is read-only. A link to a report version or PDF page preserves navigation state and still requires permission. The PDF reader can reuse up to three documents in memory during a browser session. Signing out clears the cache.
 
 ## Read progress and results
 
@@ -59,13 +70,15 @@ Script checks can report progress as they run. Model checks are validated when t
 
 ![The browser subscribes to session updates. FastAPI, a job poller and CrewAI Flow coordinate the review. MySQL and file storage persist the session. A separate broker launches disposable script containers.](docs/diagrams/system-architecture.svg)
 
-[Chinese architecture diagram](docs/diagrams/system-architecture.png) · User guide, slide 2
+[Chinese architecture diagram](docs/diagrams/system-architecture.png)
 
 | Component | Responsibility |
 | --- | --- |
 | [Vue workspace](v4/ui/App.vue), [composer](v4/ui/Composer.vue) and [PDF.js reader](v4/ui/Reader.vue) | Session routes, attachments, expert and Skill selection, source annotations and version navigation. |
 | [CopilotKit and AG-UI](v4/ui/Feed.vue) | A self-managed HTTP agent receives state notifications over server-sent events. The client reads committed session data after updates. |
 | [FastAPI](v4/api.py), [access rules](v4/governance.py) and [MySQL](v4/db.py) | Authentication, domains, resource versions, grants, queued commands, evidence, receipts and reports. Uploaded originals and text layers live in separate file storage. |
+| [Workspace membership](v4/spaces.py) and [resource releases](v4/plaza.py) | Group-specific roles, joining codes, release previews, independent approval, installations and safety bans. |
+| [Accounts](v4/accounts.py) and [optional Keycloak integration](v4/identity.py) | Local TOTP and recovery codes, sessions, verified email signup and explicit identity linking. The bundled identity service has its own database. |
 | [CrewAI Flow](v4/runner.py) | An in-process poller claims jobs. The flow coordinates planning, independent work, targeted cross-checks and synthesis. It supports OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. |
 | [Skill broker](v4/sandbox.py) | A host service launches a disposable, network-disabled Docker container for the fixed Python entry point. The API container has no Docker socket. |
 
@@ -73,7 +86,7 @@ Script checks can report progress as they run. Model checks are validated when t
 
 ![The host assigns independent work, collects evidence and can request a cross-check before producing a versioned report.](docs/diagrams/multi-agent-flow.svg)
 
-[Chinese scheduling diagram](docs/diagrams/operation-flow.png) · User guide, slide 5
+[Chinese scheduling diagram](docs/diagrams/operation-flow.png)
 
 A team contains one host and one to eight independent specialists. The team can allow one to three rounds and one to five concurrent specialists. The host can finish early. A full independent-review progress bar can precede the final report.
 
@@ -81,24 +94,23 @@ Refreshing the browser does not submit another job. If a provider response is lo
 
 ## Develop a Skill or an expert
 
-Download the [4.2 development kit](docs/Facutality-4.2-DevKit.zip) and unpack the outer archive. Import only **demo-skills.zip** in the Skill library. Use the role descriptions under `experts/` to create the three experts in the UI. The team recipe is a reference for manual setup. Upload just `fixtures/study.txt` and `fixtures/groups.csv` as review material.
+Unpack the [4.3 development kit](docs/Factuality-4.3-DevKit.zip) and start with its README. To adapt an existing Skill, use `prompts/convert-skill.zh-CN.md` with the supplied contract. Keep private examples, provider settings and credentials out of prompts and packages.
 
-The kit contains guidance for a host, a model-based specialist and a Python-based specialist, plus JSON Schemas, example responses, a static package checker and an offline test suite. The offline tests run the sample script and replay simulated model responses. They require no provider credentials.
+1. The offline self-test runs the included Python example. Review the example before you run it. Use the unpacked directory with Python 3.10 or later on macOS, Linux or WSL.
+2. Import **demo-skills.zip** under **专家与团队 → Skill 库 → 导入 ZIP**. The outer ZIP contains the documentation, tools and separate import packages.
+3. Use the supplied role descriptions to create the host and specialist. Bind their Skills and assemble the team in **团队库**. Choose an authorized model and attach `fixtures/study.txt` to try the scope check.
+4. The separate **demo-script.zip** requires an eligible existing account and a configured sandbox broker. Self-registered accounts cannot import or execute script Skills. Importing a ZIP containing a script on those accounts rejects the entire ZIP.
 
 ```sh
-# Run from the unpacked kit on macOS, Linux or WSL with Python 3.11 or 3.12
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python tools/pack.py demo-skills.zip
-python tools/selftest.py
+python3 tools/pack.py demo-skills.zip --text-only
+python3 tools/selftest.py
 ```
 
 Each expert can bind one to eight Skills. Versions 4.2 and 4.3 use manifest version `"1.0"`. A text Skill needs only `SKILL.md`. For structured checks use `factuality.json` in 4.3 or `facutality.json` in 4.2. The 4.3 reader accepts both and rejects conflicting declarations. A script Skill also needs `scripts/run.py`. Review code before executing a package. See the [integration contract](v4/README.md#integration-contract) and [result validator](v4/contracts.py).
 
 ## Install and verify
 
-Follow the [deployment guide](v4/README.md) for Docker Compose, MySQL and the script broker. Keep the API and broker on the same release. Use a single API process and job poller. Back up the database, file store and private configuration together before upgrading.
+Follow the [deployment guide](v4/README.md) for Docker Compose, MySQL and the script broker. Keep the API and broker on the same release. Use a single API process and job poller. Back up the application database, identity database if enabled, file store and private configuration together before upgrading. Restoring an older application against newer workspace data can expose personal sessions. Restore a matching snapshot.
 
 ```sh
 cd v4
@@ -108,7 +120,7 @@ npm ci --legacy-peer-deps
 npm run build
 ```
 
-The frontend build needs the bundled `web/vendor/pdfjs` directory. Run the Python tests in the application environment. For database-backed permissions checks, run `docker compose exec -T api python test_access.py` in an **isolated deployment**. Initialization can apply migrations before the access tests roll back their fixtures.
+The frontend build needs the bundled `web/vendor/pdfjs` directory. Run the Python tests in the application environment. For database-backed permissions checks, run both `python test_access.py` and `python test_43.py` inside the API container of an **isolated deployment**. Initialization can apply migrations before the access tests roll back their fixtures.
 
 ### Material and privacy limits
 
@@ -118,4 +130,4 @@ The selected provider can receive extracted text, attached images, Skill instruc
 
 ### Earlier materials
 
-The [4.1 product overview](docs/product-overview.zh-CN.pdf) and [Skill author workshop](docs/skill-development.zh-CN.pdf) cover the earlier workflow. Use the 4.2 guide and development kit above for current sharing and configuration instructions.
+The [4.1 product overview](docs/product-overview.zh-CN.pdf) and [Skill author workshop](docs/skill-development.zh-CN.pdf) cover the earlier workflow. Use the 4.3 guide and development kit above for current sharing and configuration instructions.
