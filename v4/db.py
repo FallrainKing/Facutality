@@ -92,6 +92,52 @@ def scope(c, u):
     )
 
 
+# A reserved value outside the hexadecimal ID alphabet. NULL remains legacy
+# organization scope. No existing room or account needs to be rewritten.
+PERSONAL = "personal"
+
+
+def is_personal(c, r):
+    return bool(
+        one(
+            c,
+            "select room from room_domains where room=%s and domain_id=%s",
+            r,
+            PERSONAL,
+        )
+    )
+
+
+def visible_rooms(c, u, person="", domain="", ids_only=False):
+    fields = (
+        "r.id"
+        if ids_only
+        else "r.id,r.owner,r.title,r.status,r.version,r.updated,r.files"
+    )
+    sql = (
+        "select " + fields + " from rooms r join room_domains d on d.room=r.id "
+        "where not r.removed and "
+    )
+    if u.get("personal"):
+        check(not domain and (not person or person == u["id"]))
+        sql += "d.domain_id=%s and r.owner=%s"
+        args = [PERSONAL, u["id"]]
+    else:
+        sql += "not (d.domain_id <=> %s)"
+        args = [PERSONAL]
+        if u["lvl"] == 1:
+            sql += " and d.domain_id=%s"
+            args.append(u["id"])
+        elif u["lvl"] == 2:
+            sql += " and r.owner=%s"
+            args.append(u["id"])
+        for col, val in [("r.owner", person), ("d.domain_id", domain)]:
+            if val:
+                sql += " and " + col + "=%s"
+                args.append(val)
+    return rows(c, sql + " order by r.updated desc", *args)
+
+
 def room(c, u, r, edit=False):
     a = check(
         one(
@@ -102,6 +148,14 @@ def room(c, u, r, edit=False):
         )
     )
     if a["owner"] != u["id"]:
+        check(
+            one(
+                c,
+                "select room from room_domains where room=%s and not (domain_id <=> %s)",
+                r,
+                PERSONAL,
+            )
+        )
         check(
             not edit
             and (

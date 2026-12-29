@@ -1,0 +1,10 @@
+# Optional overlay for an existing Keycloak realm. Keep identity data out of the app database.
+services:
+  api:
+    environment:
+      FAC_OIDC_ISSUER: ${FAC_OIDC_ISSUER:?provide a Keycloak realm issuer}
+      FAC_OIDC_CLIENT: ${FAC_OIDC_CLIENT:?provide a confidential client ID}
+      FAC_APP_ORIGIN: ${FAC_APP_ORIGIN:?provide the application HTTPS origin}
+    secrets: [oidc]
+secrets:
+  oidc: {file: ./private/oidc}

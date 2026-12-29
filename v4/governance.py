@@ -1,4 +1,4 @@
-"""4.2 policy. An asset ID is private. A published version is a separate handle."""
+"""Workspace policy. An asset ID is private. A published version is a separate handle."""
 
 from db import *
 import contracts
@@ -77,8 +77,10 @@ def index_asset(c, i):
 
 
 def migrate():
+    import plaza, identity
+
     with tx() as c:
-        for q in SCHEMA:
+        for q in SCHEMA + plaza.SCHEMA + identity.SCHEMA:
             run(c, "create table if not exists " + q)
     with tx() as c:
         if one(c, "select * from upgrade_log where version='4.2'"):
@@ -398,6 +400,58 @@ def profile(c, o, k):
     )
 
 
+def personal_catalog(items):
+    available = set()
+    for kind in ("model", "skill", "expert", "team"):
+        for a in items:
+            if a["kind"] != kind:
+                continue
+            d = a["data"]
+            if kind == "expert":
+                d.pop("model", None)
+            refs = (
+                d.get("skills", [])
+                if kind == "expert"
+                else ([d["host"]] + d["experts"] if kind == "team" else [])
+            )
+            if not d.get("grant") and all(i in available for i in refs):
+                available.add(a["id"])
+    return [a for a in items if a["id"] in available]
+
+
+def owned_tree(c, o, i, seen=None):
+    seen = set() if seen is None else seen
+    if i in seen:
+        return
+    seen.add(i)
+    a = asset(c, o, i)
+    d = a["data"]
+    check(not d.get("grant"), "个人空间仅可使用自己的连接")
+    for j in (
+        d.get("skills", [])
+        + d.get("experts", [])
+        + ([d["host"]] if d.get("host") else [])
+    ):
+        owned_tree(c, o, j, seen)
+
+
+def private_profile(c, o, p):
+    for i in [p.get("team_id"), p.get("source_id", p["id"]), p["model"]] + [
+        s["id"] for s in p["skills"]
+    ]:
+        if i:
+            check(
+                one(
+                    c,
+                    "select id from assets where owner=%s and id=%s and not removed",
+                    o,
+                    i,
+                ),
+                "个人空间不能使用组内共享资源",
+            )
+    check(not asset(c, o, p["model"], "model")["data"].get("grant"), "请选择个人模型")
+
+
 def authorize(c, o, p):
     check(one(c, "select id from members where id=%s and active=1", o), "账号已停用")
     for i in [p.get("source_id", p["id"]), p.get("team_id")] + [
@@ -580,6 +634,8 @@ def prepare(c, a, x, files, kind):
     if x.get("keep"):
         run(c, "replace into room_model_selection values(%s,%s)", r, ref)
     bind(c, o, p, ref, x.get("skills", []))
+    if is_personal(c, r):
+        private_profile(c, o, p)
     allfiles = json.loads(a["files"]) + files
     require(len(allfiles) <= 64, "当前会话最多 64 份材料")
     if files:
@@ -636,16 +692,7 @@ def analytics(c, u, days, person, domain):
         ids = [person]
     if domain:
         check(u["lvl"] == 0 or group(c, u["id"]) == domain)
-    ids = [
-        r["id"]
-        for r in rows(
-            c,
-            "select r.id from rooms r left join room_domains d on r.id=d.room where not r.removed and r.owner in %s and (%s='' or d.domain_id=%s)",
-            ids,
-            domain,
-            domain,
-        )
-    ]
+    ids = [r["id"] for r in visible_rooms(c, u, person, domain, True)]
     if not ids:
         return {}
     actors = {}

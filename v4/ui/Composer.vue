@@ -23,6 +23,7 @@ import {
   Square,
 } from "lucide-vue-next";
 const props = defineProps([
+  "workspace",
   "room",
   "items",
   "busy",
@@ -72,7 +73,10 @@ const options = computed(() => {
   let list = [];
   if (pop.value === "skill")
     list = [
-      ...get("skill").map((x) => ({ ...x, info: x.source || "个人" })),
+      ...get("skill").map((x) => ({
+        ...x,
+        info: { 本域: "本组", 跨域: "跨组" }[x.source] || x.source || "个人",
+      })),
       ...methods.map((name) => ({ id: name, name, info: "内置方法" })),
     ];
   if (pop.value === "model")
@@ -345,6 +349,7 @@ function send() {
       <textarea
         rows="2"
         ref="box"
+        :aria-label="room ? '会话消息' : '审查目标'"
         v-model="text"
         @keydown="keys"
         @input="typed"
@@ -411,9 +416,20 @@ function send() {
         </button>
       </div>
     </div>
+    <small v-if="!room && workspace" class="owner"
+      >{{ workspace
+      }}{{
+        current ? (current.data.grant ? " · 共享方付费" : " · 自有连接") : ""
+      }}</small
+    >
   </div>
 </template>
 <style scoped>
+.owner {
+  display: block;
+  margin-top: 10px;
+  text-align: right;
+}
 .compose42 {
   margin: 10px 24px 18px;
   position: relative;
@@ -422,17 +438,17 @@ function send() {
   margin: 18px 0;
 }
 .edit42 {
-  border: 1px solid #bdcce0;
-  border-radius: 18px;
+  border: 1px solid #c8ced6;
+  border-radius: 13px;
   background: white;
   padding: 10px 12px;
-  box-shadow: 0 4px 15px #183a6a0d;
+
   position: relative;
 }
 .edit42:focus-within,
 .dragging .edit42 {
   border-color: #6194e6;
-  box-shadow: 0 0 0 3px #2374de10;
+  outline: 1px solid var(--ac);
 }
 .compose42 textarea {
   resize: vertical;
@@ -447,7 +463,7 @@ function send() {
 .compose42 button {
   padding: 6px;
   border: none;
-  color: #475c7b;
+  color: var(--sub);
   max-width: 100%;
 }
 .tools42 {
@@ -463,11 +479,11 @@ function send() {
   border-radius: 23px;
   height: 38px;
   min-width: 38px;
-  background: #203756;
+  background: var(--ink);
   color: white;
 }
 .opening .send42 {
-  background: #145cdf;
+  background: var(--ink);
   padding: 0 17px;
 }
 .compose42 input[hidden] {
@@ -498,7 +514,7 @@ function send() {
 .compose42 .drop42 {
   width: 100%;
   border: 1px dashed #b4cbea;
-  background: #f6faff;
+  background: #f8f9fa;
   padding: 22px;
   flex-wrap: wrap;
   white-space: normal;
@@ -516,7 +532,7 @@ function send() {
   width: min(420px, 100%);
   max-height: min(320px, 40vh);
   overflow: auto;
-  box-shadow: 0 8px 32px #102e5521;
+  box-shadow: 0 6px 20px #0002;
   padding: 9px;
   background: white;
   border: 1px solid #dfe7f3;

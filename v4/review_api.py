@@ -195,7 +195,7 @@ def bundle(c, a, v, agent):
         out.getvalue(),
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="Facutality-{name}.zip"'
+            "Content-Disposition": f'attachment; filename="Factuality-{name}.zip"'
         },
     )
 

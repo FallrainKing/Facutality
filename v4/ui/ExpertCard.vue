@@ -295,11 +295,9 @@ async function locate(x, index) {
 </template>
 <style scoped>
 .expert-card {
-  border: 1px solid #d4e3f7;
-  border-radius: 14px;
+  border-bottom: 1px solid var(--line);
   margin: 9px 0;
-  background: linear-gradient(#f5f9ff, white 100px);
-  padding: 14px 18px 8px;
+  padding: 0 0 12px;
   overflow-wrap: anywhere;
 }
 header,
@@ -313,6 +311,12 @@ a {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+header {
+  padding: 0;
+  border: none;
+  height: auto;
+  min-height: 32px;
 }
 header span,
 h3 span {
@@ -402,7 +406,7 @@ svg {
 }
 .inspection {
   background: white;
-  box-shadow: -10px 0 40px #21356818;
+  box-shadow: -8px 0 24px #0001;
   width: min(600px, 100%);
   display: flex;
   flex-direction: column;

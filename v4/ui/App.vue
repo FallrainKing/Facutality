@@ -14,7 +14,7 @@ import {
   MessagesSquare,
   Cpu,
   Users,
-  Share2,
+  Library,
   ChartNoAxesCombined,
   Network,
   Settings,
@@ -32,6 +32,8 @@ import {
   Pencil,
   Download,
 } from "lucide-vue-next";
+import Actions from "./Actions.vue";
+import Plaza from "./Plaza.vue";
 import Composer from "./Composer.vue";
 import Dashboard from "./Dashboard.vue";
 import { clearPapers } from "./pdfCache.js";
@@ -78,11 +80,31 @@ const desk = ref(),
   pg = ref(1),
   logs = ref([]),
   authReady = ref(false);
+const identity = ref({}),
+  verifyPassword = ref("");
+async function externalLogin(link = false) {
+  const result = await api(
+    "identity/" + (link ? "link" : "login"),
+    link ? { password: verifyPassword.value } : {},
+  );
+  verifyPassword.value = "";
+  location.assign(result.url);
+}
+function identityStatus() {
+  api("identity")
+    .then((x) => (identity.value = x))
+    .catch(() => (identity.value = {}));
+}
+const personal = ref(sessionStorage.getItem("workspace") === "personal");
+const publishing = ref(),
+  plaza = ref(),
+  guest = ref(location.hash === "#/plaza");
 const nav = [
   ["home", "工作看板", PanelsTopLeft],
   ["sessions", "我的会话", MessagesSquare],
   ["team", "专家与团队", Users],
   ["model", "模型连接", Cpu],
+  ["plaza", "资源广场", Library],
   ["org", "组织与成员", Network],
 ];
 const names = {
@@ -201,17 +223,6 @@ const label = computed(() =>
         ? "专家与团队"
         : nav.find((n) => n[0] === page.value)?.[1],
 );
-const totals = computed(() =>
-  desk.value.stats
-    .filter((x) => !who.value || who.value === x.owner)
-    .reduce(
-      (a, b) =>
-        a.map(
-          (v, i) => v + Number(b[["n", "ok", "tokens", "missing"][i]] || 0),
-        ),
-      [0, 0, 0, 0],
-    ),
-);
 const get = (k) => (desk.value?.items || []).filter((a) => a.kind === k),
   item = (id) => desk.value?.items.find((x) => x.id === id),
   display = (i) => members.value.find((x) => x.id === i)?.display || "—";
@@ -226,10 +237,12 @@ async function api(path, data, method) {
   let t = Date.now(),
     res = await fetch("/api/" + path, {
       method: method || (data ? "POST" : "GET"),
-      headers:
-        data && !(data instanceof FormData)
+      headers: {
+        "X-Workspace": personal.value ? "personal" : "organization",
+        ...(data && !(data instanceof FormData)
           ? { "Content-Type": "application/json" }
-          : {},
+          : {}),
+      },
       body:
         data instanceof FormData
           ? data
@@ -239,7 +252,7 @@ async function api(path, data, method) {
     });
   let x = await res.json().catch(() => ({}));
   console.info(
-    "Facutality",
+    "Factuality",
     method || (data ? "POST" : "GET"),
     path.replace(/[a-f0-9]{24}/g, "…"),
     res.status,
@@ -248,6 +261,7 @@ async function api(path, data, method) {
   if (!res.ok) {
     if (res.status === 403) clearPapers();
     if (res.status === 401) {
+      guest.value = false;
       clearPapers();
       desk.value = null;
       room.value = null;
@@ -274,7 +288,7 @@ async function refresh() {
   desk.value = await api("desk");
   const m = me.value;
   if (!initialized) {
-    who.value = m.id;
+    who.value = m.lvl < 2 ? "" : m.id;
     initialized = true;
   }
   if (!item(team.value))
@@ -292,6 +306,7 @@ const paths = {
   skill: "library/skills",
   model: "models",
   org: "organization",
+  plaza: "plaza",
   settings: "settings",
   account: "settings/account",
   share: "settings/legacy",
@@ -361,6 +376,11 @@ watch([tab, version, paper], () => route());
 watch(pg, () => {
   if (tab.value === "reader") route(true);
 });
+if (location.hash === "#/identity-error") {
+  show("组织登录未完成，请用原账号登录后检查身份绑定");
+  history.replaceState(null, "", "/");
+}
+identityStatus();
 api("session")
   .then(async (s) => {
     if (s) {
@@ -378,15 +398,58 @@ async function sign() {
   }
   await api("login", login.value);
   login.value.password = "";
+  identityStatus();
   await refresh();
   await restore();
+  const pending = sessionStorage.getItem("pending-release");
+  await nextTick();
+  if (pending && plaza.value) {
+    sessionStorage.removeItem("pending-release");
+    plaza.value.resume(pending);
+  }
 }
 async function logout() {
   clearPapers();
   await api("logout", {});
+  sessionStorage.removeItem("workspace");
   location.replace("/");
 }
+function openPlaza() {
+  history.replaceState(null, "", "#/plaza");
+}
+function changeSpace(value, path = "#/dashboard") {
+  clearPapers();
+  sessionStorage.setItem("workspace", value);
+  history.replaceState(null, "", path);
+  location.reload();
+}
+const assets = computed(() =>
+  get(page.value).filter(
+    (a) =>
+      a.name.toLowerCase().includes(search.value.trim().toLowerCase()) &&
+      (!sourceFilter.value || source(a) === sourceFilter.value),
+  ),
+);
+function useGroup(x) {
+  if (x.kind === "team") {
+    team.value = x.id;
+    go("new");
+  } else {
+    go(x.kind);
+    search.value = x.name;
+    sourceFilter.value = "本组";
+  }
+}
+async function installed(k, id) {
+  await refresh();
+  go(k);
+  search.value = item(id)?.name || "";
+  show("已添加到我的库");
+}
 function go(p) {
+  if (personal.value && ["org", "share"].includes(p)) p = "home";
+  publishing.value = null;
+  verifyPassword.value = "";
   page.value = p;
   sourceFilter.value = "";
   navOpen.value = false;
@@ -403,7 +466,6 @@ function go(p) {
       cache: me.value.prefs.cache || "session",
     };
   if (p === "new") {
-    who.value = me.value.id;
     goal.value = "";
     target.value = "";
   }
@@ -415,6 +477,10 @@ async function open(id, t = "room") {
   route();
 }
 function setRoom(a, t = "room") {
+  if (typeof a.personal === "boolean" && a.personal !== personal.value) {
+    changeSpace(a.personal ? "personal" : "organization", location.hash);
+    return;
+  }
   go("meeting");
   room.value = a;
   tab.value = t;
@@ -645,8 +711,9 @@ function describe(x) {
     : x.kind === "skill"
       ? (d.prompt || "").slice(0, 130)
       : x.kind === "team"
-        ? "主持人 " +
-          item(d.host)?.name +
+        ? (item(d.host)?.name === "主持人"
+            ? "主持人"
+            : (item(d.host)?.name || "未指定") + " 主持") +
           "　·　" +
           d.experts.length +
           " 位专家　·　最多 " +
@@ -675,11 +742,14 @@ function rename(id) {
   let s = prompt("会话名称");
   if (s) act(() => command("rename", s, id));
 }
-const source = (x) => (x.data.grant ? "上级共享" : x.source || "个人");
+const source = (x) =>
+  x.data.grant
+    ? "上级共享"
+    : { 本域: "本组", 跨域: "跨组" }[x.source] || x.source || "个人";
 const domainName = (m) =>
   desk.value.domains.find((d) => d.id === m.domain)?.name || "";
 async function renameDomain(m) {
-  const name = prompt("域名称", domainName(m))?.trim();
+  const name = prompt("课题组名称", domainName(m))?.trim();
   if (name) {
     await api("domain/" + m.domain, { name });
     await refresh();
@@ -704,43 +774,101 @@ async function useDefault(x) {
 </script>
 <template>
   <div v-if="toast" id="toast" role="status">{{ toast }}</div>
-  <div v-if="!desk" class="loginbg">
+  <main v-if="!desk && guest && authReady" class="guest">
+    <header>
+      <strong>Factuality</strong>资源广场
+      <div class="push" />
+      <button @click="guest = false">登录</button>
+    </header>
+    <div class="page">
+      <Plaza
+        :api="api"
+        guest
+        @login="
+          (id) => {
+            sessionStorage.setItem('pending-release', id);
+            guest = false;
+          }
+        "
+        @notify="show"
+      />
+    </div>
+  </main>
+  <div v-else-if="!desk" class="loginbg">
     <form v-if="authReady" class="login box" @submit.prevent="act(sign)">
       <div class="brand">
-        <i><Feather /></i>Facutality <small>4.2</small>
+        <i><Feather /></i>Factuality
       </div>
-      <h1>{{ register ? "邀请注册" : "登录工作空间" }}</h1>
+      <h1>{{ register ? "邀请注册" : "登录" }}</h1>
       <template v-if="register"
         ><label>邀请码</label><input v-model="login.token" required /><label
           >真实姓名</label
         ><input v-model="login.display" required
       /></template>
       <label>账号</label
-      ><input v-model="login.name" required autocomplete="username" /><label
-        >密码</label
+      ><input
+        aria-label="账号"
+        v-model="login.name"
+        required
+        autocomplete="username"
+      /><label>密码</label
       ><input
         type="password"
+        aria-label="密码"
         v-model="login.password"
         required
-        autocomplete="current-password"
+        :autocomplete="register ? 'new-password' : 'current-password'"
       />
       <button class="primary" :disabled="busy">
         {{ register ? "加入组织" : "登录" }}
       </button>
 
+      <button
+        v-if="identity.enabled && !register"
+        type="button"
+        class="org-login"
+        :disabled="busy"
+        @click="act(() => externalLogin())"
+      >
+        使用组织账号登录
+      </button>
       <button type="button" class="text" @click="register = !register">
         {{ register ? "已有账号，登录" : "使用邀请注册" }}
+      </button>
+      <button
+        type="button"
+        class="text"
+        @click="
+          guest = true;
+          register = false;
+          openPlaza();
+        "
+      >
+        浏览公开资源
       </button>
     </form>
   </div>
   <template v-else>
     <aside :class="{ open: navOpen }">
       <div class="brand">
-        <i><Feather /></i>Facutality <small>4.2</small>
+        <i><Feather /></i>Factuality
       </div>
+      <select
+        class="workspace"
+        aria-label="切换工作空间"
+        :value="personal ? 'personal' : 'organization'"
+        @change="changeSpace($event.target.value)"
+      >
+        <option value="organization">
+          {{
+            desk.domains.find((x) => x.id === desk.domain)?.name || "组织空间"
+          }}
+        </option>
+        <option value="personal">个人空间</option>
+      </select>
       <button class="primary" @click="go('new')"><Plus /> 新建会话</button>
       <button
-        v-for="[id, n, icon] of nav"
+        v-for="[id, n, icon] of nav.filter((n) => !personal || n[0] !== 'org')"
         :key="id"
         class="nav"
         :class="{ sel: page === id || (id === 'team' && page in groups) }"
@@ -775,7 +903,12 @@ async function useDefault(x) {
     </aside>
     <main @click="navOpen = false">
       <header>
-        <button class="phone" @click.stop="navOpen = true"><Menu /></button
+        <button
+          class="phone"
+          aria-label="打开导航"
+          @click.stop="navOpen = true"
+        >
+          <Menu /></button
         ><strong class="truncate">{{ room?.title || label }}</strong>
         <span
           v-if="room"
@@ -793,6 +926,7 @@ async function useDefault(x) {
         <select
           v-else-if="members.length > 1 && ['home', 'sessions'].includes(page)"
           class="compact"
+          aria-label="筛选发起人"
           v-model="who"
         >
           <option value="">全部可见</option>
@@ -939,29 +1073,39 @@ async function useDefault(x) {
             />
           </div>
           <div class="rail">
-            <h2>会议进度</h2>
-            <div class="section">
-              {{
-                room.version
-                  ? "报告 V" + room.version
-                  : reviews.size === room.actors.length - 1
-                    ? "交叉核查与汇总"
-                    : room.events.some((e) => e.kind === "dispatch")
-                      ? "第一轮　独立审查"
-                      : "主持人规划"
-              }}
-            </div>
-            <div class="progress">
-              <i
-                :style="{
-                  width: (reviews.size / (room.actors.length - 1)) * 100 + '%',
-                }"
-              />
-            </div>
-            <small
-              >已交付 {{ reviews.size }} /
-              {{ room.actors.length - 1 }} 份专家意见</small
+            <button
+              v-if="room.status === 'complete' && room.version"
+              class="text"
+              @click="tab = 'report'"
             >
+              <FileText />综合报告 V{{ room.version }}
+            </button>
+            <template v-else>
+              <h2>会议进度</h2>
+              <div class="section">
+                {{
+                  room.version
+                    ? "报告 V" + room.version
+                    : reviews.size === room.actors.length - 1
+                      ? "交叉核查与汇总"
+                      : room.events.some((e) => e.kind === "dispatch")
+                        ? "第一轮　独立审查"
+                        : "主持人规划"
+                }}
+              </div>
+              <div class="progress">
+                <i
+                  :style="{
+                    width:
+                      (reviews.size / (room.actors.length - 1)) * 100 + '%',
+                  }"
+                />
+              </div>
+              <small
+                >已交付 {{ reviews.size }} /
+                {{ room.actors.length - 1 }} 份专家意见</small
+              >
+            </template>
             <div class="sep" />
             <h3>参会成员</h3>
             <div v-for="(a, i) of room.actors" class="row">
@@ -1214,15 +1358,7 @@ async function useDefault(x) {
       </template>
       <div v-else class="page">
         <template v-if="['home', 'sessions'].includes(page)">
-          <Dashboard
-            v-if="page === 'home'"
-            :person="who"
-            :domains="me.lvl === 0 ? desk.domains : []"
-            :api="api"
-            @open="(id) => act(() => open(id))"
-            @notify="show"
-          />
-          <div v-else class="bar section">
+          <div v-if="page === 'sessions'" class="bar sessionsearch">
             <input
               class="compact"
               placeholder="搜索会话、文件或报告"
@@ -1231,8 +1367,13 @@ async function useDefault(x) {
               <Plus />新建会话
             </button>
           </div>
-          <h2 v-if="page === 'home'">最近会话</h2>
-          <div class="list" v-if="list.length">
+          <div v-if="page === 'home'" class="bar">
+            <h2>最近会话</h2>
+            <button v-if="list.length" class="text" @click="go('sessions')">
+              全部会话<ChevronRight />
+            </button>
+          </div>
+          <div class="list sessions" v-if="list.length">
             <table>
               <thead>
                 <tr>
@@ -1241,7 +1382,7 @@ async function useDefault(x) {
                   <th>状态</th>
                   <th>报告</th>
                   <th>最近活动</th>
-                  <th>操作</th>
+                  <th v-if="page === 'sessions'">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -1286,23 +1427,17 @@ async function useDefault(x) {
                     ><span v-else>—</span>
                   </td>
                   <td>{{ dt(s.updated) }}</td>
-                  <td>
-                    <button
-                      class="text"
-                      @click="
-                        act(() =>
-                          open(s.id, page === 'stats' ? 'logs' : 'room'),
-                        )
-                      "
-                    >
-                      {{
-                        page === "stats" ? "执行记录" : "查看"
-                      }}</button><template
-                      v-if="page === 'sessions' && me.id === s.owner"
-                      ><button class="text" @click="rename(s.id)">
+                  <td v-if="page === 'sessions'">
+                    <template v-if="page === 'sessions' && me.id === s.owner"
+                      ><button
+                        class="text"
+                        aria-label="重命名会话"
+                        @click="rename(s.id)"
+                      >
                         <Pencil /></button
                       ><button
                         class="text danger"
+                        aria-label="删除会话"
                         @click="act(() => command('delete', '', s.id))"
                       >
                         <Trash2 /></button
@@ -1312,7 +1447,8 @@ async function useDefault(x) {
               </tbody>
             </table>
           </div>
-          <div v-else class="box card empty">
+          <div v-else-if="search" class="empty">未找到匹配的会话</div>
+          <div v-else class="empty">
             <MessagesSquare />
             <h2>暂无会话</h2>
             <p>
@@ -1330,16 +1466,37 @@ async function useDefault(x) {
               <ChevronRight />
             </button>
           </div>
+          <Dashboard
+            v-if="page === 'home'"
+            :person="who"
+            :domains="me.lvl === 0 ? desk.domains : []"
+            :api="api"
+            @open="(id) => act(() => open(id))"
+            @notify="show"
+          />
         </template>
+        <Plaza
+          v-if="page === 'plaza' || publishing"
+          ref="plaza"
+          :key="publishing?.id || 'plaza'"
+          :api="api"
+          :personal="personal"
+          :items="desk.items"
+          :publish="publishing"
+          @dismiss="publishing = null"
+          @notify="show"
+          @installed="installed"
+          @use="useGroup"
+        />
         <div v-if="page === 'new'" class="wide">
-          <div class="box card">
-            <div class="bar section">
-              <h3>参会团队</h3>
+          <div class="opening-form">
+            <div class="bar">
+              <h2>参会团队</h2>
               <button type="button" class="text" @click="go('team')">
                 管理团队
               </button>
             </div>
-            <select v-model="team" required>
+            <select v-model="team" required aria-label="参会团队">
               <option value="">请选择团队</option>
               <option v-for="a in get('team')" :value="a.id">
                 {{ a.name }}
@@ -1353,8 +1510,13 @@ async function useDefault(x) {
                   ...item(team).data.experts,
                 ]"
               >
-                <b>{{ j ? "专家" : "主持人" }} · {{ item(i)?.name }}</b
-                ><span>{{
+                <b>{{
+                  !j && item(i)?.name === "主持人"
+                    ? "主持人"
+                    : (j ? "专家" : "主持人") +
+                      " · " +
+                      (item(i)?.name || "已失效")
+                }}</b><span>{{
                   item(i)
                     ?.data.skills.map((k) => item(k)?.name)
                     .join(" · ")
@@ -1365,6 +1527,12 @@ async function useDefault(x) {
               v-model:text="goal"
               v-model:target="target"
               :team="team"
+              :workspace="
+                personal
+                  ? '个人空间'
+                  : desk.domains.find((x) => x.id === desk.domain)?.name ||
+                    '组织空间'
+              "
               :items="desk.items"
               :busy="busy"
               :default-model="defaultModel"
@@ -1388,21 +1556,37 @@ async function useDefault(x) {
               <div class="row wrap">
                 <input
                   class="compact"
+                  aria-label="搜索名称"
                   v-model="search"
                   placeholder="搜索名称"
-                /><select class="compact" v-model="sourceFilter">
+                /><select
+                  class="compact"
+                  aria-label="筛选来源"
+                  v-if="!personal"
+                  v-model="sourceFilter"
+                >
                   <option value="">全部来源</option>
                   <option>个人</option>
                   <option v-if="page === 'model'">上级共享</option>
                   <template v-else
-                    ><option>本域</option>
-                    <option>跨域</option>
+                    ><option>本组</option>
+                    <option>跨组</option>
                     <option>全组织</option></template
                   >
                 </select>
               </div>
               <div class="row">
-                <label v-if="page === 'skill'" class="attach"
+                <label
+                  v-if="page === 'skill'"
+                  class="attach"
+                  tabindex="0"
+                  role="button"
+                  @keydown.enter.prevent="
+                    $event.currentTarget.querySelector('input').click()
+                  "
+                  @keydown.space.prevent="
+                    $event.currentTarget.querySelector('input').click()
+                  "
                   >导入 ZIP<input
                     type="file"
                     accept=".zip"
@@ -1415,115 +1599,122 @@ async function useDefault(x) {
               </div>
             </div>
             <div v-if="test" class="hint">{{ test }}</div>
-            <div
-              v-for="x in get(page).filter(
-                (a) =>
-                  a.name.toLowerCase().includes(search.toLowerCase()) &&
-                  (!sourceFilter || source(a) === sourceFilter),
-              )"
-              :key="x.id"
-              class="box card"
-            >
-              <div class="bar">
-                <h3>
-                  {{ x.name }} <small>{{ source(x) }}</small>
-                  <span v-if="x.invalid" class="tag amber">已失效</span
-                  ><span
-                    v-if="x.id === me.prefs.model || x.id === me.prefs.team"
-                    class="tag"
-                    >默认</span
-                  >
-                </h3>
+            <article v-for="x in assets" :key="x.id" class="assetrow">
+              <div class="assetbody">
                 <div class="row wrap">
-                  <button
-                    v-if="page === 'model' && !x.invalid"
-                    class="text"
-                    @click="act(() => ping(x.id))"
+                  <h3>{{ x.name }}</h3>
+                  <small v-if="x.shared || x.data.grant">{{ source(x) }}</small>
+                  <span v-if="x.invalid" class="tag amber">已失效</span>
+                  <small
+                    v-if="x.id === me.prefs.model || x.id === me.prefs.team"
+                    class="default"
+                    >默认</small
                   >
-                    测试连接
+                </div>
+                <p v-if="describe(x)" class="desc">{{ describe(x) }}</p>
+                <small v-if="page === 'team' || page === 'expert'">{{
+                  (x.data.experts || x.data.skills || [])
+                    .map((i) => item(i)?.name)
+                    .filter(Boolean)
+                    .join("、")
+                }}</small>
+                <div
+                  class="row"
+                  v-for="g in desk.grants.filter((g) => g.asset === x.id)"
+                >
+                  <small>{{
+                    g.audience === "all"
+                      ? "全组织"
+                      : g.audience === "user"
+                        ? display(g.target)
+                        : desk.domains.find((d) => d.id === g.target)?.name
+                  }}</small>
+                  <button class="text" @click="act(() => revoke(g))">
+                    撤销分享
                   </button>
+                </div>
+              </div>
+              <div class="row controls">
+                <button
+                  v-if="page === 'team'"
+                  @click="
+                    team = x.id;
+                    go('new');
+                  "
+                >
+                  使用团队
+                </button>
+                <button
+                  v-else-if="page === 'model' && !x.invalid"
+                  @click="act(() => ping(x.id))"
+                >
+                  测试连接
+                </button>
+                <button
+                  v-else-if="!x.shared && !x.data.grant"
+                  @click="change(page, x)"
+                >
+                  编辑
+                </button>
+                <Actions
+                  v-if="
+                    (!x.shared && !x.data.grant) ||
+                    (['team', 'model'].includes(page) && !x.invalid)
+                  "
+                  :name="x.name"
+                >
                   <button
-                    class="text"
-                    v-if="['model', 'team'].includes(page)"
+                    v-if="['model', 'team'].includes(page) && !x.invalid"
                     @click="act(() => useDefault(x))"
                   >
                     设为默认
                   </button>
-                  <a
-                    v-if="page === 'skill' && !x.shared"
-                    :href="'/api/zip/' + x.id"
-                    >下载 ZIP</a
-                  >
-                  <button
-                    v-if="page === 'team'"
-                    class="text"
-                    @click="
-                      team = x.id;
-                      go('new');
-                    "
-                  >
-                    使用团队
-                  </button>
-                  <button
-                    v-if="
-                      !x.shared &&
-                      !x.data.grant &&
-                      (x.kind !== 'model' || me.lvl < 2)
-                    "
-                    class="text"
-                    @click="
-                      share = { id: x.id, audience: 'domain', target: '' }
-                    "
-                  >
-                    分享
-                  </button>
-                  <button
-                    v-if="!x.shared && !x.data.grant"
-                    @click="change(page, x)"
-                  >
-                    编辑</button
-                  ><button
-                    v-if="!x.shared && !x.data.grant"
-                    class="danger"
-                    @click="act(() => del(x))"
-                  >
-                    删除
-                  </button>
-                </div>
+                  <template v-if="!x.shared && !x.data.grant">
+                    <button
+                      v-if="page === 'model' || page === 'team'"
+                      @click="change(page, x)"
+                    >
+                      编辑
+                    </button>
+                    <template v-if="page === 'skill'">
+                      <a :href="'/api/zip/' + x.id">下载 ZIP</a>
+                      <a :href="'/api/zip/' + x.id + '?format=4.2'"
+                        >导出兼容 4.2</a
+                      >
+                      <a :href="'/api/zip/' + x.id + '?format=4.3'"
+                        >导出新版清单</a
+                      >
+                    </template>
+                    <button
+                      v-if="!personal && (page !== 'model' || me.lvl < 2)"
+                      @click="
+                        share = {
+                          id: x.id,
+                          audience: 'domain',
+                          target: desk.domain || '',
+                        }
+                      "
+                    >
+                      分享
+                    </button>
+                    <button v-if="page !== 'model'" @click="publishing = x">
+                      公开发布
+                    </button>
+                    <button class="danger" @click="act(() => del(x))">
+                      删除
+                    </button>
+                  </template>
+                </Actions>
               </div>
-              <p v-if="describe(x)" class="desc">{{ describe(x) }}</p>
-              <div
-                class="row"
-                v-for="g in desk.grants.filter((g) => g.asset === x.id)"
-              >
-                <small>{{
-                  g.audience === "all"
-                    ? "全组织"
-                    : g.audience === "user"
-                      ? display(g.target)
-                      : desk.domains.find((d) => d.id === g.target)?.name
-                }}</small
-                ><button class="text" @click="act(() => revoke(g))">
-                  撤销分享
-                </button>
-              </div>
-              <div v-if="page === 'expert'">
-                <span v-for="id in x.data.skills" class="chip">{{
-                  item(id)?.name
-                }}</span>
-              </div>
-              <div v-if="page === 'team'">
-                <span class="chip" v-for="i of x.data.experts">{{
-                  item(i)?.name
-                }}</span>
-              </div>
-            </div>
-            <div v-if="!get(page).length" class="box card empty">
-              尚未添加{{ names[page] }}
-            </div></template
-          >
+            </article>
+            <p v-if="!assets.length" class="empty">
+              {{
+                get(page).length ? "没有匹配的资源" : "尚未添加" + names[page]
+              }}
+            </p>
+          </template>
           <form
-            class="box card"
+            class="preferences"
             v-else
             @submit.prevent="
               act(async () => {
@@ -1574,7 +1765,40 @@ async function useDefault(x) {
                 >新密码 · 留空保留</label
               ><input type="password" v-model="settings.password"
             /></template>
-            <button class="primary card">保存设置</button>
+            <div class="row wrap section">
+              <button class="primary">保存设置</button>
+              <button
+                v-if="page === 'account'"
+                type="button"
+                @click="
+                  act(async () => {
+                    await api('logout-others', {});
+                    show('其他设备已退出登录');
+                  })
+                "
+              >
+                退出其他设备
+              </button>
+            </div>
+          </form>
+          <form
+            v-if="page === 'account' && identity.enabled"
+            class="preferences"
+            @submit.prevent="act(() => externalLogin(true))"
+          >
+            <h2>组织登录</h2>
+            <p v-if="identity.bound">已绑定</p>
+            <template v-else>
+              <label for="confirm-link">验证当前账号密码</label>
+              <input
+                id="confirm-link"
+                type="password"
+                autocomplete="current-password"
+                v-model="verifyPassword"
+                required
+              />
+              <button class="section" :disabled="busy">绑定组织账号</button>
+            </template>
           </form>
         </template>
         <div v-if="page === 'share'">
@@ -1610,7 +1834,7 @@ async function useDefault(x) {
             <input
               class="compact"
               v-model="search"
-              placeholder="搜索域、姓名或账号"
+              placeholder="搜索课题组、姓名或账号"
             />
             <button
               v-if="me.lvl < 2"
@@ -1726,7 +1950,7 @@ async function useDefault(x) {
         <h2>分享 {{ item(share.id).name }}</h2>
         <label>共享范围</label
         ><select v-model="share.audience" @change="share.target = ''">
-          <option value="domain">指定域</option>
+          <option value="domain">指定课题组</option>
           <option v-if="me.lvl < 2" value="user">指定成员</option>
           <option v-if="item(share.id).kind !== 'model'" value="all">
             全组织
@@ -1737,7 +1961,7 @@ async function useDefault(x) {
           required
           v-model="share.target"
         >
-          <option value="">选择域</option>
+          <option value="">选择课题组</option>
           <option
             v-for="d in desk.domains.filter(
               (d) =>

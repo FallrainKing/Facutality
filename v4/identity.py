@@ -1,0 +1,223 @@
+"""Opt-in Keycloak login for existing members. No email or name matching."""
+
+import os
+import secrets
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import RedirectResponse
+from sqlalchemy.exc import IntegrityError
+
+from db import (
+    check,
+    cipher,
+    dump,
+    json,
+    now,
+    one,
+    ph,
+    require,
+    run,
+    secret,
+    sha,
+    trace,
+    tx,
+    user,
+)
+
+SCHEMA = [
+    "external_identities(issuer varbinary(512), subject varbinary(255), person char(24), ts bigint, primary key(issuer,subject),unique(issuer,person))",
+    "login_challenges(state_hash char(64) primary key, browser_hash char(64), payload text, expiry bigint, index(expiry))",
+]
+
+
+def issue(c, person, res):
+    t = secrets.token_urlsafe(32)
+    run(c, "insert into logins values(%s,%s,%s)", sha(t), person, now() + 86400000)
+    res.set_cookie("fac4", t, secure=True, httponly=True, samesite="lax", max_age=86400)
+    trace("login", owner=person)
+
+
+def configuration():
+    issuer = os.getenv("FAC_OIDC_ISSUER", "").rstrip("/")
+    if not issuer:
+        return None
+    origin = os.environ["FAC_APP_ORIGIN"].rstrip("/")
+    for url in [issuer, origin]:
+        p = urlsplit(url)
+        require(
+            p.scheme == "https"
+            and p.hostname
+            and not (p.username or p.password or p.query or p.fragment)
+        )
+    require(not urlsplit(origin).path)
+    return issuer, origin + "/api/identity/callback", os.environ["FAC_OIDC_CLIENT"]
+
+
+def client(issuer, client_id):
+    from authlib.integrations.starlette_client import OAuth
+
+    endpoint = issuer + "/protocol/openid-connect"
+    return OAuth().register(
+        name="keycloak",
+        client_id=client_id,
+        client_secret=secret("oidc").decode(),
+        authorize_url=endpoint + "/auth",
+        access_token_url=endpoint + "/token",
+        jwks_uri=endpoint + "/certs",
+        issuer=issuer,
+        id_token_signing_alg_values_supported=["RS256"],
+        client_kwargs={
+            "scope": "openid",
+            "code_challenge_method": "S256",
+            "timeout": 10,
+        },
+    )
+
+
+def consume(c, state, browser):
+    a = check(
+        one(
+            c,
+            "select payload from login_challenges where state_hash=%s and browser_hash=%s and expiry>%s for update",
+            sha(state),
+            sha(browser),
+            now(),
+        )
+    )
+    run(c, "delete from login_challenges where state_hash=%s", sha(state))
+    return json.loads(cipher.decrypt(a["payload"].encode()))
+
+
+def identify(c, issuer, subject, link, cookie):
+    require(isinstance(subject, str) and 0 < len(subject.encode()) <= 255)
+    if link:
+        check(link == user(c, cookie)["id"])
+        try:
+            run(
+                c,
+                "insert into external_identities values(%s,%s,%s,%s)",
+                issuer.encode(),
+                subject.encode(),
+                link,
+                now(),
+            )
+        except IntegrityError:
+            check(False, "此身份已绑定", 409)
+        trace("identity.bound", owner=link)
+    return check(
+        one(
+            c,
+            "select m.id from external_identities e join members m on m.id=e.person where e.issuer=%s and e.subject=%s and m.active=1",
+            issuer.encode(),
+            subject.encode(),
+        )
+    )["id"]
+
+
+def router(auth):
+    r = APIRouter(prefix="/api/identity")
+
+    @r.get("")
+    def status(req: Request):
+        cfg = configuration()
+        if not cfg:
+            return {"enabled": False}
+        bound = False
+        if req.cookies.get("fac4"):
+            with tx() as c:
+                bound = bool(
+                    one(
+                        c,
+                        "select e.person from external_identities e join logins l on e.person=l.owner where l.token=%s and l.expiry>%s and e.issuer=%s",
+                        sha(req.cookies["fac4"]),
+                        now(),
+                        cfg[0].encode(),
+                    )
+                )
+        return {"enabled": True, "bound": bound}
+
+    async def start(res, link=""):
+        issuer, callback, cid = check(configuration())
+        result = await client(issuer, cid).create_authorization_url(
+            callback, prompt="login"
+        )
+        browser = secrets.token_urlsafe(32)
+        payload = dict(
+            link=link,
+            issuer=issuer,
+            nonce=result["nonce"],
+            verifier=result["code_verifier"],
+        )
+        with tx() as c:
+            run(c, "delete from login_challenges where expiry<=%s", now())
+            run(
+                c,
+                "insert into login_challenges values(%s,%s,%s,%s)",
+                sha(result["state"]),
+                sha(browser),
+                cipher.encrypt(dump(payload).encode()).decode(),
+                now() + 300000,
+            )
+        res.set_cookie(
+            "__Host-fac-login",
+            browser,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+            max_age=300,
+        )
+        return {"url": result["url"]}
+
+    @r.post("/login")
+    async def login(res: Response):
+        return await start(res)
+
+    @r.post("/link")
+    async def link(x: dict, res: Response, u=auth):
+        with tx() as c:
+            a = one(c, "select pw from members where id=%s", u["id"])
+        try:
+            ph.verify(a["pw"], x.get("password", ""))
+        except Exception:
+            check(False, "请验证原密码")
+        return await start(res, u["id"])
+
+    @r.get("/callback")
+    async def callback(req: Request, state: str = "", code: str = ""):
+        try:
+            issuer, uri, cid = check(configuration())
+            with tx() as c:
+                data = consume(c, state, req.cookies.get("__Host-fac-login", ""))
+            check(data["issuer"] == issuer and code)
+            oauth = client(issuer, cid)
+            token = await oauth.fetch_access_token(
+                redirect_uri=uri, code=code, code_verifier=data["verifier"]
+            )
+            claims = await oauth.parse_id_token(
+                token,
+                nonce=data["nonce"],
+                claims_options={"iss": {"essential": True, "value": issuer}},
+                leeway=30,
+            )
+            check(
+                claims and claims["iss"] == issuer and claims["nonce"] == data["nonce"]
+            )
+            res = RedirectResponse(
+                "/#/settings/account" if data["link"] else "/#/dashboard", 303
+            )
+            with tx() as c:
+                cookie = req.cookies.get("fac4", "")
+                person = identify(c, issuer, claims["sub"], data["link"], cookie)
+                run(c, "delete from logins where token=%s", sha(cookie))
+                issue(c, person, res)
+        except Exception:
+            trace("identity.rejected")
+            res = RedirectResponse("/#/identity-error", 303)
+        res.delete_cookie(
+            "__Host-fac-login", secure=True, httponly=True, samesite="lax"
+        )
+        res.headers["Referrer-Policy"] = "no-referrer"
+        return res
+
+    return r

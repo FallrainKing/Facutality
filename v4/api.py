@@ -1,5 +1,5 @@
 from resources import *
-import review_api, deliveries
+import review_api, deliveries, plaza, identity
 from fastapi import FastAPI, Request, Response, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,7 +22,10 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 @app.middleware("http")
 async def secure(req, call):
-    if req.method != "GET" and req.headers.get("sec-fetch-site") == "cross-site":
+    if req.method != "GET" and req.headers.get("sec-fetch-site") in (
+        "cross-site",
+        "same-site",
+    ):
         return Response(status_code=403)
     if int(req.headers.get("content-length") or "0") > 40000000:
         return Response(status_code=413)
@@ -49,18 +52,22 @@ def invalid(req, exc):
 
 def me(req: Request):
     with tx() as c:
-        return user(c, req.cookies.get("fac4"))
+        u = user(c, req.cookies.get("fac4"))
+        u["personal"] = req.headers.get("x-workspace") == "personal"
+        return u
 
 
 U = Depends(me)
 app.include_router(review_api.router(U))
+app.include_router(plaza.router(U))
+app.include_router(identity.router(U))
 
 
 @app.get("/api/health")
 def health():
     with tx() as c:
         run(c, "select 1")
-    return {"version": "4.2"}
+    return {"version": "4.3-dev"}
 
 
 failed = collections.defaultdict(list)
@@ -88,13 +95,20 @@ def login(req: Request, x: dict, res: Response):
         except Exception:
             failed[name].append(now())
             raise HTTPException(401, "账号或密码错误")
-        t = secrets.token_urlsafe(32)
-        run(c, "insert into logins values(%s,%s,%s)", sha(t), a["id"], now() + 86400000)
-        res.set_cookie(
-            "fac4", t, secure=True, httponly=True, samesite="lax", max_age=86400
-        )
-        trace("login", owner=a["id"])
+        identity.issue(c, a["id"], res)
         return {"ok": True}
+
+
+@app.post("/api/logout-others")
+def logout_others(req: Request, u=U):
+    with tx() as c:
+        run(
+            c,
+            "delete from logins where owner=%s and token<>%s",
+            u["id"],
+            sha(req.cookies["fac4"]),
+        )
+    return {"ok": True}
 
 
 @app.post("/api/logout")
@@ -183,7 +197,12 @@ def settings(x: dict, u=U):
                 governance.resolve(c, u["id"], x["team"], "team")
             if x.get("model"):
                 model(c, u["id"], x["model"])
-            prefs.update(
+            if u.get("personal"):
+                for i in (x.get("team"), x.get("model")):
+                    if i:
+                        governance.owned_tree(c, u["id"], i)
+            defaults = prefs.setdefault("personal", {}) if u.get("personal") else prefs
+            defaults.update(
                 team=x.get("team", ""),
                 model=x.get("model", ""),
                 cache=x.get("cache", "session"),
@@ -208,23 +227,13 @@ def toggle(i: str, u=U):
 @app.get("/api/desk")
 def desk(u=U):
     with tx() as c:
-        ids = scope(c, u)
+        ids = [u["id"]] if u.get("personal") else scope(c, u)
         members = rows(
             c,
             "select id,name,display,lvl,parent,active from members where id in %s order by lvl,ts",
             ids,
         )
-        rooms = rows(
-            c,
-            "select id,owner,title,status,version,updated,files from rooms where owner in %s and not removed order by updated desc",
-            ids,
-        )
-        if u["lvl"] == 1:
-            rooms = rows(
-                c,
-                "select r.id,r.owner,r.title,r.status,r.version,r.updated,r.files from rooms r join room_domains d on d.room=r.id where d.domain_id=%s and not r.removed order by r.updated desc",
-                u["id"],
-            )
+        rooms = visible_rooms(c, u)
         for roomrow in rooms:
             roomrow["filenames"] = [f["name"] for f in json.loads(roomrow.pop("files"))]
         items = rows(
@@ -236,23 +245,37 @@ def desk(u=U):
             x["data"] = json.loads(x["data"])
             for k in ["script", "archive", "refs", "_pin"]:
                 x["data"].pop(k, None)
-        stats = rows(
-            c,
-            "select owner,count(*) n,sum(state='ok') ok,sum(tokens) tokens,sum(tokens is null) missing from calls where owner in %s and room!='' group by owner",
-            ids,
-        )
-        shares = rows(
-            c,
-            "select s.*,m.display sender,a.name,a.kind from shares s join members m on m.id=s.owner join assets a on s.asset=a.id where s.owner=%s or s.target=%s order by s.ts desc",
-            u["id"],
-            u["id"],
+        stats = []
+        if rooms:
+            stats = rows(
+                c,
+                "select owner,count(*) n,sum(state='ok') ok,sum(tokens) tokens,sum(tokens is null) missing from calls where room in %s group by owner",
+                [r["id"] for r in rooms],
+            )
+        shares = (
+            []
+            if u.get("personal")
+            else rows(
+                c,
+                "select s.*,m.display sender,a.name,a.kind from shares s join members m on m.id=s.owner join assets a on s.asset=a.id where s.owner=%s or s.target=%s order by s.ts desc",
+                u["id"],
+                u["id"],
+            )
         )
         u["prefs"] = (
             json.loads(u["prefs"]) if isinstance(u["prefs"], str) else u["prefs"]
         )
         for m in members:
             m["domain"] = governance.group(c, m["id"])
-        extra = governance.catalog(c, u, items)
+        if u.get("personal"):
+            items = governance.personal_catalog(items)
+            u["prefs"] = u["prefs"].get("personal", {})
+            members = [m for m in members if m["id"] == u["id"]]
+            extra = dict(grants=[], domains=[], domain=None)
+            shares = []
+        else:
+            extra = governance.catalog(c, u, items)
+            u["prefs"].pop("personal", None)
         return dict(
             me=u,
             members=members,
@@ -260,7 +283,7 @@ def desk(u=U):
             items=items,
             stats=stats,
             shares=shares,
-            **extra
+            **extra,
         )
 
 
@@ -353,18 +376,33 @@ def upload(file: UploadFile, u=U):
     with tx() as c:
         try:
             return [create(c, u["id"], "skill", k, v) for k, v in unpack(raw)]
+        except ValueError as exc:
+            raise HTTPException(
+                422, "Skill 清单无效" if len(str(exc)) > 120 else str(exc)
+            ) from None
         except (zipfile.BadZipFile, UnicodeError, RuntimeError):
             raise HTTPException(422, "无法读取 ZIP 或 SKILL.md")
 
 
 @app.get("/api/zip/{i}")
-def archive(i: str, u=U):
+def archive(i: str, u=U, format: str = "original"):
     with tx() as c:
         d = asset(c, u["id"], i, "skill")["data"]
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
         z.writestr(d.get("entry", "SKILL.md"), d["prompt"])
-        for n, t in d.get("archive", {}).items():
+        require(format in ("original", "4.2", "4.3"))
+        files = dict(d.get("archive", {}))
+        if format != "original":
+            manifest = files.pop("factuality.json", None) or files.get(
+                "facutality.json"
+            )
+            files.pop("facutality.json", None)
+            if manifest:
+                files["facutality.json" if format == "4.2" else "factuality.json"] = (
+                    manifest
+                )
+        for n, t in files.items():
             z.writestr(n, base64.b64decode(t))
     return Response(
         b.getvalue(),
@@ -496,7 +534,16 @@ def start_room(
         prev = one(c, "select room from jobs where id=%s", cmd)
         if prev:
             return dict(id=room(c, u, prev["room"])["id"])
+        if u.get("personal"):
+            defaults = (
+                json.loads(u["prefs"]) if isinstance(u["prefs"], str) else u["prefs"]
+            )
+            connection = connection or defaults.get("personal", {}).get("model")
+            require(connection, "请先选择个人模型")
         t = snapshot(c, u["id"], team, connection, json.loads(skills))
+        if u.get("personal"):
+            for p in [t["host"]] + t["experts"]:
+                governance.private_profile(c, u["id"], p)
     try:
         fs = governance.attach(r, files, cmd)
         if any(f.get("image") for f in fs):
@@ -527,7 +574,7 @@ def start_room(
                 c,
                 "insert into room_domains values(%s,%s)",
                 r,
-                governance.group(c, u["id"]),
+                PERSONAL if u.get("personal") else governance.group(c, u["id"]),
             )
             if connection:
                 run(c, "insert into room_model_selection values(%s,%s)", r, connection)
@@ -555,6 +602,7 @@ def start_room(
 def detail(r: str, u=U):
     with tx() as c:
         a = room(c, u, r)
+        a["personal"] = is_personal(c, r)
         a["files"] = json.loads(a["files"])
         t = json.loads(a.pop("snap"))
         a["team"] = t["name"]
@@ -589,7 +637,7 @@ def detail(r: str, u=U):
 
 
 @app.post("/api/rooms/{r}/feed")
-async def feed(r: str, x: dict, u=U):
+async def feed(r: str, x: dict, req: Request, u=U):
     with tx() as c:
         room(c, u, r)
 
@@ -602,6 +650,7 @@ async def feed(r: str, x: dict, u=U):
         last = 0
         for i in range(230):
             with tx() as c:
+                user(c, req.cookies.get("fac4"))
                 a = room(c, u, r)
                 seq = one(c, "select max(seq) n from timeline where room=%s", r)["n"]
                 rev = one(c, "select sum(rev) n from deliveries where room=%s", r)["n"]
@@ -630,10 +679,14 @@ async def feed(r: str, x: dict, u=U):
 def file(r: str, f: str, req: Request, u=U):
     with tx() as c:
         a = room(c, u, r)
+        private = is_personal(c, r)
     b = check(next((x for x in json.loads(a["files"]) if x["id"] == f), None))
     ext = Path(b["name"]).suffix.lower()
     headers = {}
-    if ext == ".pdf" and json.loads(u["prefs"]).get("cache") == "private":
+    prefs = json.loads(u["prefs"])
+    if private:
+        prefs = prefs.get("personal", {})
+    if ext == ".pdf" and prefs.get("cache") == "private":
         headers = {
             "x-fac-pdf": "1",
             "ETag": '"' + sha(u["id"] + r + f + b["hash"]) + '"',

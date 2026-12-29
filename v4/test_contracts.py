@@ -4,6 +4,26 @@ import json
 
 
 class Contract(unittest.TestCase):
+    def test_manifest_names(self):
+        old = json.dumps(self.man)
+        new = json.dumps(self.man, indent=4, sort_keys=True)
+        for names in [
+            {"factuality.json": new},
+            {"facutality.json": old},
+            {"facutality.json": old, "factuality.json": new},
+        ]:
+            self.assertEqual(s.manifest(dict(refs=names, script="yes")).skill_id, "a")
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            s.manifest(
+                {
+                    "refs": {
+                        "facutality.json": old,
+                        "factuality.json": json.dumps(dict(self.man, mode="model")),
+                    }
+                }
+            )
+        self.assertIsNone(s.manifest({}))
+
     def setUp(self):
         self.man = dict(
             version="1.0",

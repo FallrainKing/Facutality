@@ -1,4 +1,4 @@
-"""Facutality v1: no domain rules, only scoped, verifiable delivery records."""
+"""Factuality v1: no domain rules, only scoped, verifiable delivery records."""
 
 import json, re, hashlib
 from typing import Literal, Annotated
@@ -29,7 +29,15 @@ class Manifest(Record):
 
 
 def manifest(skill):
-    raw = skill.get("refs", {}).get("facutality.json")
+    refs = skill.get("refs", {})
+    raw = refs.get("factuality.json", refs.get("facutality.json"))
+    if "factuality.json" in refs and "facutality.json" in refs:
+        legacy = Manifest.model_validate_json(refs["facutality.json"])
+        current = Manifest.model_validate_json(raw)
+        if legacy != current or json.loads(raw) != json.loads(refs["facutality.json"]):
+            raise ValueError(
+                "factuality.json 和 facutality.json 内容冲突，请只保留一份清单"
+            )
     if raw is None:
         return
     try:
@@ -44,7 +52,7 @@ def manifest(skill):
         return m
     except ValueError:
         raise ValueError(
-            "facutality.json 需提供 1.0 清单、唯一的 skill_id.检查编号及对应入口"
+            "factuality.json 需提供 1.0 清单、唯一的 skill_id.检查编号及对应入口"
         ) from None
 
 
@@ -239,7 +247,7 @@ def finish(d, answer):
                     raise ValueError("conflicting findings")
                 accept(d, c, linked or nested, "model")
             except (ValueError, TypeError, KeyError, AttributeError):
-                warn(d, f"模型第 {no+1} 条检查未通过校验")
+                warn(d, f"模型第 {no + 1} 条检查未通过校验")
         if any(
             not isinstance(f, dict) or d["findings"].get(f.get("id")) != f for f in ff
         ):

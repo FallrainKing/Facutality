@@ -1,10 +1,20 @@
-# Facutality 4.2
+# Factuality 4.3 (development)
 
-Facutality is a self-hosted workspace for reviewing papers and other documents with a panel of AI specialists. Describe a goal, attach the source material and choose a team and a model. A host assigns work, compares independent findings and writes a report. You can ask questions during the review, inspect cited passages and request a revised edition without losing the first one.
+Factuality is a self-hosted workspace for reviewing papers and other documents with a panel of AI specialists. Describe a goal, attach the source material and choose a team and a model. A host assigns work, compares independent findings and writes a report. You can ask questions during the review, inspect cited passages and request a revised edition without losing the first one.
 
-[User guide · PDF](docs/user-guide.zh-CN.pdf) · [Editable PowerPoint](docs/user-guide.zh-CN.pptx) · [Skill and expert development kit · ZIP](docs/Facutality-4.2-DevKit.zip) · [Installation and upgrades](v4/README.md)
+4.2 reference material · [User guide · PDF](docs/user-guide.zh-CN.pdf) · [Editable PowerPoint](docs/user-guide.zh-CN.pptx) · [Skill and expert development kit · ZIP](docs/Facutality-4.2-DevKit.zip) · [Installation and upgrades](v4/README.md)
 
 The 17-slide Chinese guide covers the architecture, message flow and day-to-day workflow. It uses a fictional observation study. The development kit includes a separate exercise with synthetic group counts. Both examples can be shared without access to a running installation.
+
+## What changed in the 4.3 preview
+
+The new spelling is **Factuality**. The repository name, service identifiers and existing data volumes keep their original names.
+
+- Start from recent sessions on the dashboard. Expand **趋势与明细** for activity and model statistics.
+- Use the sidebar to switch between your existing organization and **个人空间**. Your own resources are available in both. Personal reviews use only your own models and dependencies. Organization supervisors cannot inspect them. The preview supports one existing group per user.
+- Browse **资源广场** to use group shares or inspect an approved public team, expert or Skill. Installation creates independent copies with local IDs. Configure a model before starting a review.
+- Public release is a separate, explicit action under the resource's **…** menu. An independent reviewer must approve the exact preview. The pilot supports text and model checklists. It excludes attachments, scripts and model connections.
+- Local accounts still require invitations. An optional Keycloak integration supports binding existing accounts. See [preview operations and boundaries](v4/README.md#43-preview).
 
 ## Start a review
 
@@ -33,7 +43,7 @@ Teams, experts and Skills can be reused with different models. A small example i
 | --- | --- |
 | Skill, expert or team | A published version with its dependencies. A team includes the host, specialists and their Skills. It excludes model connections, uploaded documents and conversations. Publish again to distribute edits. |
 | Model connection | Permission to make calls through the owner's connection. Recipients cannot see the credential or grant it to others. The owner pays for use. New 4.2 grants have no application-level usage cap and remain available until revoked or access changes. |
-| Session | The owner can participate and revise. Domain administrators can inspect sessions assigned to their domain. Super administrators can inspect sessions across the organization. Supervisory access is read-only. Sharing a team grants no access to a session. |
+| Session | The owner can participate and revise. Domain administrators can inspect sessions assigned to their domain. Super administrators can inspect organizational sessions. Personal sessions are visible only to their owners. Supervisory access is read-only. Sharing a team grants no access to a session. |
 
 All roles can configure their own resources. Peers cannot browse each other's private sessions. A link to a session, report version or PDF page preserves navigation state and still requires access. The PDF reader can reuse up to three documents in memory during a browser session. Signing out clears this cache.
 
@@ -84,11 +94,11 @@ python tools/pack.py demo-skills.zip
 python tools/selftest.py
 ```
 
-Each expert can bind one to eight Skills. Application 4.2 uses manifest version `"1.0"`. A text Skill needs only `SKILL.md`. For structured checks add `facutality.json` alongside it. A script Skill also needs `scripts/run.py`. Review code before executing a package. See the [integration contract](v4/README.md#integration-contract) and [result validator](v4/contracts.py).
+Each expert can bind one to eight Skills. Versions 4.2 and 4.3 use manifest version `"1.0"`. A text Skill needs only `SKILL.md`. For structured checks use `factuality.json` in 4.3 or `facutality.json` in 4.2. The 4.3 reader accepts both and rejects conflicting declarations. A script Skill also needs `scripts/run.py`. Review code before executing a package. See the [integration contract](v4/README.md#integration-contract) and [result validator](v4/contracts.py).
 
 ## Install and verify
 
-Follow the [4.2 deployment guide](v4/README.md) for Docker Compose, MySQL and the script broker. Keep the API and broker on the same release. Use a single API process and job poller. Back up the database, file store and private configuration together before upgrading.
+Follow the [deployment guide](v4/README.md) for Docker Compose, MySQL and the script broker. Keep the API and broker on the same release. Use a single API process and job poller. Back up the database, file store and private configuration together before upgrading.
 
 ```sh
 cd v4
