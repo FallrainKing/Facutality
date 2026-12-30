@@ -1,0 +1,29 @@
+services:
+  api:
+    image: factuality-api:5
+    environment:
+      FAC_COPILOT_ORIGIN: http://runtime:3900
+  worker:
+    image: factuality-pi:5.1
+    restart: unless-stopped
+    working_dir: /srv
+    user: "${RUN_UID:-1000}:${RUN_GID:-1000}"
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,size=900m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 400
+    mem_limit: 3600m
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      CREWAI_DISABLE_TELEMETRY: "true"
+      CREWAI_TRACING_ENABLED: "false"
+      OTEL_SDK_DISABLED: "true"
+      PYTHONUNBUFFERED: "1"
+    volumes: ["./src:/srv:ro","./store:/store","./src/pi/seat.mjs:/opt/pi/seat.mjs:ro"]
+    secrets: [db,seal]
+    depends_on:
+      mysql: {condition: service_healthy}
+      api: {condition: service_started}
+    command: ["python","runner.py"]

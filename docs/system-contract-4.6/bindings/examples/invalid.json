@@ -1,0 +1,24 @@
+{
+  "source": {
+    "file": "01.pdf",
+    "sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+  },
+  "evidence": [
+    {"id": "E1", "page": 2, "label": "主表数量", "rects": [[0.95, 0.4, 0.2, 0.1]]},
+    {"id": "E2", "page": 1, "label": "另一处"},
+    {"id": "E3", "page": 4, "label": "越界"},
+    {
+      "id": "E4", "file": "02.pdf",
+      "sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd",
+      "page": 1, "label": "摘要不符"
+    }
+  ],
+  "findings": [{"id": "F1", "title": "引用不完整", "evidence_ids": ["E1", "E3"]}],
+  "items": [{"amount": 10}],
+  "difference": 2,
+  "bindings": [
+    {"field": "/items/00/amount", "evidence_ids": ["E1"]},
+    {"field": "/difference", "evidence_ids": ["E1"]},
+    {"field": "/difference", "evidence_ids": ["E2"]}
+  ]
+}

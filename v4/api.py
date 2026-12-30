@@ -1,5 +1,7 @@
 from resources import *
-import review_api, deliveries, plaza, identity, spaces, accounts, idproxy
+import mailauth
+import notices
+import output_api, review_api, deliveries, plaza, identity, spaces, accounts, idproxy
 from fastapi import FastAPI, Request, Response, UploadFile, File, Depends
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -11,9 +13,6 @@ from contextlib import asynccontextmanager
 async def lifespan(app):
     init()
     sys.stdout = open(os.devnull, "w")
-    from runner import runqueue
-
-    threading.Thread(target=runqueue, daemon=True).start()
     yield
 
 
@@ -64,9 +63,11 @@ def me(req: Request):
 
 U = Depends(me)
 app.include_router(review_api.router(U))
+app.include_router(output_api.router(U))
 app.include_router(plaza.router(U))
 app.include_router(identity.router(U))
 app.include_router(accounts.router(U))
+app.include_router(mailauth.router(U))
 app.include_router(spaces.router(U))
 idproxy.configure(app)
 
@@ -75,7 +76,7 @@ idproxy.configure(app)
 def health():
     with tx() as c:
         run(c, "select 1")
-    return {"version": "4.3"}
+    return {"version": "5.2"}
 
 
 failed = collections.defaultdict(list)
@@ -92,11 +93,31 @@ def session(req: Request):
 
 @app.post("/api/login")
 def login(req: Request, x: dict, res: Response):
-    name = str(x.get("name", "")).strip()[:64]
-    failed[name] = [t for t in failed[name] if t > now() - 300000]
-    check(len(failed[name]) < 12, "登录尝试过多，请稍后再试", 429)
+    name = str(x.get("name") or "").strip()
+    require(0 < len(name) <= 254, "请输入账号或邮箱")
     with tx() as c:
-        a = one(c, "select * from members where name=%s and active=1", name)
+        if "@" in name:
+            address = mailauth.digest(mailauth.email(name))
+            a = one(
+                c,
+                "select m.*,v.provider from verified_mail v join members m on m.id=v.person where v.address=%s and m.active=1 for update",
+                address,
+            )
+        else:
+            a = one(
+                c, "select * from members where name=%s and active=1 for update", name
+            )
+        if a and (
+            a.get("provider")
+            or (
+                a["pw"] == "!"
+                and one(c, "select 1 from external_identities where person=%s", a["id"])
+            )
+        ):
+            return {"external": True}
+        name = a["id"] if a else sha(name.lower())
+        failed[name] = [t for t in failed[name] if t > now() - 300000]
+        check(len(failed[name]) < 12, "登录尝试过多，请稍后再试", 429)
         try:
             if not a or not ph.verify(a["pw"], x["password"]):
                 raise ValueError()
@@ -151,76 +172,33 @@ def invite(u=U):
     return {"token": t}
 
 
-@app.post("/api/register")
-def register(x: dict):
-    with tx() as c:
-        a = check(
-            one(
-                c,
-                "select * from invites where token=%s and expiry>%s for update",
-                sha(x["token"]),
-                now(),
-            ),
-            "邀请无效或过期",
-        )
-        issuer = check(
-            one(c, "select id,lvl from members where id=%s and active=1", a["issuer"])
-        )
-        check(issuer["lvl"] == 0 or spaces.role(c, issuer["id"], issuer["id"]) == 1)
-        require(
-            re.fullmatch(r"[A-Za-z0-9._-]{3,48}", x["name"])
-            and len(x["password"]) >= 12
-            and 0 < len(x["display"]) <= 60,
-            "账号 3–48 位英文或数字，需填写姓名，密码不少于 12 位",
-        )
-        require(
-            not one(c, "select id from members where name=%s", x["name"]), "账号已使用"
-        )
-        run(
-            c,
-            "insert into members(id,name,display,pw,lvl,parent,prefs,ts) values(%s,%s,%s,%s,%s,%s,'{}',%s)",
-            uid(),
-            x["name"],
-            x["display"],
-            ph.hash(x["password"]),
-            a["lvl"],
-            a["issuer"],
-            now(),
-        )
-        governance.membership(c)
-        run(c, "delete from invites where token=%s", sha(x["token"]))
-    return {"ok": True}
-
-
 @app.post("/api/settings")
 def settings(x: dict, u=U):
+    require(
+        not {"old", "password", "code", "confirm", "token"}.intersection(x),
+        "请在账户与安全中验证身份后修改密码",
+    )
+    display = x.get("display")
+    require(
+        isinstance(display, str) and 0 < len(display.strip()) < 70,
+        "请填写真实姓名，最多 69 个字",
+    )
     with tx() as c:
         spaces.bind(c, u)
-        if x.get("password"):
-            accounts.throttle("password" + u["id"])
-            accounts.factor(c, u["id"], x.get("code"))
-            a = one(c, "select pw from members where id=%s", u["id"])
-            try:
-                ph.verify(a["pw"], x.get("old", ""))
-            except Exception:
-                raise HTTPException(403, "原密码错误")
-            require(len(x["password"]) >= 12, "密码不少于 12 位")
+        if not {"team", "model", "cache"}.intersection(x):
             run(
-                c,
-                "update members set pw=%s where id=%s",
-                ph.hash(x["password"]),
-                u["id"],
+                c, "update members set display=%s where id=%s", display.strip(), u["id"]
             )
-            run(c, "delete from logins where owner=%s", u["id"])
         else:
-            require(0 < len(x["display"].strip()) < 70)
-            prefs = json.loads(
-                one(c, "select prefs from members where id=%s", u["id"])["prefs"]
-            )
             if x.get("team"):
                 governance.resolve(c, u["id"], x["team"], "team")
             if x.get("model"):
-                model(c, u["id"], x["model"])
+                governance.lock_model(c, u["id"], x["model"])
+            prefs = json.loads(
+                one(c, "select prefs from members where id=%s for update", u["id"])[
+                    "prefs"
+                ]
+            )
             if u.get("personal"):
                 for i in (x.get("team"), x.get("model")):
                     if i:
@@ -257,6 +235,7 @@ def toggle(i: str, u=U):
             409,
         )
         run(c, "update members set active=1-active where id=%s", i)
+        notices.reroute(c)
         run(c, "delete from logins where owner=%s", i)
 
 
@@ -275,11 +254,22 @@ def desk(u=U):
             roomrow["filenames"] = [f["name"] for f in json.loads(roomrow.pop("files"))]
         items = rows(
             c,
-            'select id,name,kind,rev,updated,data,cred!="" as saved from assets where owner=%s and not removed order by updated desc',
+            """select a.id,a.name,a.kind,a.rev,a.updated,a.data,a.cred!='' as saved,
+                      i.release_id
+                 from assets a left join release_installs i
+                   on i.person=a.owner and i.asset_id=a.id
+                where a.owner=%s and not a.removed order by a.updated desc""",
             u["id"],
         )
         for x in items:
             x["data"] = json.loads(x["data"])
+            if x["kind"] == "skill" and x["data"].get("native"):
+                # Only project immutable package metadata in the library.
+                old = x["data"].pop("native")
+                x["data"]["package"] = dict(
+                    {k: old[k] for k in ("files", "envelope", "root", "sha256") if k in old},
+                    executable=True, legacy=False, extras=True,
+                )
             for k in ["script", "archive", "refs", "_pin"]:
                 x["data"].pop(k, None)
         stats = []
@@ -327,26 +317,53 @@ def desk(u=U):
         )
 
 
+def _owned_asset_for_update(c, owner, i, kind=None):
+    check(
+        one(
+            c,
+            "select id from assets where owner=%s and id=%s and not removed for update",
+            owner,
+            i,
+        ),
+        "配置不存在、已删除或不是你创建的，无法编辑或删除",
+        409,
+    )
+    return asset(c, owner, i, kind)
+
+
 @app.post("/api/assets")
 def save(x: dict, u=U):
-    kind = x["kind"]
+    kind = x.get("kind")
     i = x.get("id")
-    name = str(x["name"]).strip()
+    name = str(x.get("name") or "").strip()
     o = u["id"]
     require(0 < len(name) <= 110, "请填写名称")
+    require(isinstance(x.get("data"), dict), "请填写配置")
+    key = ""
+    if kind == "model":
+        require(isinstance(x.get("key", ""), str), "请检查 API Key")
+        key = x.get("key", "").strip()
+        x = dict(x, key=key)
     with tx() as c:
         spaces.bind(c, u)
-        old = asset(c, o, i, kind) if i else None
-        check(not old or not old["data"].get("grant"))
+        old = _owned_asset_for_update(c, o, i, kind) if i else None
+        check(not old or not old["data"].get("grant"), "不能编辑他人共享的模型连接")
+        if old and kind == "model":
+            check(
+                x.get("rev", old["rev"]) == old["rev"],
+                "模型连接已更改，请刷新后重新编辑",
+                409,
+            )
+            require(key or old["cred"], "此连接未保存密钥，请填写 API Key")
+            governance.idle_model_refs(c, old)
         d = clean(c, o, kind, x, old and old["data"])
         if (
             old
             and old["data"].get("_pin")
-            and old["data"]["url"] == d.get("url")
-            and old["data"]["protocol"] == d.get("protocol")
+            and old["data"].get("url") == d.get("url")
+            and old["data"].get("protocol") == d.get("protocol")
         ):
             d["_pin"] = old["data"]["_pin"]
-        key = x.get("key", "").strip() if kind == "model" else ""
         if old:
             run(
                 c,
@@ -367,7 +384,8 @@ def save(x: dict, u=U):
 @app.delete("/api/assets/{i}")
 def delete(i: str, u=U):
     with tx() as c:
-        a = asset(c, u["id"], i)
+        spaces.bind(c, u)
+        a = _owned_asset_for_update(c, u["id"], i)
         q = "select a.name from assets a join (select team_id parent_id,expert_id child_id from team_experts union all select expert_id,skill_id from expert_skills) z on z.parent_id=a.id where z.child_id=%s and not a.removed limit 1"
         z = one(c, q, i)
         if z:
@@ -380,15 +398,23 @@ def delete(i: str, u=U):
             ),
             "请先撤销相关分享",
         )
-        run(c, "update model_grants set revoked=%s where connection_id=%s", now(), i)
         if a["kind"] == "model":
-            for t in rows(
+            refs = governance.idle_model_refs(c, a)
+            for grant in rows(
                 c,
-                "select snap,status from rooms where owner=%s and status in ('running','answering','paused')",
+                "select id from model_grants where connection_id=%s and issuer=%s and revoked is null for update",
+                i,
                 u["id"],
             ):
-                require(i not in t["snap"], "会话正在使用该连接")
-        run(c, "update shares set state='revoked' where asset=%s", i)
+                governance.revoke(c, u["id"], grant["id"])
+            governance.clear_model_defaults(c, refs)
+            run(c, "delete from model_connections where id=%s and owner=%s", i, u["id"])
+        run(
+            c,
+            "update shares set state='revoked' where asset=%s and owner=%s",
+            i,
+            u["id"],
+        )
         run(c, "update assets set removed=1,cred='',data='{}' where id=%s", i)
         trace("asset.delete", id=i, kind=a["kind"])
         return {"deleted": i}
@@ -396,63 +422,80 @@ def delete(i: str, u=U):
 
 @app.post("/api/test/{i}")
 def test(i: str, u=U):
-    from runner import invoke, Fault
+    from provider5 import invoke, Fault
 
     try:
-        invoke(u["id"], i, [{"role": "user", "content": "Only reply OK"}], workspace=u)
+        return invoke(
+            u["id"], i, [{"role": "user", "content": "Only reply OK"}],
+            workspace=u, probe=True,
+        )
     except Fault as e:
         raise HTTPException(422, str(e))
+
+
+def _import_skills(source, u):
+    items = unpack(source)
     with tx() as c:
-        return one(
-            c,
-            "select actual,tokens,elapsed from calls where owner=%s and room='' order by ts desc limit 1",
-            u["id"],
-        )
+        result = [create(c, u["id"], "skill", name, data) for name, data in items]
+    for i, (_, data) in zip(result, items):
+        meta = data["package"]
+        trace("skill.import", skill=i, files=meta["files"], sha256=meta["sha256"],
+              legacy=meta["legacy"], executable=meta["executable"])
+    return result
 
 
 @app.post("/api/import")
 def upload(file: UploadFile, u=U):
-    raw = file.file.read(5200000)
-    require(len(raw) <= 5000000)
-    with tx() as c:
-        try:
-            items = list(unpack(raw))
-            if not spaces.original(c, u["id"]):
-                require(
-                    not any(v.get("script") for k, v in items),
-                    "公开注册账号暂不支持脚本执行",
-                )
-            return [create(c, u["id"], "skill", k, v) for k, v in items]
-        except ValueError as exc:
-            raise HTTPException(
-                422, "Skill 清单无效" if len(str(exc)) > 120 else str(exc)
-            ) from None
-        except (zipfile.BadZipFile, UnicodeError, RuntimeError):
-            raise HTTPException(422, "无法读取 ZIP 或 SKILL.md")
+    return _accept_skill_upload(file, u)
+
+
+@app.post("/api/import/chunks/{upload_id}")
+def upload_chunk(upload_id: str, file: UploadFile, offset: int = 0, last: bool = False, u=U):
+    return _accept_skill_upload(file, u, upload_id, offset, last)
+
+
+def _accept_skill_upload(file, u, upload_id="", offset=0, last=False):
+    # File uploads are already spooled by Starlette. Avoid retaining their
+    # bytes in the database or copying the whole multipart body into memory.
+    try:
+        if upload_id:
+            with skill_packages.upload_part(
+                u["id"], upload_id, offset, file.file, last
+            ) as stream:
+                return _import_skills(stream, u) if last else {"offset": stream.tell()}
+        return _import_skills(file.file, u)
+    except ValueError as exc:
+        raise HTTPException(
+            422, "Skill 清单无效" if len(str(exc)) > 120 else str(exc)
+        ) from None
+    except (zipfile.BadZipFile, RuntimeError, RecursionError, EOFError):
+        raise HTTPException(422, "无法读取 ZIP 或 SKILL.md") from None
+    except OSError:
+        raise HTTPException(507, "工作区存储不足，请释放空间或稍后重试") from None
 
 
 @app.get("/api/zip/{i}")
 def archive(i: str, u=U, format: str = "original"):
+    from tempfile import TemporaryFile
+
     with tx() as c:
         d = asset(c, u["id"], i, "skill")["data"]
-    b = io.BytesIO()
-    with zipfile.ZipFile(b, "w") as z:
-        z.writestr(d.get("entry", "SKILL.md"), d["prompt"])
-        require(format in ("original", "4.2", "4.3"))
-        files = dict(d.get("archive", {}))
-        if format != "original":
-            manifest = files.pop("factuality.json", None) or files.get(
-                "facutality.json"
-            )
-            files.pop("facutality.json", None)
-            if manifest:
-                files["facutality.json" if format == "4.2" else "factuality.json"] = (
-                    manifest
-                )
-        for n, t in files.items():
-            z.writestr(n, base64.b64decode(t))
-    return Response(
-        b.getvalue(),
+    # Never accept a digest from the client. Access is restricted to the
+    # authorized immutable resource, including its exact original filename tree.
+    path = skill_packages.download_path(d, format)
+    if path:
+        check(path.is_file(), "归档文件不可用，请恢复原始文件", 409)
+        return FileResponse(path, media_type="application/zip", filename="skill.zip")
+
+    def chunks():
+        with TemporaryFile(dir="/store") as f:
+            skill_packages.write_export(d, format, f)
+            f.seek(0)
+            while block := f.read(skill_packages.CHUNK):
+                yield block
+
+    return StreamingResponse(
+        chunks(),
         media_type="application/zip",
         headers={"Content-Disposition": "attachment; filename=skill.zip"},
     )
@@ -571,7 +614,7 @@ def start_room(
     u=U,
 ):
     require(
-        0 < len(goal.strip()) <= 12000
+        0 < len(goal.strip()) <= 131072
         and len(files) <= 8
         and re.fullmatch("[a-z0-9-]{20,36}", cmd)
     )
@@ -600,6 +643,13 @@ def start_room(
                 "当前模型不能读图，请切换视觉模型",
             )
         with tx() as c:
+            # Uploads happen outside the transaction. Validate the exact
+            # revisions again before making the room visible to workers.
+            spaces.bind(c, u)
+            for ref, rev in sorted(
+                {(p["model"], p["modelRev"]) for p in [t["host"]] + t["experts"]}
+            ):
+                governance.lock_model(c, u["id"], ref, rev)
             run(
                 c,
                 "insert into rooms(id,owner,title,goal,snap,files,status,updated) values(%s,%s,%s,%s,%s,%s,'running',%s)",
@@ -626,6 +676,7 @@ def start_room(
                 if u.get("personal")
                 else u.get("space", governance.group(c, u["id"])),
             )
+            run(c, "insert into review_gates(room,stage) values(%s,'independent')",r)
             if connection:
                 run(c, "insert into room_model_selection values(%s,%s)", r, connection)
             for p in [t["host"]] + t["experts"]:
@@ -648,11 +699,89 @@ def start_room(
     return dict(id=r)
 
 
+def room_readers(c, r):
+    return rows(
+        c,
+        """select m.id,m.name,m.display,m.active
+        from room_readers rr join members m on m.id=rr.person
+        where rr.room=%s order by rr.ts desc""",
+        r,
+    )
+
+
+@app.get("/api/rooms/{r}/sharing")
+def sharing(r: str, u=U):
+    with tx() as c:
+        room(c, u, r, True)
+        return room_readers(c, r)
+
+
+@app.post("/api/rooms/{r}/sharing")
+def share_room(r: str, x: dict, u=U):
+    with tx() as c:
+        room(c, u, r, True)
+        action = x.get("action")
+        require(action in ("find", "share", "revoke"))
+        if action == "revoke":
+            target = x.get("id")
+            require(isinstance(target, str) and re.fullmatch("[a-f0-9]{24}", target))
+            run(c, "delete from room_readers where room=%s and person=%s", r, target)
+            notices.revoke(c, r, target)
+            return room_readers(c, r)
+        name = x.get("name")
+        require(isinstance(name, str) and 0 < len(name.strip()) <= 64)
+        target = one(
+            c,
+            "select id,name,display,lvl from members where name=%s and active=1 for update",
+            name.strip(),
+        )
+        message = "未找到可分享的用户，请核对用户名和所属课题组"
+        require(target, message)
+        require(target["id"] != u["id"], "无需分享给自己")
+        domain = c.fac_space
+        if domain not in (PERSONAL, None) and target["lvl"] != 0:
+            require(
+                one(
+                    c,
+                    """select 1 from group_members where gid=%s and person=%s
+                    and active=1 for update""",
+                    domain,
+                    target["id"],
+                ),
+                message,
+            )
+        if action == "find":
+            return {k: target[k] for k in ("id", "name", "display")}
+        require(x.get("id") == target["id"], "接收人已变更，请重新确认")
+        run(
+            c,
+            """insert into room_readers(room,person,ts) values(%s,%s,%s)
+              on duplicate key update ts=ts""",
+            r,
+            target["id"],
+            now(),
+        )
+        notices.send(c, target["id"], "room", r, domain)
+        return room_readers(c, r)
+
+
+@app.get("/api/rooms/{r}/access")
+def check_room_access(r: str, u=U):
+    with tx() as c:
+        room(c, u, r, access_only=True)
+        return {"ok": True}
+
+
 @app.get("/api/rooms/{r}")
 def detail(r: str, u=U):
     with tx() as c:
         a = room(c, u, r)
-        a["personal"] = is_personal(c, r)
+        a["grouped"] = c.fac_space not in (None, PERSONAL)
+        a["personal"] = c.fac_space == PERSONAL or (
+            c.fac_space is None
+            and a["owner"] != u["id"]
+            and (u.get("personal") or u["lvl"] != 0)
+        )
         a["files"] = json.loads(a["files"])
         t = json.loads(a.pop("snap"))
         a["team"] = t["name"]
@@ -660,7 +789,9 @@ def detail(r: str, u=U):
             dict(id=p["id"], name=p["name"], skills=[s["name"] for s in p["skills"]])
             for p in [t["host"]] + t["experts"]
         ]
-        a["cards"] = deliveries.summaries(c, r)
+        sealed = deliveries.sealed(c,r)
+        a["cards"] = deliveries.project(deliveries.summaries(c, r),sealed)
+        a["native"] = [] if sealed else output_api.summaries(c, r)
         a["batches"] = rows(
             c,
             "select agent id,name,actor from review_deliveries where room=%s order by ts",
@@ -673,6 +804,8 @@ def detail(r: str, u=U):
         a["events"] = rows(c, "select * from timeline where room=%s order by seq", r)
         for e in a["events"]:
             e["meta"] = json.loads(e["meta"])
+            if a["owner"] != u["id"]:
+                e["meta"].pop("request", None)
         a["calls"] = rows(
             c,
             "select id,actor,step,model,actual,state,tokens,elapsed,receipt,details,ts from calls where room=%s order by ts",
@@ -680,49 +813,23 @@ def detail(r: str, u=U):
         )
         for b in a["calls"]:
             b["details"] = json.loads(b["details"])
+        if a["owner"] != u["id"]:
+            a.pop("connection", None)
+            for b in a["calls"]:
+                b.pop("receipt", None)
+                b["details"] = {
+                    k: b["details"].get(k) for k in ("protocol", "input", "output")
+                }
+        elif a["connection"]:
+            try:
+                model(c, u["id"], a["connection"])
+            except HTTPException:
+                # The immutable historical snapshot can outlive the connection.
+                a["connection"] = ""
         a["reports"] = rows(
             c, "select * from outputs where room=%s order by version desc", r
         )
         return a
-
-
-@app.post("/api/rooms/{r}/feed")
-async def feed(r: str, x: dict, req: Request, u=U):
-    with tx() as c:
-        room(c, u, r)
-
-    async def stream():
-        def evt(typ, **d):
-            return "data: " + dump(dict(type=typ, **d)) + "\n\n"
-
-        ids = dict(threadId=x.get("threadId", r), runId=x.get("runId", uid()))
-        yield evt("RUN_STARTED", **ids)
-        last = 0
-        for i in range(230):
-            with tx() as c:
-                user(c, req.cookies.get("fac4"))
-                a = room(c, u, r)
-                seq = one(c, "select max(seq) n from timeline where room=%s", r)["n"]
-                rev = one(c, "select sum(rev) n from deliveries where room=%s", r)["n"]
-            current = (seq, int(rev or 0))
-            if current != last:
-                last = current
-                yield evt(
-                    "STATE_SNAPSHOT",
-                    snapshot=dict(
-                        room=r, seq=seq, revision=current[1], status=a["status"]
-                    ),
-                )
-            elif i % 20 == 0:
-                yield ": keepalive\n\n"
-            if a["status"] not in ["running", "paused", "answering"]:
-                break
-            await asyncio.sleep(0.55)
-        yield evt("RUN_FINISHED", **ids)
-
-    return StreamingResponse(
-        stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
-    )
 
 
 @app.get("/api/rooms/{r}/files/{f}")
@@ -790,7 +897,7 @@ def command(r: str, x: dict, u, files=None):
         require(re.fullmatch("[a-z0-9-]{20,36}", i))
         if one(c, "select id from jobs where id=%s", i):
             return {"ok": True, "duplicate": True}
-        if op in ["note", "rename", "delete", "pause", "resume", "stop", "retry"]:
+        if op in ["compact", "note", "rename", "delete", "pause", "resume", "stop", "retry"]:
             run(
                 c,
                 "insert into jobs values(%s,%s,'control','{}','done',%s)",
@@ -798,14 +905,19 @@ def command(r: str, x: dict, u, files=None):
                 r,
                 now(),
             )
+        if op == "compact":
+            snap=json.loads(a["snap"])
+            seat=check(next((p for p in [snap["host"],*snap["experts"]] if p["id"]==x.get("text")),None))
+            emit(c,r,"compact.request",seat["name"],"将在本席下次发言前压缩历史",seat=seat["id"])
+            return {"ok":True}
         if op == "note":
             f = check(
                 next((f for f in json.loads(a["files"]) if f["id"] == x["file"]), None)
             )
             require(
-                0 < len(x["text"]) <= 2400
+                0 < len(x["text"]) <= 131072
                 and 1 <= x["page"] <= f["pages"]
-                and len(x.get("quote", "")) <= 8000
+                and len(x.get("quote", "")) <= 131072
             )
             require(
                 1 <= len(x["rects"]) <= 150
@@ -831,6 +943,7 @@ def command(r: str, x: dict, u, files=None):
             run(c, "update rooms set title=%s where id=%s", x["text"], r)
         elif op == "delete":
             require(s not in ["running", "answering", "paused"], "请先停止任务")
+            run(c, "delete from room_readers where room=%s", r)
             run(c, "update rooms set removed=1 where id=%s", r)
         elif op in ["pause", "resume", "stop"]:
             require(
@@ -842,6 +955,12 @@ def command(r: str, x: dict, u, files=None):
                 }[op],
                 "当前状态不允许此操作",
             )
+            if op == "resume" and one(c, "select id from jobs where room=%s and state='queued' and kind='start'", r):
+                from workspace_resume import archive_path
+                check(not one(c, "select id from calls where room=%s and state in ('unknown','sending')", r),
+                      "暂停前有未确认的请求，无法自动续跑", 409)
+                for row in rows(c, "select id from native_runs where room=%s and json_unquote(json_extract(meta,'$.state'))='running'", r):
+                    check(archive_path(row["id"]).is_file(), "缺少工作目录存档。已保留原有结果，未执行任何请求", 409)
             status = {"pause": "paused", "resume": "running", "stop": "stopped"}[op]
             run(c, "update rooms set status=%s where id=%s", status, r)
             if op == "stop":
@@ -863,12 +982,24 @@ def command(r: str, x: dict, u, files=None):
                 status=status,
             )
         elif op == "retry":
+            if x.get("partial"):
+                require(one(c,"select room from review_gates where room=%s and stage='blocked'",r))
+                run(c,"update review_gates set partial=1 where room=%s",r)
             require(s == "failed", "只允许恢复失败的任务")
+            from model_transport import unsent
+            pending = rows(c,
+                "select id, step, state, receipt, tokens, details from calls "
+                "where room=%s and state not in ('ok','empty','not_sent') "
+                "and not (state='failed' and coalesce(json_unquote(json_extract(details,'$.error_type')),'')='ContextOverflow') for update", r)
             check(
-                not one(c, "select id from calls where room=%s and state!='ok'", r),
+                all(unsent(x) for x in pending),
                 "有未确认的调用，禁止自动重复扣费",
                 409,
             )
+            for previous in pending:
+                run(c, "update calls set state='not_sent', step=concat('not-sent-', id), "
+                    "details=json_set(details,'$.attempted_step',%s) where id=%s",
+                    previous["step"],previous["id"])
             run(c, "update jobs set state='queued' where room=%s and kind='start'", r)
             run(c, "update rooms set status='running' where id=%s", r)
             emit(
@@ -881,7 +1012,7 @@ def command(r: str, x: dict, u, files=None):
             )
         else:
             msg = x.get("text", "").strip()
-            require(op in ["say", "check", "supplement"] and 0 < len(msg) <= 6000)
+            require(op in ["say", "check", "supplement"] and 0 < len(msg) <= 131072)
             require(s in ["running", "paused", "complete"], "请等待当前回复")
             if op == "supplement":
                 require(s == "complete")
@@ -891,7 +1022,10 @@ def command(r: str, x: dict, u, files=None):
                 else "insert"
             )
             x = governance.prepare(c, a, x, files or [], kind)
-            if kind != "insert":
+            post = kind=="insert" and one(c,"select room from review_gates where room=%s and stage='summary'",r)
+            if post:
+                kind = "post"
+            if kind not in ("insert","post"):
                 require(1 <= int(x.get("version") or a["version"]) <= a["version"])
                 run(c, "update rooms set status='answering' where id=%s", r)
             run(
@@ -910,6 +1044,7 @@ def command(r: str, x: dict, u, files=None):
                 u["display"],
                 "@" + x["actor"] + " " + msg,
                 cmd=i,
+                target=x["target"],target_name=x["actor"],
                 phase=kind,
                 model=x["model"],
                 skills=x["skills"],
@@ -917,5 +1052,8 @@ def command(r: str, x: dict, u, files=None):
             )
         return {"ok": True}
 
+
+import meeting_feed
+app.include_router(meeting_feed.router(U, command))
 
 app.mount("/", StaticFiles(directory="ui/dist", html=True))

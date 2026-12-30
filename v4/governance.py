@@ -1,18 +1,20 @@
 """Workspace policy. An asset ID is private. A published version is a separate handle."""
 
 from db import *
-import contracts, spaces
+import contracts, spaces, notices, skill_packages
 
 SCHEMA = [
     "domains(id char(24) primary key,admin_id char(24) unique,name varchar(110),active boolean default true)",
     "membership(person char(24) primary key,domain_id char(24),index(domain_id))",
+    "room_readers(room char(24),person char(24),ts bigint,primary key(room,person),index(person,room))",
     "room_domains(room char(24) primary key,domain_id char(24),index(domain_id))",
     "asset_versions(id char(24) primary key,asset_id char(24),rev int,kind varchar(12),name varchar(120),spec longtext,unique(asset_id,rev))",
     "team_experts(team_id char(24),expert_id char(24),pos int,primary key(team_id,expert_id),unique(team_id,pos),index(expert_id))",
     "expert_skills(expert_id char(24),skill_id char(24),pos int,primary key(expert_id,skill_id),unique(expert_id,pos),index(skill_id))",
     "model_connections(id char(24) primary key,owner char(24),rev int,vision bool,index(owner))",
     "resource_grants(id char(24) primary key,issuer char(24),asset_id char(24),audience varchar(16),target char(24),ts bigint,revoked bigint,index(target,revoked),index(asset_id))",
-    "published_items(grant_id char(24),handle char(24),version_id char(24),links text,primary key(grant_id,handle),unique(handle),index(version_id))",
+    "published_items(grant_id char(24),handle char(24),version_id char(24),links longtext,primary key(grant_id,handle),unique(handle),index(version_id))",
+    "grant_cards(handle char(24) primary key,publisher varchar(60),description varchar(200))",
     "model_grants(id char(24) primary key,issuer char(24),connection_id char(24),audience varchar(16),target char(24),ts bigint,revoked bigint,index(target,revoked),index(connection_id))",
     "room_model_selection(room char(24) primary key,connection_id char(24))",
     "job_actors(job char(36),actor char(24),connection_id char(24),rev int,profile longtext,primary key(job,actor))",
@@ -79,15 +81,22 @@ def index_asset(c, i):
 
 
 def migrate():
-    import plaza, identity, accounts
+    import plaza, identity, accounts, mailauth
 
     with tx() as c:
         for q in (
-            SCHEMA + plaza.SCHEMA + identity.SCHEMA + spaces.SCHEMA + accounts.SCHEMA
+            SCHEMA
+            + plaza.SCHEMA
+            + notices.SCHEMA
+            + identity.SCHEMA
+            + spaces.SCHEMA
+            + accounts.SCHEMA
+            + mailauth.SCHEMA
         ):
             run(c, "create table if not exists " + q)
     with tx() as c:
         spaces.seed(c)
+        plaza.migrate(c)
         if one(c, "select * from upgrade_log where version='4.2'"):
             return
         membership(c)
@@ -227,31 +236,32 @@ def publish(c, u, x):
     is_model = a["kind"] == "model"
     aud = x["audience"]
     target = x.get("target", "")
-    require(aud in ("domain", "user", "all"))
+    require(aud in ("domain", "user"), "全站分享请使用公开发布")
     space = u.get("space")
     check(not u.get("personal"))
     if aud == "domain":
         check(one(c, "select id from domains where id=%s and active=1", target))
-        if "space" in u and space != target:
-            check(
-                u["lvl"] == 0
-                or (not is_model and spaces.original(c, o) and group(c, o) == space)
-            )
+        if "space" in u:
+            check(space == target and (u["lvl"] == 0 or spaces.role(c, o, target)))
     if aud == "user":
         check(
             target != o
             and one(c, "select id from members where id=%s and active=1", target)
         )
         check(target in scope(c, u) or group(c, o) and group(c, o) == group(c, target))
-    if aud == "all":
-        check(spaces.original(c, o) and (not space or space == group(c, o)))
-        target = ""
+        if space:
+            check(spaces.role(c, target, space))
     if is_model:
         check(
             not a["data"].get("grant") and u.get("level", u["lvl"]) < 2 and aud != "all"
         )
+        lock_model(c, o, k)
         if aud == "domain":
             check(u["lvl"] == 0 or target == (space or group(c, o)))
+    else:
+        from plaza import card_metadata
+
+        metadata = card_metadata(x)
     bound = (
         (target if aud == "domain" else space)
         if "space" in u and aud != "all"
@@ -306,6 +316,8 @@ def publish(c, u, x):
             )
             links = {}
             d = item["data"]
+            if item["kind"] == "skill" and skill_packages.needs_exec(skill_packages.normalize(d)):
+                check(spaces.original(c, o), "当前账号可保管脚本包，尚未获授权执行或分享")
             if item["kind"] == "team":
                 links = dict(
                     host=freeze(d["host"]), experts=[freeze(j) for j in d["experts"]]
@@ -323,7 +335,25 @@ def publish(c, u, x):
             )
             return handles[key]
 
-        freeze(k)
+        root = freeze(k)
+        # A handle belongs to one frozen grant. No metadata is copied into the
+        # execution spec, its dependencies or other grants of the same asset.
+        if metadata:
+            run(
+                c,
+                "insert into grant_cards(handle,publisher,description) values(%s,%s,%s)",
+                root,
+                metadata.get("publisher"),
+                metadata.get("description"),
+            )
+    notices.share(
+        c,
+        o,
+        "model" if is_model else "resource",
+        g,
+        bound or (target if aud == "domain" else group(c, o)),
+        target if aud == "user" else None,
+    )
     trace("grant.publish", kind=a["kind"], scope=aud, grant=g)
     return dict(id=g)
 
@@ -337,6 +367,7 @@ def revoke(c, o, i):
             o,
             i,
         ).rowcount:
+            notices.revoke(c, i)
             trace("grant.revoke", grant=i)
             return {"ok": True}
     check(False)
@@ -350,9 +381,134 @@ def shared_model(c, o, i):
     return a
 
 
+def lock_model(c, owner, ref, rev=None):
+    """Serialize new uses with changes to the underlying, possibly shared, asset."""
+    from resources import model
+
+    a = model(c, owner, ref)
+    current = one(
+        c,
+        "select rev from assets where id=%s and owner=%s and not removed for update",
+        a["id"],
+        a["owner"],
+    )
+    check(
+        current and (rev is None or current["rev"] == rev),
+        "模型连接已删除或更改，请刷新后重新选择",
+        409,
+    )
+    if a["id"] != ref:
+        # A legacy share has a separately removable local handle. A modern
+        # grant has no local asset and must still be valid after the lock wait.
+        if not one(c, "select id from model_grants where id=%s for update", ref):
+            one(c, "select id from assets where id=%s and owner=%s for update", ref, owner)
+        model(c, owner, ref)
+
+
+def idle_model_refs(c, a):
+    """The caller holds the source asset lock until its update or removal commits."""
+    refs = {a["id"]}
+    refs.update(
+        g["id"]
+        for g in rows(
+            c,
+            "select id from model_grants where connection_id=%s and issuer=%s",
+            a["id"],
+            a["owner"],
+        )
+    )
+    refs.update(
+        g["id"]
+        for g in rows(
+            c,
+            """select a.id from shares s join assets a on a.owner=s.target
+           and json_unquote(json_extract(a.data,'$.grant'))=s.id
+           where s.asset=%s and s.owner=%s and a.kind='model' and not a.removed""",
+            a["id"],
+            a["owner"],
+        )
+    )
+    message = "有会话正在使用此模型连接，请等待任务结束或先停止任务后再编辑或删除"
+    # A follow-up or interjection may have its own one-off connection.
+    check(
+        not one(
+            c,
+            """select 1 from job_actors p join jobs j on j.id=p.job join rooms r on r.id=j.room
+           where p.connection_id in %s and j.state in ('queued','working')
+           and r.status in ('running','paused','answering') and not r.removed limit 1""",
+            list(refs),
+        ),
+        message,
+        409,
+    )
+    # Older rooms may have no job_actors. Read only the model references,
+    # never participants' prompts or reports. A completed start job's models
+    # need not be locked during a follow-up on a different connection.
+    for row in rows(
+        c,
+        """select json_extract(r.snap,'$.host.model','$.experts[*].model') models,
+                  s.connection_id from rooms r left join room_model_selection s on s.room=r.id
+           where not r.removed and r.status in ('running','paused','answering')
+           and not exists (select 1 from jobs j join job_actors p on p.job=j.id
+             where j.room=r.id and j.state in ('queued','working') and j.kind!='insert')""",
+    ):
+        active = json.loads(row["models"] or "[]") + [row["connection_id"]]
+        check(not any(i and i.lower() in refs for i in active), message, 409)
+    return refs
+
+
+def clear_model_defaults(c, refs):
+    """Remove obsolete references without touching team, cache or room history."""
+    run(c, "delete from room_model_selection where connection_id in %s", list(refs))
+    for member in rows(
+        c,
+        "select id,prefs from members where prefs regexp %s for update",
+        "|".join(refs),
+    ):
+        prefs = json.loads(member["prefs"])
+        changed = False
+        for scope in [
+            prefs,
+            prefs.get("personal", {}),
+            *prefs.get("group_defaults", {}).values(),
+        ]:
+            if str(scope.get("model") or "").lower() in refs:
+                scope.pop("model")
+                changed = True
+            legacy = scope.get("legacy", {})
+            for expert, ref in list(legacy.items()):
+                if str(ref).lower() in refs:
+                    del legacy[expert]
+                    changed = True
+        if changed:
+            run(c, "update members set prefs=%s where id=%s", dump(prefs), member["id"])
+
+
+def shared_description(item, names):
+    # Use only the names and links available to this recipient. A shared Skill's
+    # prompt, files and execution details are deliberately absent from the desk.
+    data = item["data"]
+    if item["kind"] == "team":
+        host = names[data["host"]]
+        experts = "、".join(names[i] for i in data["experts"])
+        text = f"主持人为{host}，{experts}参与，最多审查 {data['rounds']} 轮。"
+    elif item["kind"] == "expert":
+        skills = "、".join(names[i] for i in data["skills"])
+        text = f"使用 {skills} 执行审查。"
+    else:
+        text = "共享的审查指令，可在会话中输入 / 调用。"
+    return text if len(text) <= 200 else text[:199] + "…"
+
+
 def catalog(c, u, items):
     o = u["id"]
     dom = u.get("space", group(c, o))
+    domains = (
+        rows(c, "select id,name from domains where active=1 order by name")
+        if spaces.original(c, o)
+        else spaces.choices(c, u)
+    )
+    group_name = next((d["name"] for d in domains if d["id"] == dom), "本课题组")
     for a in items:
         if a["kind"] == "expert":
             a["data"].pop("model", None)
@@ -388,14 +544,28 @@ def catalog(c, u, items):
                     and dom != group(c, o)
                 ):
                     continue
-                grants.append(
-                    dict(
-                        id=g["id"],
-                        asset=g[col],
-                        audience=g["audience"],
-                        target=g["target"],
-                    )
+                grant = dict(
+                    id=g["id"],
+                    asset=g[col],
+                    audience=g["audience"],
+                    target=g["target"],
                 )
+                if table == "resource_grants":
+                    # Manage exactly the shared version, even after a local edit.
+                    grant.update(
+                        one(
+                            c,
+                            "select v.kind,v.name as title,v.rev as version,"
+                            "m.publisher,m.description from published_items p "
+                            "join asset_versions v on v.id=p.version_id "
+                            "left join grant_cards m on m.handle=p.handle "
+                            "where p.grant_id=%s and v.asset_id=%s",
+                            g["id"],
+                            g[col],
+                        )
+                        or {}
+                    )
+                grants.append(grant)
                 continue
             if not allowed(c, o, g, table == "model_grants"):
                 continue
@@ -418,45 +588,62 @@ def catalog(c, u, items):
                     )
                 )
             else:
-                for p in rows(
-                    c, "select handle from published_items where grant_id=%s", g["id"]
-                ):
-                    a = resolve(c, o, p["handle"])
+                local = dom and (
+                    dom == group(c, g["issuer"]) or spaces.role(c, g["issuer"], dom)
+                )
+                if g["audience"] == "all":
+                    source, scope_name = "全组织", "organization"
+                elif g["audience"] == "user":
+                    source, scope_name = "定向分享", "direct"
+                elif local or (dom and g["target"] == dom):
+                    source, scope_name = "本域", "group"
+                else:
+                    source, scope_name = "跨域", "external"
+                cards = rows(
+                    c,
+                    """select p.handle,v.name,m.publisher,m.description,
+                (select r.id from releases r where r.source_id=v.asset_id and r.state='public'
+                   and json_extract(r.body,'$.resources[last].revision')=v.rev order by r.version desc limit 1) listed
+                 from published_items p """
+                    "join asset_versions v on v.id=p.version_id "
+                    "left join grant_cards m on m.handle=p.handle where p.grant_id=%s",
+                    g["id"],
+                )
+                names = {p["handle"]: p["name"] for p in cards}
+                for card in cards:
+                    a = resolve(c, o, card["handle"])
+                    a.pop("issuer", None)
                     if a["kind"] == "skill":
                         a["data"] = {}
-                    a["source"] = (
-                        "本域"
-                        if dom
-                        and (
-                            dom == group(c, g["issuer"])
-                            or g["target"] == dom
-                            or spaces.role(c, g["issuer"], dom)
-                        )
-                        else ("全组织" if g["audience"] == "all" else "跨域")
+                    a.update(
+                        publicVersion=card["listed"],
+                        source=source,
+                        scope=scope_name,
+                        publisher=card["publisher"]
+                        or (group_name if local else "组织成员"),
+                        description=card["description"] or shared_description(a, names),
                     )
                     items.append(a)
-    return dict(
-        grants=grants,
-        domain=dom,
-        domains=rows(c, "select id,name from domains where active=1 order by name")
-        if spaces.original(c, o)
-        else spaces.choices(c, u),
-    )
+    return dict(grants=grants, domain=dom, domains=domains)
 
 
 def skill(c, o, j):
     a = resolve(c, o, j, "skill")
-    s = a["data"]
-    check(not s.get("script") or spaces.original(c, o), "新注册成员暂不支持执行脚本")
+    s = skill_packages.normalize(a["data"])
+    if skill_packages.needs_exec(s):
+        check(spaces.original(c, o), "当前账号仅可保管此包，执行脚本需授权")
+    # Frozen references carry the original content digest, not the whole archive.
+    extra = {"package": s["package"]} if s.get("package") else {}
     return dict(
         id=j,
         name=a["name"],
         rev=a["rev"],
         prompt=s["prompt"],
         refs=s.get("refs", {}),
-        hash=sha(dump([s["prompt"], s.get("archive", {})])),
+        hash=sha(dump([s["prompt"], extra or s.get("archive", {})])),
         script=s.get("script", ""),
         archive=s.get("archive", {}) if s.get("script") else {},
+        **extra,
     )
 
 
@@ -526,6 +713,9 @@ def private_profile(c, o, p):
 
 def authorize(c, o, p):
     check(one(c, "select id from members where id=%s and active=1", o), "账号已停用")
+    p["skills"] = [skill_packages.normalize(s) for s in p["skills"]]
+    if any(map(skill_packages.needs_exec, p["skills"])):
+        check(spaces.original(c, o), "当前账号执行脚本需授权")
     for i in [p.get("source_id", p["id"]), p.get("team_id")] + [
         s["id"] for s in p["skills"]
     ]:
@@ -550,10 +740,12 @@ def bind(c, o, p, connection, extra=()):
     m = model(c, o, connection)
     p.update(model=connection, modelRev=m["rev"], vision=bool(m["data"].get("vision")))
     require(isinstance(extra, list) or not extra, "技能列表无效")
+    seen = {s["id"] for s in p["skills"]}
     for i in extra:
-        if not any(s["id"] == i for s in p["skills"]):
+        require(isinstance(i, str), "请选择有效的 Skill")
+        if i not in seen:
             p["skills"].append(skill(c, o, i))
-    require(len(p["skills"]) <= 16, "单次最多 16 个技能")
+            seen.add(i)
     contracts.initial({"skills": p["skills"]}, [])
     authorize(c, o, p)
     return p
@@ -717,6 +909,7 @@ def prepare(c, a, x, files, kind):
         or p.get("model")
         or t["host"]["model"]
     )
+    lock_model(c, o, ref)
     if x.get("keep"):
         run(c, "replace into room_model_selection values(%s,%s)", r, ref)
     bind(c, o, p, ref, x.get("skills", []))

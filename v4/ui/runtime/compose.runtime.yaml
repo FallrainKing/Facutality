@@ -1,0 +1,14 @@
+services:
+  runtime:
+    image: factuality-runtime:5
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    pids_limit: 120
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3900/health').then(r=>process.exit(r.ok ? 0 : 1))"]
+      interval: 20s
+      timeout: 4s
+      retries: 3

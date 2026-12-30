@@ -238,9 +238,10 @@ onBeforeUnmount(() => {
   window.removeEventListener("pointerdown", outside);
   while (files.value.length) remove(0);
 });
+const size = computed(() => Array.from(text.value || "").length);
 const ready = computed(
   () =>
-    !props.busy &&
+    size.value <= 131072 && !props.busy &&
     props.room?.status !== "answering" &&
     !!(text.value.trim() || files.value.length || picked.value.length),
 );
@@ -259,6 +260,7 @@ function send() {
     body += "\n请对照材料列出一致和冲突之处，并标注原文。";
   if (picked.value.includes("列出缺口"))
     body += "\n请列出未核实事项和缺少的材料。";
+  if (Array.from(body).length > 131072) return emit("notify","加入所选方法后超过 131,072 字，请分段发送");
   const payload = {
     op: action.value,
     text: body,
@@ -311,20 +313,24 @@ function send() {
         }}</small>
         <button
           v-for="(o, i) in options"
+          :key="o.id"
           type="button"
           :class="{ hot: index === i }"
           @mouseenter="index = i"
           @mousedown.prevent
           @click="choose(o)"
         >
-          {{ o.name }}<small>{{ o.info }}</small>
+          {{ o.name
+          }}<small>{{
+            pop === "skill" && picked.includes(o.id) ? "已选" : o.info
+          }}</small>
         </button>
         <small v-if="!options.length">暂无匹配</small>
         <label class="check" v-if="room && pop === 'model'"
           ><input type="checkbox" v-model="keep" />设为本会话默认</label
         >
       </div>
-      <div class="row wrap">
+      <div class="row wrap selections">
         <button type="button" v-if="target" @click="target = ''">
           @{{ person?.name || "专家失效" }} <X />
         </button>
@@ -346,6 +352,8 @@ function send() {
           </button>
         </div>
       </div>
+      <small v-if="size>4096" :class="{danger:size>131072}">{{ size.toLocaleString() }} / 131,072 字{{ size>131072 ? "，请分段发送" : "" }}</small>
+      <small v-if="room && ['running','paused'].includes(room.status)">{{ room.events.some(e=>e.kind==='summary.start') ? '报告生成后答复' : room.events.some(e=>e.kind==='discussion.open') ? '排入讨论队列' : '独审交齐后答复' }}</small>
       <textarea
         rows="2"
         ref="box"
@@ -431,8 +439,22 @@ function send() {
   text-align: right;
 }
 .compose42 {
-  margin: 10px 24px 18px;
+  margin: 10px auto 18px;
   position: relative;
+}
+.compose42:not(.opening) {
+  width: min(var(--chat-max), 100% - 2 * var(--chat-gutter));
+}
+.compose42 .selections {
+  max-height: min(100px, 12dvh);
+  overflow-y: auto;
+}
+.selections > button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.compose42:not(.opening) textarea {
+  max-height: 25dvh;
 }
 .opening {
   margin: 18px 0;
@@ -562,8 +584,27 @@ function send() {
 .compose42 .send42:disabled {
   opacity: 0.38;
 }
+@container (max-width: 550px) {
+  .compose42:not(.opening) {
+    margin-block: 6px 10px;
+  }
+  .tools42 {
+    gap: 2px;
+  }
+  .tools42 .truncate {
+    max-width: clamp(64px, 100cqw - 322px, 140px);
+  }
+  .tools42 button {
+    padding: 4px;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .edit42 {
+    padding: 8px;
+  }
+}
 @media (max-width: 700px) {
-  .compose42 {
+  .opening {
     margin: 6px;
   }
   .tools42 {

@@ -42,6 +42,7 @@ const judges = {
 const stop = computed(() => ["stopped", "failed"].includes(props.state));
 const progress = computed(() => {
   const c = props.card;
+  if (c.sealed && c.ready) return "初稿已封存";
   if (!c.delivered)
     return stop.value
       ? "未交付"
@@ -122,13 +123,14 @@ async function locate(x, index) {
       <small v-if="card.planned">{{ card.planned }} 项检查</small>
       <small v-else>覆盖范围未统计</small>
     </header>
+    <small v-if="card.delivered && card.planned">已接收 {{card.received ?? (card.planned-card.missing)}} / {{card.planned}} · {{card.warnings.length||card.missing?'待修正':card.corrected?'修正后通过':'校验通过'}} · 待核实 {{card.uncertain}}</small>
     <p v-if="card.expert || card.legacy">
       {{ card.expert?.summary || card.legacy }}
     </p>
     <p v-else-if="!card.delivered && !stop">
-      {{ card.live.join(" · ") || "等待专家意见" }}
+      {{ card.ready ? "等待全部专家交齐" : card.live.join(" · ") || "等待专家意见" }}
     </p>
-    <div v-if="card.planned" class="meters">
+    <div v-if="card.planned && !card.sealed" class="meters">
       <div class="counts">
         <b>{{
           card.applicable
@@ -168,7 +170,7 @@ async function locate(x, index) {
       专家另有复核建议，详见依据
     </p>
     <p v-if="card.warnings.length" class="amber">{{ card.warnings[0] }}</p>
-    <footer>
+    <footer v-if="!card.sealed">
       <button class="text" @click="inspect()">
         <Files />{{ card.planned ? "查看依据" : "查看意见" }}
       </button>
@@ -273,7 +275,7 @@ async function locate(x, index) {
             附件 · {{ a.name }}　{{ a.bytes }} B
           </p>
         </div>
-        <footer>
+        <footer v-if="!card.sealed">
           <template v-if="data?.total > 12"
             ><button :disabled="loading || !offset" @click="offset -= 12">
               上一页</button

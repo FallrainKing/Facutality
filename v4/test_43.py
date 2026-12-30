@@ -122,16 +122,126 @@ def suite():
                     req.get("/api/rooms/" + pid + "/files/missing").status_code == 403
                 )
                 assert pid not in req.get("/api/desk").text
-            assert b.get("/api/rooms/" + gid).status_code == 403
-            assert (
-                admin.get("/api/rooms/" + gid).is_success
-                and supervisor.get("/api/rooms/" + gid).is_success
-            )
+            room_url = "/api/rooms/" + gid
+            readers_url = room_url + "/sharing"
+
+            def hidden(req):
+                assert gid not in req.get("/api/desk").text
+                assert not req.get("/api/metrics").json()
+                for suffix in (
+                    "",
+                    "/files/missing",
+                    "/bundle",
+                    "/access",
+                    "/checks/a",
+                    "/anchor/a/b/0",
+                    "/sharing",
+                ):
+                    assert req.get(room_url + suffix).status_code == 403
+                assert req.post(room_url + "/feed", json={}).status_code == 403
+
+            for req in (b, admin, supervisor):
+                hidden(req)
             assert [
                 x["id"] for x in a.get("/api/desk", headers=private).json()["rooms"]
             ] == [pid]
             assert a.get("/api/metrics", headers=private).json()["total"] == 1
-            assert supervisor.get("/api/metrics?person=" + owner).json()["total"] == 1
+            assert not supervisor.get("/api/metrics?person=" + owner).json()
+            assert (
+                a.post(readers_url, json=dict(action="find", name=owner)).status_code
+                == 422
+            )
+            assert (
+                a.post(
+                    readers_url, json=dict(action="share", id=manager, name=peer)
+                ).status_code
+                == 422
+            )
+            outsider = person(2)
+            assert (
+                a.post(readers_url, json=dict(action="find", name=outsider)).status_code
+                == 422
+            )
+            for req, recipient in [(b, peer), (admin, manager), (supervisor, root)]:
+                target = a.post(
+                    readers_url, json=dict(action="find", name=recipient)
+                ).json()
+                assert target["id"] == recipient
+                hidden(req)
+                share = dict(action="share", name=recipient, id=recipient)
+                for _ in range(2):
+                    assert len(a.post(readers_url, json=share).json()) == 1
+                assert req.get(room_url).is_success
+                assert "connection" not in req.get(room_url).json()
+                assert req.get(room_url + "/access").is_success
+                assert req.get(readers_url).status_code == 403
+                assert req.get("/api/desk").json()["rooms"][0]["id"] == gid
+                assert req.get("/api/metrics").json()["total"] == 1
+                assert req.post(readers_url, json=share).status_code == 403
+                assert (
+                    req.post(room_url, json=dict(op="delete", cmd=uid())).status_code
+                    == 403
+                )
+                assert (
+                    req.post(
+                        room_url, json=dict(op="say", cmd=uid(), text="hi")
+                    ).status_code
+                    == 403
+                )
+                assert not a.post(
+                    readers_url, json=dict(action="revoke", id=recipient)
+                ).json()
+                hidden(req)
+            for recipient in (peer, manager):
+                assert a.post(
+                    readers_url, json=dict(action="share", id=recipient, name=recipient)
+                ).is_success
+            a.post(readers_url, json=dict(action="revoke", id=peer)).raise_for_status()
+            hidden(b)
+            assert admin.get(room_url).is_success
+            a.post(
+                readers_url, json=dict(action="revoke", id=manager)
+            ).raise_for_status()
+            hidden(admin)
+            legacy = uid()
+            run(
+                c,
+                "insert into rooms(id,owner,title,goal,snap,files,status,updated) select %s,%s,title,goal,snap,files,status,updated from rooms where id=%s",
+                legacy,
+                root,
+                gid,
+            )
+            run(c, "insert into room_domains values(%s,null)", legacy)
+            legacy_url = "/api/rooms/" + legacy
+            assert b.get(legacy_url).status_code == 403
+            assert supervisor.post(
+                legacy_url + "/sharing", json=dict(action="share", id=peer, name=peer)
+            ).is_success
+            assert b.get(legacy_url, headers=private).json()["personal"]
+            assert legacy in b.get("/api/desk", headers=private).text
+            assert legacy not in b.get("/api/desk").text
+            supervisor.post(
+                legacy_url + "/sharing", json=dict(action="revoke", id=peer)
+            ).raise_for_status()
+            assert b.get(legacy_url).status_code == 403
+            private_url = "/api/rooms/" + pid + "/sharing"
+            assert a.post(
+                private_url,
+                headers=private,
+                json=dict(action="share", name=peer, id=peer),
+            ).is_success
+            assert (
+                pid in b.get("/api/desk", headers=private).text
+                and pid not in b.get("/api/desk").text
+            )
+            assert b.get("/api/rooms/" + pid, headers=private).is_success
+            assert not a.post(
+                private_url, headers=private, json=dict(action="revoke", id=peer)
+            ).json()
+            assert b.get("/api/rooms/" + pid).status_code == 403
+            print(
+                "PASS private by default, all roles read only by invitation, revocation, direct links, files, feeds, reports, analytics"
+            )
             assert shared not in a.get("/api/desk", headers=private).text
             assert a.post(
                 "/api/settings",
@@ -143,9 +253,17 @@ def suite():
                 == own
             )
             assert "model" not in a.get("/api/desk").json()["me"]["prefs"]
+            assert a.post(
+                "/api/settings", headers=private, json=dict(display="renamed")
+            ).is_success
+            profile = a.get("/api/desk", headers=private).json()["me"]
+            assert profile["display"] == "renamed" and profile["prefs"]["model"] == own
             print("PASS private / group rooms, models, defaults, metrics, file guards")
-            post(a, "grants", dict(id=t, audience="all"))
-            assert all(x["id"] != t for x in guest.get("/api/plaza").json())
+            assert (
+                a.post("/api/grants", json=dict(id=t, audience="all")).status_code
+                == 422
+            )
+            assert guest.get("/api/plaza").status_code == 401
             assert guest.get("/api/plaza/manage").status_code == 401
             assert a.get("/api/plaza/preview/" + own).status_code == 422
             for prompt in [
@@ -170,25 +288,15 @@ def suite():
             )
             rid = post(a, "plaza/submit/" + t, values)["id"]
             url = "/api/plaza/" + rid
-            assert guest.get(url + "/download").status_code == 404
+            assert b.get(url + "/download").status_code == 404
             assert (
                 supervisor.post(url + "/state", json={"action": "public"}).status_code
                 == 403
             )
-            assert admin.get("/api/plaza/reviewers").status_code == 403
-            path = "/api/plaza/reviewers/" + manager
-            assert admin.post(path, json={"enabled": True}).status_code == 403
-            assert supervisor.post(path, json={"enabled": True}).is_success
-            assert supervisor.post(path, json={"enabled": False}).is_success
-            assert (
-                admin.post(url + "/state", json={"action": "public"}).status_code == 403
-            )
-            assert supervisor.post(path, json={"enabled": True}).is_success
-            run(c, "insert into publication_reviewers values(%s)", owner)
             assert a.post(url + "/state", json={"action": "public"}).status_code == 403
             assert admin.post(url + "/state", json={"action": "public"}).is_success
-            assert any(x["id"] == rid for x in guest.get("/api/plaza").json())
-            body = guest.get(url + "/download")
+            assert any(x["id"] == rid for x in b.get("/api/plaza").json())
+            body = b.get(url + "/download")
             assert sha(body.content) == preview["digest"]
             assert all(
                 key not in body.text
@@ -199,18 +307,21 @@ def suite():
             assert new == b.post(url + "/install").json()["id"] and new != t
             assert room_request(b, new, model(peer), private).is_success
             assert b.post(url + "/flag", json={"reason": "需核实"}).is_success
-            assert admin.post(url + "/state", json={"action": "dismiss"}).is_success
+            assert supervisor.post(
+                url + "/state", json={"action": "dismiss"}
+            ).is_success
             assert a.post(url + "/state", json={"action": "withdraw"}).is_success
             assert (
-                guest.get(url + "/download").status_code == 404
+                b.get(url + "/download").status_code == 404
                 and b.post(url + "/install").status_code == 404
             )
             print(
                 "PASS release preview, independent review, frozen dependency graph, install, reuse, withdrawal"
             )
             assert b.post(url + "/flag", json={"reason": "不应公开"}).status_code == 404
-            assert admin.post(url + "/state", json={"action": "ban"}).is_success
-            assert guest.get(url + "/download").status_code == 404
+            assert admin.post(url + "/state", json={"action": "ban"}).status_code == 403
+            assert supervisor.post(url + "/state", json={"action": "ban"}).is_success
+            assert b.get(url + "/download").status_code == 404
             assert not room_request(b, new, model(peer), private).is_success
             print("PASS moderation ban prevents reuse")
             package = io.BytesIO()
@@ -336,8 +447,14 @@ def suite():
             fresh = room_request(external, group_team, group_model, headers).json()[
                 "id"
             ]
-            assert a.get("/api/rooms/" + fresh, headers=headers).is_success
+            assert a.get("/api/rooms/" + fresh, headers=headers).status_code == 403
             assert b.get("/api/rooms/" + fresh, headers=headers).status_code == 403
+            assert external.post(
+                "/api/rooms/" + fresh + "/sharing",
+                headers=headers,
+                json=dict(action="share", name=owner, id=owner),
+            ).is_success
+            assert a.get("/api/rooms/" + fresh, headers=headers).is_success
             post(
                 admin,
                 "groups/" + second + "/member",
@@ -345,14 +462,29 @@ def suite():
             )
             assert external.get("/api/rooms/" + fresh).status_code == 403
             assert external.get("/api/desk", headers=headers).status_code == 403
-            assert a.get("/api/rooms/" + fresh, headers=headers).is_success
+            assert a.get("/api/rooms/" + fresh, headers=headers).status_code == 403
             print(
                 "PASS multi-group role switch, one-time invite, external member, cross-group billing, removal"
             )
             import pyotp
 
             pwd = uid()
+            verify = "security/password/verify"
+            change = "security/password/change"
+            assert not external.get("/api/security").json()["local"]
+            assert (
+                external.post("/api/" + verify, json=dict(password=pwd)).status_code
+                == 403
+            )
             run(c, "update members set pw=%s where id=%s", ph.hash(pwd), peer)
+            assert (
+                b.post("/api/settings", json=dict(old=pwd, password=uid())).status_code
+                == 422
+            )
+            assert (
+                b.post("/api/" + verify, json=dict(password=uid())).status_code == 403
+            )
+            old_check = post(b, verify, dict(password=pwd))
             seed = post(b, "security/factor/begin", dict(password=pwd))["seed"]
             code = pyotp.TOTP(seed).now()
             codes = post(b, "security/factor/confirm", dict(password=pwd, code=code))[
@@ -375,6 +507,39 @@ def suite():
                 == 403
             )
             print("PASS TOTP enrollment, replay rejection, single-use recovery code")
+            new_pwd = uid()
+            update = dict(password=new_pwd, confirm=new_pwd)
+            assert b.post("/api/" + verify, json=dict(password=pwd)).status_code == 403
+            assert b.post("/api/" + change, json=update).status_code == 403
+            assert (
+                b.post("/api/" + change, json=dict(update, **old_check)).status_code
+                == 403
+            )
+            expired = post(b, verify, dict(password=pwd, code=codes[1]))
+            run(c, "update password_checks set expiry=0 where person=%s", peer)
+            assert (
+                b.post("/api/" + change, json=dict(update, **expired)).status_code
+                == 403
+            )
+            proof = post(b, verify, dict(password=pwd, code=codes[2]))
+            data = dict(update, **proof)
+            assert z.post("/api/" + change, json=data).status_code == 403
+            for new, confirm in [("a", "a"), (new_pwd, uid()), (pwd, pwd)]:
+                invalid = dict(proof, password=new, confirm=confirm)
+                assert b.post("/api/" + change, json=invalid).status_code == 422
+            assert post(b, change, data)["ok"]
+            assert b.post("/api/" + change, json=data).status_code == 403
+            assert b.get("/api/session").json() and not z.get("/api/session").json()
+            assert (
+                z.post("/api/login", json=dict(name=peer, password=pwd)).status_code
+                == 401
+            )
+            assert post(z, "login", dict(name=peer, password=new_pwd, code=codes[3]))[
+                "ok"
+            ]
+            print(
+                "PASS verified password change, expiry, MFA, session binding and revocation"
+            )
             another = browser(owner)
             post(a, "logout-others", {})
             assert (

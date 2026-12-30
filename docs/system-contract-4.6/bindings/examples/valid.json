@@ -1,0 +1,30 @@
+{
+  "source": {
+    "file": "01.pdf",
+    "sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+  },
+  "summary": "两份清单的数量相差 2。此处的数字 2 不会自动变成链接。",
+  "evidence": [
+    {"id": "E1", "page": 2, "label": "主表数量", "quote": "合计 10 件"},
+    {
+      "id": "E2", "file": "02.pdf",
+      "sha256": "df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c",
+      "page": 1, "label": "附表数量", "rects": [[0.14, 0.31, 0.22, 0.04]]
+    }
+  ],
+  "rules": [
+    {"id": "R1", "title": "数量一致性", "status": "review", "reason": "统计范围待确认", "evidence_ids": ["E1", "E2"]}
+  ],
+  "findings": [
+    {"id": "F1", "title": "清单数量不同", "rule_ids": ["R1"], "evidence_ids": ["E1", "E2"]}
+  ],
+  "items": [
+    {"amount": 10, "refs": ["E1"]},
+    {"amount": 8, "refs": ["E2"]}
+  ],
+  "difference": 2,
+  "bindings": [
+    {"field": "/items/*/amount", "target": "refs", "label": "登记数量"},
+    {"field": "/difference", "evidence_ids": ["E1", "E2"], "label": "差值", "derivation": "主表 10 减去附表 8"}
+  ]
+}

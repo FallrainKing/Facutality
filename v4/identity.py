@@ -152,14 +152,14 @@ def router(auth):
         return {
             "enabled": True,
             "bound": bound,
-            "signup": os.getenv("FAC_SIGNUP") == "1",
+            "signup": False,
             "account": cfg[0] + "/account/",
         }
 
-    async def start(res, link="", register=False):
+    async def start(res, link=""):
         issuer, callback, cid = check(configuration())
         result = await client(issuer, cid).create_authorization_url(
-            callback, prompt="create" if register else "login"
+            callback, prompt="login"
         )
         browser = secrets.token_urlsafe(32)
         payload = dict(
@@ -191,11 +191,6 @@ def router(auth):
     @r.post("/login")
     async def login(res: Response):
         return await start(res)
-
-    @r.post("/register")
-    async def register(res: Response):
-        check(os.getenv("FAC_SIGNUP") == "1")
-        return await start(res, register=True)
 
     @r.post("/link")
     async def link(x: dict, res: Response, u=auth):
@@ -234,39 +229,19 @@ def router(auth):
                     claims.get("email_verified") is True and claims.get("email"),
                     "请先验证邮箱",
                 )
-                if (
-                    not data["link"]
-                    and os.getenv("FAC_SIGNUP") == "1"
-                    and not one(
-                        c,
-                        "select person from external_identities where issuer=%s and subject=%s",
-                        issuer.encode(),
-                        claims["sub"].encode(),
-                    )
-                ):
-                    person = uid()
-                    display = str(
-                        claims.get("name") or claims.get("given_name") or "新成员"
-                    )[:60]
-                    run(
-                        c,
-                        "insert into members(id,name,display,pw,lvl,prefs,ts) values(%s,%s,%s,'!',2,'{}',%s)",
-                        person,
-                        "member-" + person[:12],
-                        display,
-                        now(),
-                    )
-                    run(c, "insert into new_members values(%s)", person)
-                    run(
-                        c,
-                        "insert into external_identities values(%s,%s,%s,%s)",
-                        issuer.encode(),
-                        claims["sub"].encode(),
-                        person,
-                        now(),
-                    )
-                    trace("identity.registered", owner=person)
                 person = identify(c, issuer, claims["sub"], data["link"], cookie)
+                # Route only a previously verified issuer+subject. An email
+                # is never sufficient to create an account or sign one in.
+                import mailauth
+
+                if one(c, "select 1 from members where id=%s and pw='!'", person):
+                    address = mailauth.email(claims["email"])
+                    run(
+                        c,
+                        "delete from verified_mail where person=%s and provider=1",
+                        person,
+                    )
+                    mailauth.remember(c, person, address, True)
                 if not data["link"]:
                     # auth_time is optional. End stale app sessions even when
                     # the provider omits it after a password reset.

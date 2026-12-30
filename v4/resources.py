@@ -1,6 +1,8 @@
 from db import *
 import contracts, governance
-import re, io, zipfile, base64, ipaddress, socket
+import skill_packages
+from skill_packages import execution_skill, unpack
+import re, io, zipfile, base64
 from urllib.parse import urlsplit
 
 
@@ -8,54 +10,41 @@ def endpoint(d):
     p = d["protocol"]
     require(p in ("responses", "messages", "chat"), "接口协议错误")
     s = d["url"].strip().rstrip("/")
-    u = urlsplit(s)
+    try:
+        u = urlsplit(s)
+        port = u.port
+    except ValueError:
+        raise HTTPException(422, "请检查模型服务地址和端口") from None
     require(
-        u.scheme == "https"
+        u.scheme in ("http", "https")
         and u.hostname
-        and not u.username
-        and not u.password
-        and not u.query
-        and not u.fragment
-        and u.port in (None, 443),
-        "请使用 HTTPS 标准端口，不要在地址中包含密钥",
+        and u.username is None
+        and u.password is None
+        and port != 0
+        and not u.netloc.endswith(":")
+        and not re.search(r"[\s\\?#\x00-\x1f\x7f]", s),
+        "请填写完整的 HTTP 或 HTTPS 模型地址，不要包含账号、密钥、查询参数或片段",
     )
-    tail = {
+    tails = {
         "responses": "/responses",
         "messages": "/messages",
         "chat": "/chat/completions",
-    }[p]
-    if not s.endswith(tail):
-        s += ("" if re.search(r"/v[0-9]+$", s) else "/v1") + tail
+    }
+    tail = tails[p]
+    if not u.path.endswith(tail):
+        require(
+            not u.path.endswith(tuple(tails.values())),
+            "接口路径与所选协议不一致，请修改协议或填写基础地址",
+        )
+        s += ("" if re.search(r"/v[0-9]+$", u.path) else "/v1") + tail
     return s
 
 
 def destination(d):
-    import httpx
-
-    url = httpx.URL(endpoint(d))
-    if d.get("_pin"):
-        policy = json.loads(cipher.decrypt(d["_pin"].encode()))
-        check(
-            policy["id"] == d.get("_id")
-            and policy["owner"] == d.get("_owner")
-            and policy["protocol"] == d["protocol"]
-            and policy["url"] == endpoint(d),
-            "固定授权已失效",
-        )
-        current = [
-            x[4][0] for x in socket.getaddrinfo(url.host, 443, type=socket.SOCK_STREAM)
-        ]
-        for x in current:
-            if x in policy["addresses"]:
-                return url.copy_with(host=x), url.host
-        raise ValueError("解析结果与固定授权不同")
-    for x in socket.getaddrinfo(url.host, 443, type=socket.SOCK_STREAM):
-        ip = ipaddress.ip_address(x[4][0])
-        if ip.is_global and not (
-            ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified
-        ):
-            return url.copy_with(host=str(ip)), url.host
-    raise ValueError("地址不可用")
+    # Only the saved connection supplies a model destination. HTTPX handles
+    # DNS, Host (including non-standard ports), TLS SNI and verification.
+    # This does not change the separate network policy for Skill tools.
+    return endpoint(d)
 
 
 def model(c, owner, i):
@@ -102,7 +91,10 @@ def clean(c, u, kind, x, old=None):
     def ids(k, ref):
         a = d.get(k)
         require(
-            isinstance(a, list) and 1 <= len(a) <= 8 and len(a) == len(set(a)),
+            isinstance(a, list)
+            and a
+            and all(isinstance(i, str) for i in a)
+            and len(a) == len(set(a)),
             "至少选择一项且不能重复",
         )
         for j in a:
@@ -110,108 +102,66 @@ def clean(c, u, kind, x, old=None):
         return a
 
     if kind == "team":
+
+        def positive_int(k, default):
+            value = d.get(k, default)
+            if isinstance(value, str) and value.strip().isdecimal():
+                value = int(value)
+            require(type(value) is int and value > 0, "轮次和并发须为正整数")
+            return value
+
         v = dict(
             host=txt("host"),
             experts=ids("experts", "expert"),
-            rounds=int(d.get("rounds", 2)),
-            parallel=int(d.get("parallel", 2)),
+            rounds=positive_int("rounds", 3),
+            parallel=positive_int("parallel", 5),
         )
         governance.resolve(c, u, v["host"], "expert")
-        require(
-            v["host"] not in v["experts"]
-            and 1 <= v["rounds"] <= 3
-            and 1 <= v["parallel"] <= 5,
-            "主持人须独立，轮次 1–3，并发 1–5",
-        )
+        require(v["host"] not in v["experts"], "主持人须独立于参与讨论的专家")
         return v
     if kind == "expert":
-        return dict(role=txt("role", 6000), skills=ids("skills", "skill"))
+        return dict(role=txt("role", 131072), skills=ids("skills", "skill"))
     if kind == "skill":
-        return {
-            k: v
-            for k, v in (old or {}).items()
-            if k in ["archive", "refs", "script", "entry"]
-        } | dict(prompt=txt("prompt", 48000))
+        prev = old or {}
+        prompt = d.get("prompt", prev.get("prompt"))
+        require(isinstance(prompt, str) and prompt.strip(), "请填写 Skill 指令")
+        if prev.get("native") or (prev.get("package") and not prev["package"].get("legacy")):
+            require(prompt == prev["prompt"], "归档保留原始入口，请导入新版本")
+            return prev
+        value = {
+            k: v for k, v in prev.items()
+            if k in ("archive", "refs", "script", "entry", "package")
+        }
+        if value.get("package") and prompt != prev["prompt"]:
+            value["package"] = dict(value["package"], edited=True)
+        return value | dict(prompt=prompt)
     require(kind == "model")
+    def tokens(k, default):
+        n = d.get(k)
+        if n is None or n == "":
+            return default
+        if isinstance(n, str) and n.strip().isdecimal():
+            n = int(n)
+        require(type(n) is int, "最大输出和上下文须为正整数")
+        return n
+
     v = dict(
         protocol=txt("protocol"),
         url=txt("url", 500),
         model=txt("model"),
         vision=d.get("vision") is True,
         auto=d.get("auto") is True,
-        limit=int(d.get("limit") or 16384),
-        context=int(d.get("context") or 131072),
+        limit=tokens("limit", 16384),
+        context=tokens("context", 131072),
     )
     require(256 <= v["limit"] < v["context"] <= 10000000, "请检查最大输出和上下文")
     endpoint(v)
     if not x.get("key"):
         require(
-            old and (old["url"], old["protocol"]) == (v["url"], v["protocol"]),
+            old and (old.get("url"), old.get("protocol")) == (v["url"], v["protocol"]),
             "首次配置或更换接口需重新填写密钥",
         )
     return v
-
-
-def unpack(raw):
-    z = zipfile.ZipFile(io.BytesIO(raw))
-    require(
-        len(z.infolist()) <= 300 and sum(t.file_size for t in z.infolist()) <= 5000000,
-        "压缩包解压后不能超过 5 MB",
-    )
-    files = {}
-    for t in z.infolist():
-        k = t.filename
-        require(
-            not (
-                k.startswith("/")
-                or ".." in k.split("/")
-                or "\\" in k
-                or k in files
-                or (t.external_attr >> 16) & 0o170000 == 0o120000
-            ),
-            "存在不安全路径",
-        )
-        if not t.is_dir() and not k.startswith("__MACOSX/"):
-            files[k] = z.read(t)
-    roots = [k[:-8] for k in files if k.split("/")[-1].lower() == "skill.md"]
-    require(
-        0 < len(roots) <= 16 and len(set(roots)) == len(roots),
-        "未找到唯一的 SKILL.md 入口",
-    )
-    for root in roots:
-        part = {
-            k[len(root) :]: v
-            for k, v in files.items()
-            if k.startswith(root)
-            and max([r for r in roots if k.startswith(r)], key=len) == root
-        }
-        entry = next(k for k in part if k.lower() == "skill.md")
-        text = part[entry].decode("utf-8-sig")
-        require(0 < len(text.strip()) <= 48000, "Skill 入口内容为空或超过限制")
-        refs = {
-            k: v.decode("utf8", "replace")
-            for k, v in part.items()
-            if k.lower().endswith((".txt", ".md", ".json", ".csv")) and k != entry
-        }
-        require(sum(map(len, refs.values())) <= 48000, "参考资料过长，请拆分 Skill")
-        data = dict(
-            entry=entry,
-            prompt=text,
-            archive={
-                k: base64.b64encode(v).decode() for k, v in part.items() if k != entry
-            },
-            refs=refs,
-        )
-        if "scripts/run.py" in part:
-            data["script"] = data["archive"]["scripts/run.py"]
-        contracts.manifest(data)
-        match = re.search(r"^name:\s*([^\n]+)", text, re.M)
-        yield (
-            (match.group(1) if match else root.strip("/").split("/")[-1] or "Skill")[
-                :100
-            ],
-            data,
-        )
 
 
 def extract(path):
@@ -220,9 +170,9 @@ def extract(path):
         import pymupdf
 
         with pymupdf.open(path) as doc:
+            require(doc.is_pdf and not doc.needs_pass, "请上传可直接打开的 PDF")
             require(0 < len(doc) <= 300, "PDF 请控制在 300 页以内")
             parts = [p.get_text().strip() for p in doc]
-            require(all(parts), "含无文本页，请先 OCR。当前无法核实纯图像内容")
     elif ext in (".txt", ".md", ".csv"):
         parts = [path.read_text("utf-8-sig")]
     elif ext in (".docx", ".pptx", ".xlsx"):
@@ -258,7 +208,12 @@ def extract(path):
                 parts.append(s.title + "\n" + "\n".join(str(row) for row in s.values))
     else:
         require(False, "不支持该文件格式")
-    require(0 < sum(map(len, parts)) <= 300000, "文件无可读文字或超过 30 万字符")
+    # Count source text only. An image-only PDF still has an original for tools.
+    minimum = 0 if ext == ".pdf" else 1
+    require(minimum <= sum(map(len, parts)) <= 300000, "文件无可读文字或超过 30 万字符")
+    if ext == ".pdf":
+        marker = "【本页未提取到文字，内容未核实。需用 OCR 或视觉工具核对原页。】"
+        parts = [text or marker for text in parts]
     return "\n".join(f"【第{i + 1}页/段】\n{p}" for i, p in enumerate(parts)), len(
         parts
     )

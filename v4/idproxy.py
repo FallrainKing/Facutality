@@ -18,6 +18,14 @@ def configure(app):
             or any(k in path for k in ("\\", "%", "?", "#"))
         ):
             return Response(status_code=404)
+        if "registration" in path.lower() or any(
+            v == "create" for v in req.query_params.getlist("prompt")
+        ):
+            return Response(
+                "请从 Factuality 登录页使用邀请码注册",
+                status_code=403,
+                media_type="text/plain",
+            )
         if req.method == "POST":
             if len(await req.body()) > 64000:
                 return Response(status_code=413)

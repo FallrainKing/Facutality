@@ -129,70 +129,89 @@ def is_personal(c, r):
     )
 
 
+# A role can qualify someone for a workspace, never for a conversation.
+# Both list queries and single-resource requests use this predicate.
+def room_access(u, edit=False):
+    own = "r.owner=%s"
+    args = [u["id"]]
+    if not edit:
+        own = """(r.owner=%s or exists (
+            select 1 from room_readers rr
+            where rr.room=r.id and rr.person=%s))"""
+        args.append(u["id"])
+    return (
+        " from rooms r join room_domains d on d.room=r.id "
+        "join members author on author.id=r.owner "
+        "where not r.removed and "
+        + own
+        + """
+        and (d.domain_id is null or d.domain_id='personal' or exists (
+            select 1 from domains g where g.id=d.domain_id and g.active
+              and (author.lvl=0 or exists (
+                select 1 from group_members a where a.gid=g.id and a.person=r.owner and a.active))
+              and (%s=0 or exists (
+                select 1 from group_members m where m.gid=g.id and m.person=%s and m.active))
+        ))""",
+        args + [u.get("lvl", 2), u["id"]],
+    )
+
+
 def visible_rooms(c, u, person="", domain="", ids_only=False):
     fields = (
         "r.id"
         if ids_only
-        else "r.id,r.owner,r.title,r.status,r.version,r.updated,r.files"
+        else """
+        r.id,r.owner,r.title,r.status,r.version,r.updated,r.files,
+        author.display owner_display, (d.domain_id is not null and d.domain_id<>'personal') grouped,
+        (r.owner=%s and exists(select 1 from room_readers rr where rr.room=r.id)) sharing"""
     )
-    sql = (
-        "select " + fields + " from rooms r join room_domains d on d.room=r.id "
-        "where not r.removed and "
-    )
+    sql, args = room_access(u)
+    if not ids_only:
+        args.insert(0, u["id"])
     if u.get("personal"):
-        check(not domain and (not person or person == u["id"]))
-        sql += "d.domain_id=%s and r.owner=%s"
-        args = [PERSONAL, u["id"]]
+        # Legacy organization-wide rooms have no group. Explicit recipients
+        # without an organization overview find these in their personal space.
+        sql += " and (d.domain_id=%s or (d.domain_id is null and r.owner<>%s))"
+        args += [PERSONAL, u["id"]]
+    elif u.get("space"):
+        sql += " and d.domain_id=%s"
+        args.append(u["space"])
     else:
-        sql += "not (d.domain_id <=> %s)"
-        args = [PERSONAL]
-        if u.get("space"):
-            sql += " and d.domain_id=%s"
-            args.append(u["space"])
-            if u["level"] == 2:
-                sql += " and r.owner=%s"
-                args.append(u["id"])
-        elif u["lvl"] == 1:
-            sql += " and d.domain_id=%s"
-            args.append(u["id"])
-        elif u["lvl"] == 2:
-            sql += " and r.owner=%s"
-            args.append(u["id"])
-        for col, val in [("r.owner", person), ("d.domain_id", domain)]:
-            if val:
-                sql += " and " + col + "=%s"
-                args.append(val)
-    return rows(c, sql + " order by r.updated desc", *args)
+        sql += " and not (d.domain_id <=> %s)"
+        args.append(PERSONAL)
+    for col, val in [("r.owner", person), ("d.domain_id", domain)]:
+        if val:
+            sql += " and " + col + "=%s"
+            args.append(val)
+    return rows(c, "select " + fields + sql + " order by r.updated desc", *args)
 
 
-def room(c, u, r, edit=False):
+def room(c, u, r, edit=False, *, access_only=False):
+    fields = (
+        "r.status,d.domain_id"
+        if access_only
+        else "r.*,d.domain_id,author.display owner_display"
+    )
+    sql, args = room_access(u, edit)
     a = check(
         one(
             c,
-            "select * from rooms where id=%s and removed=0"
-            + (" for update" if edit else ""),
+            "select " + fields + sql + " and r.id=%s" + (" for update" if edit else ""),
+            *args,
             r,
-        )
+        ),
+        "会话不存在或你没有查看权限",
     )
-    import spaces
-
-    domain = check(one(c, "select domain_id from room_domains where room=%s", r))[
-        "domain_id"
-    ]
-    if domain == PERSONAL:
-        check(a["owner"] == u["id"])
-    elif u["lvl"] != 0:
-        role = spaces.role(c, u["id"], domain)
-        check(role and (a["owner"] == u["id"] or (role == 1 and not edit)))
-    elif edit:
-        check(a["owner"] == u["id"])
-    if "space" in u and u["space"] and domain != u["space"] and u["lvl"] != 0:
+    domain = a.pop("domain_id")
+    if u.get("space") and domain not in (None, PERSONAL) and u["space"] != domain:
         check(False, "请先切换到该会话所属空间")
     c.fac_space = domain
     return a
 
 
 def emit(c, r, kind, actor, text="", **extra):
+    # Order per-room commits before MySQL allocates the next stream cursor.
+    one(c, "select id from rooms where id=%s for update", r)
     run(
         c,
         "insert into timeline(room,kind,actor,body,meta,ts) values(%s,%s,%s,%s,%s,%s)",
@@ -275,10 +294,12 @@ def init():
             "invites(token char(64) primary key,issuer char(24),lvl int,expiry bigint)",
             "assets(id char(24) primary key,owner char(24),kind varchar(12),name varchar(120),data longtext,cred text,rev int default 1,removed int default 0,updated bigint,index(owner))",
             "shares(id char(24) primary key,owner char(24),target char(24),asset char(24),state varchar(20),cap bigint,expiry bigint,ts bigint)",
-            "rooms(id char(24) primary key,owner char(24),title varchar(180),goal text,snap longtext,files text,status varchar(24),version int default 0,removed int default 0,updated bigint,index(owner))",
+            "rooms(id char(24) primary key,owner char(24),title varchar(180),goal longtext,snap longtext,files text,status varchar(24),version int default 0,removed int default 0,updated bigint,index(owner))",
             "timeline(seq bigint auto_increment primary key,room char(24),kind varchar(24),actor varchar(120),body mediumtext,meta mediumtext,ts bigint,index(room,seq))",
-            "jobs(id char(36) primary key,room char(24),kind varchar(15),body text,state varchar(16),ts bigint, index(room,state))",
-            "calls(id char(24) primary key,room char(24),owner char(24),job char(36),step varchar(100),actor varchar(120),model varchar(256),actual varchar(256),state varchar(16),tokens bigint,ts bigint,elapsed bigint,output mediumtext,receipt varchar(256),details text,grantid char(24),unique(job,step))",
+            "jobs(id char(36) primary key,room char(24),kind varchar(15),body longtext,state varchar(16),ts bigint, index(room,state))",
+            "calls(id char(24) primary key,room char(24),owner char(24),job char(36),step varchar(100),actor varchar(120),model varchar(256),actual varchar(256),state varchar(16),tokens bigint,ts bigint,elapsed bigint,output mediumtext,receipt varchar(256),details longtext,grantid char(24),unique(job,step))",
+            "review_gates(room char(24) primary key,stage varchar(24),partial bool default 0)",
+            "discussion(room char(24),ticket bigint,speaker char(24),recipient char(24),intent varchar(16),body longtext,digest char(64),state varchar(16),published bigint,answer bigint,primary key(room,ticket),unique(room,digest))",
             "deliveries(room char(24), agent char(24), rev int, summary mediumtext, body longtext, updated bigint, primary key(room,agent))",
             "delivery_files(room char(24),agent char(24),id varchar(96),content mediumblob,primary key(room,agent,id))",
             "outputs(room char(24),version int,body mediumtext,ts bigint,primary key(room,version))",
@@ -288,6 +309,38 @@ def init():
     import governance
 
     governance.migrate()
+    with tx() as c:
+        # A single grant, request or receipt can name many Skills. Existing
+        # installations may still use TEXT (64 KiB) and 24-character job refs.
+        # Check each column independently so interrupted upgrades can resume.
+        for table, column in (
+            ("rooms", "goal"),
+            ("release_flags", "reason"),
+            ("publication_scope", "reason"),
+            ("jobs", "body"),
+            ("calls", "details"),
+            ("published_items", "links"),
+        ):
+            if one(
+                c,
+                """select 1 from information_schema.columns
+                   where table_schema=database() and table_name=%s and column_name=%s
+                   and data_type in ('varchar','tinytext','text','mediumtext')""",
+                table,
+                column,
+            ):
+                run(c, f"alter table {table} modify column {column} longtext")
+        if one(
+            c,
+            """select 1 from information_schema.columns where table_schema=database()
+               and table_name='inbox' and column_name='ref_id'
+               and data_type='char' and character_maximum_length < 36""",
+        ):
+            run(c, "alter table inbox modify column ref_id char(36) not null")
+        run(c, """create table if not exists native_runs(
+            id char(24) primary key,room char(24),job char(36),agent varchar(96),
+            skill char(24),meta longtext,result longtext,ts bigint,
+            unique(job,agent,skill), index(room,ts))""")
 
 
 def bootstrap():

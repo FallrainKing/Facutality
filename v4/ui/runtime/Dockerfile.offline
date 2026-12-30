@@ -1,0 +1,7 @@
+FROM node:24-alpine
+WORKDIR /srv
+ENV NODE_ENV=production COPILOTKIT_TELEMETRY_DISABLED=true DO_NOT_TRACK=1
+COPY --chown=node:node server.mjs package*.json ./
+COPY --chown=node:node node_modules/ node_modules/
+USER node
+CMD ["node","server.mjs"]

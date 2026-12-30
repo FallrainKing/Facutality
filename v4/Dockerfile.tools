@@ -1,0 +1,29 @@
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 HOME=/tmp
+RUN python -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: \
+    numpy==2.3.5 scipy==1.16.3 PyMuPDF==1.28.2 Pillow==12.3.0 \
+    opencv-python-headless==4.13.0.92 openpyxl==3.1.5 defusedxml==0.7.1 et-xmlfile==2.0.0 \
+    && python -c 'import pymupdf,numpy,scipy,cv2,PIL,openpyxl,defusedxml' \
+    && test -x /bin/bash
+WORKDIR /work
+USER 65534:65534
+CMD ["sleep", "infinity"]
+
+# Shared research tools. The unprivileged job itself still has no package
+# installation step and receives the same egress policy as the base worker.
+USER root
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=2 update \
+    && apt-get install -y --no-install-recommends \
+       poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim \
+       fonts-dejavu-core curl ripgrep jq zip unzip \
+    && rm -rf /var/lib/apt/lists/*
+RUN python -m pip freeze > /tmp/base-versions.txt \
+    && python -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: -c /tmp/base-versions.txt \
+       'requests>=2.32,<3' 'httpx>=0.28,<1' 'beautifulsoup4>=4.13,<5' \
+       'pypdf>=6,<8' 'pdfplumber>=0.11,<1' 'pandas>=2.3,<4' 'matplotlib>=3.10,<4' \
+       'python-docx>=1.2,<2' 'python-pptx>=1.0,<2' 'pytesseract>=0.3.13,<1' \
+    && rm /tmp/base-versions.txt \
+    && python -m pip check \
+    && python -I -B -c 'import docx,pptx,pandas,pypdf,pdfplumber,bs4,httpx,requests,pytesseract,matplotlib'
+USER 65534:65534

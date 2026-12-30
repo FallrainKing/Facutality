@@ -1,0 +1,91 @@
+{
+  "result": {
+    "states": 298,
+    "transitions": 546,
+    "actions": {
+      "stop": 116,
+      "insert": 34,
+      "pause": 50,
+      "unknown": 50,
+      "local_failure": 50,
+      "plan": 2,
+      "resume": 50,
+      "retry": 50,
+      "seat1.working": 12,
+      "seat2.working": 12,
+      "respond": 16,
+      "seat1.partial": 12,
+      "seat1.done": 12,
+      "seat2.partial": 12,
+      "seat2.done": 12,
+      "publish": 8,
+      "follow": 8,
+      "supplement": 8,
+      "answer_failed": 16,
+      "reply": 16
+    },
+    "can_reach_report": 182,
+    "first_report_states": 8,
+    "revision_states": 8,
+    "violations": 0
+  },
+  "negative_controls": {
+    "early": {
+      "reason": "published before both deliveries",
+      "counterexample": [
+        "plan",
+        "publish"
+      ]
+    },
+    "skip": {
+      "reason": "queued insertion omitted",
+      "counterexample": [
+        "insert",
+        "plan",
+        "seat1.working",
+        "seat1.partial",
+        "seat2.working",
+        "seat2.partial",
+        "publish"
+      ]
+    },
+    "inflate": {
+      "reason": "partial status lost",
+      "counterexample": [
+        "plan",
+        "seat1.working",
+        "seat1.partial",
+        "seat2.working",
+        "seat2.partial",
+        "publish"
+      ]
+    },
+    "retry": {
+      "reason": "retry with unconfirmed receipt",
+      "counterexample": [
+        "unknown",
+        "retry"
+      ]
+    },
+    "increment": {
+      "reason": "invalid version change",
+      "counterexample": [
+        "plan",
+        "seat1.working",
+        "seat1.partial",
+        "seat2.working",
+        "seat2.partial",
+        "publish",
+        "follow",
+        "reply"
+      ]
+    },
+    "late": {
+      "reason": "stop is terminal",
+      "counterexample": [
+        "stop",
+        "resume"
+      ]
+    }
+  }
+}

@@ -2,8 +2,7 @@
 import { onMounted, ref } from "vue";
 const p = defineProps(["me", "api"]);
 const emit = defineEmits(["switch", "notify", "refresh"]);
-const reviewers = ref([]),
-  groups = ref([]),
+const groups = ref([]),
   name = ref(""),
   code = ref(""),
   invite = ref(""),
@@ -11,12 +10,6 @@ const reviewers = ref([]),
   filter = ref("");
 async function load() {
   groups.value = await p.api("groups");
-  if (p.me.lvl === 0) reviewers.value = await p.api("plaza/reviewers");
-}
-function assign(m) {
-  const label = m.enabled ? "取消审核权限" : "授予公开资源审核权限";
-  if (confirm(label + " · " + m.display + "？"))
-    act(() => p.api("plaza/reviewers/" + m.id, { enabled: !m.enabled }));
 }
 async function act(fn) {
   if (busy.value) return;
@@ -152,19 +145,6 @@ async function change(g, m, action) {
         </div>
       </details>
     </article>
-    <details class="section" v-if="me.lvl === 0">
-      <summary>
-        公开资源审核员 · {{ reviewers.filter((x) => x.enabled).length }}
-      </summary>
-      <div class="bar member" v-for="m in reviewers" :key="m.id">
-        <div>
-          {{ m.display }}　<small>{{ m.name }}</small>
-        </div>
-        <button class="text" :disabled="busy" @click="assign(m)">
-          {{ m.enabled ? "取消审核权限" : "设为审核员" }}
-        </button>
-      </div>
-    </details>
   </section>
 </template>
 <style scoped>

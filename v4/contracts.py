@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 ID = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$")]
 Text = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=131072)
 ]
 ASSESSED = ("pass", "issue", "uncertain")
 
@@ -17,7 +17,7 @@ class Record(BaseModel):
 
 class Item(Record):
     check_id: ID
-    label: Text = Field(max_length=120)
+    label: Text
     required: bool
 
 
@@ -25,7 +25,7 @@ class Manifest(Record):
     version: Literal["1.0"]
     skill_id: ID
     mode: Literal["model", "script"]
-    plan: list[Item] = Field(min_length=1, max_length=200)
+    plan: list[Item] = Field(min_length=1)
 
 
 def manifest(skill):
@@ -58,7 +58,7 @@ def manifest(skill):
 
 class Evidence(Record):
     file_id: ID
-    locator: Text = Field(max_length=180)
+    locator: Text
     observation: Text
     page: int | None = Field(default=None, ge=1)
     quote: Text | None = None
@@ -69,12 +69,12 @@ class Check(Record):
     check_id: ID
     status: Literal["pass", "issue", "uncertain", "error", "blocked", "not_applicable"]
     basis: Text
-    evidence: list[Evidence] = Field(max_length=10)
+    evidence: list[Evidence]
 
 
 class Finding(Record):
     id: ID
-    check_ids: list[ID] = Field(min_length=1, max_length=200)
+    check_ids: list[ID] = Field(min_length=1)
     impact: Literal["high", "medium", "low"]
     claim: Text
     action: Text
@@ -82,9 +82,9 @@ class Finding(Record):
 
 class Expert(Record):
     judgment: Literal["no_issue_found", "needs_review", "insufficient_evidence"]
-    summary: Text = Field(max_length=160)
+    summary: Text
     priority_ids: list[ID] = Field(max_length=3)
-    limitations: list[Text] = Field(max_length=16)
+    limitations: list[Text]
     next_step: Text
 
 
@@ -96,7 +96,7 @@ class Artifact(Record):
             pattern=r"^[\p{L}\p{N}_-][\p{L}\p{N} _.-]{0,100}\.(csv|jsonl|json|txt|md)$"
         ),
     ]
-    text: str = Field(min_length=1, max_length=128000)
+    text: str = Field(min_length=1)
 
 
 def initial(p, files):
@@ -112,8 +112,8 @@ def initial(p, files):
         seen.add(m.skill_id)
         modes[s["id"]] = m.skill_id
         for x in m.plan:
-            if x.check_id in plan or len(plan) >= 300:
-                raise ValueError("检查编号重复或超过每位专家 300 项")
+            if x.check_id in plan:
+                raise ValueError("检查编号重复")
             plan[x.check_id] = dict(
                 **x.model_dump(), skill_id=m.skill_id, skill=s["name"], mode=m.mode
             )
@@ -135,7 +135,7 @@ def initial(p, files):
 
 
 def warn(d, msg):
-    if len(d["warnings"]) < 10 and msg not in d["warnings"]:
+    if msg not in d["warnings"]:
         d["warnings"].append(msg)
 
 
@@ -165,7 +165,7 @@ def accept(d, raw, findings, source, skill=None):
             raise ValueError("page")
         if e.artifact_id and e.artifact_id not in d["artifacts"]:
             raise ValueError("artifact")
-    if not isinstance(findings, list) or len(findings) > 12:
+    if not isinstance(findings, list):
         raise ValueError("findings")
     ff = [Finding.model_validate(x) for x in findings]
     if bool(ff) != (c.status == "issue") or len(set(f.id for f in ff)) != len(ff):
@@ -188,8 +188,6 @@ def ingest(d, sid, event):
         if digest != d["events"][key]:
             raise ValueError("conflict")
         return False
-    if len(d["events"]) >= 800:
-        raise ValueError()
     payload = event["payload"]
     if event["type"] == "check.started":
         i = payload["check_id"]
@@ -201,11 +199,7 @@ def ingest(d, sid, event):
         accept(d, payload["check"], payload.get("findings", []), "script", sid)
     elif event["type"] == "artifact":
         a = Artifact.model_validate(payload)
-        if (
-            not a.id.startswith(sid + ".")
-            or a.id in d["artifacts"]
-            or len(d["artifacts"]) >= 12
-        ):
+        if not a.id.startswith(sid + ".") or a.id in d["artifacts"]:
             raise ValueError()
         d["artifacts"][a.id] = dict(
             id=a.id, name=a.name, bytes=len(a.text.encode()), media_type="text/plain"
@@ -224,21 +218,20 @@ def finish(d, answer):
     try:
         data = json.loads(answer[answer.index("{") : answer.rindex("}") + 1])
         ff = data.get("findings", [])
-        if not isinstance(ff, list) or len(ff) > 600:
+        if not isinstance(ff, list):
             raise ValueError()
+        by_check = {}
+        for finding in ff:
+            refs = finding.get("check_ids") if isinstance(finding, dict) else None
+            if isinstance(refs, list) and len(refs) == 1 and isinstance(refs[0], str):
+                by_check.setdefault(refs[0], []).append(finding)
         for no, c in enumerate(data.get("checks", [])):
-            if no >= 300:
-                raise ValueError()
             try:
                 # Some providers mirror the script envelope on every model
                 # check. Only normalize the location of the findings array.
                 c = dict(c)
                 nested = c.pop("findings", [])
-                linked = [
-                    f
-                    for f in ff
-                    if isinstance(f, dict) and f.get("check_ids") == [c["check_id"]]
-                ]
+                linked = by_check.get(c["check_id"], [])
                 if not isinstance(nested, list) or (
                     linked and nested and linked != nested
                 ):
@@ -249,8 +242,12 @@ def finish(d, answer):
                     "file": "材料编号不匹配",
                     "page": "页码冲突或越界",
                     "scope": "检查项未登记或重复",
+                    "issue": "仅 issue 须关联发现，其他状态不得关联",
+                    "reference": "发现编号重复或引用错误",
                     "evidence": "缺少证据",
                 }.get(str(exc), "字段或引用无效")
+                if isinstance(exc, ValidationError):
+                    reason = "、".join(".".join(map(str,x["loc"])) for x in exc.errors()[:5])+" 字段无效"
                 warn(d, f"模型第 {no + 1} 条检查未通过校验（{reason}）")
         if any(
             not isinstance(f, dict) or d["findings"].get(f.get("id")) != f for f in ff
@@ -307,6 +304,8 @@ def card(d):
     )
     return dict(
         **counts,
+        received=len(d["checks"]),
+        corrected=bool(d.get("correction")),
         planned=len(plan),
         high=sum(f["impact"] == "high" for f in issues),
         total=len(issues),
@@ -325,10 +324,8 @@ def brief(d):
     if not d["plan"]:
         return d["legacy"]
     c = card(d)
-    important = [
-        f for f in d["findings"].values() if f["impact"] == "high" or f in c["top"]
-    ]
-    text = [(d["expert"] or {}).get("summary") or d["legacy"][:500] or "简报无效"]
+    important = d["findings"].values()
+    text = [(d["expert"] or {}).get("summary") or d["legacy"] or "简报无效"]
     text.append(
         f"已评估 {c['assessed']}/{c['applicable']}，必做缺口 {c['gaps']}，待定 {c['uncertain']}。"
     )
@@ -339,7 +336,7 @@ def brief(d):
         )
     for i, p in d["plan"].items():
         x = d["checks"].get(i, {})
-        if x.get("status") == "pass" and len(d["plan"]) <= 30:
+        if x.get("status") == "pass":
             text.append(
                 p["label"]
                 + "："

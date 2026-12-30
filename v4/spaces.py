@@ -229,6 +229,16 @@ def router(auth):
                 g,
                 person,
             )
+            if op == "remove":
+                run(
+                    c,
+                    """delete rr from room_readers rr
+                    join room_domains d on d.room=rr.room join rooms t on t.id=rr.room
+                    where d.domain_id=%s and (rr.person=%s or t.owner=%s)""",
+                    g,
+                    person,
+                    person,
+                )
             if op != "promote":
                 run(
                     c, "delete from group_invites where gid=%s and issuer=%s", g, person
@@ -242,6 +252,9 @@ def router(auth):
                         person,
                         person,
                     )
+            import notices
+
+            notices.reroute(c, g)
             audit(c, u, g, op, person)
         return {"ok": True}
 

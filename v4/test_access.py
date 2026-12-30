@@ -61,13 +61,12 @@ def test_policy():
                 now(),
             )
             run(c, "insert into room_domains values(%s,%s)", r, b["id"])
-            for x in [u, b, root]:
-                assert room(c, x, r)
-            for x in [peer, a, other]:
+            assert room(c, u, r, True)
+            for x in [peer, a, other, b, root]:
                 deny(room, c, x, r)
             for x in [b, root, peer, a, other]:
                 deny(room, c, x, r, True)
-            print("PASS owner write, supervisor read, cross domain and peer isolation")
+            print("PASS owner-only rooms, supervisor, cross domain and peer isolation")
             s = save(a, "skill", {"prompt": "test"})
             h, e = [
                 save(a, "expert", {"role": "fixture", "skills": [s]}) for _ in range(2)

@@ -1,0 +1,10 @@
+[
+  {
+    "id": "a", "alias": "01.pdf", "name": "清单.pdf", "pages": 3,
+    "hash": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+  },
+  {
+    "id": "b", "alias": "02.pdf", "name": "附页.pdf", "pages": 1,
+    "hash": "df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c"
+  }
+]

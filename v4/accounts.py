@@ -1,6 +1,7 @@
 """MFA and session controls for legacy password users."""
 
-import pyotp, hmac, datetime
+import pyotp, hmac
+from argon2.exceptions import VerifyMismatchError
 from fastapi import APIRouter, Request
 from db import *
 
@@ -9,6 +10,7 @@ SCHEMA = [
     "backup_codes(person char(24),digest char(64),primary key(person,digest))",
     "auth_failures(bucket char(64),ts bigint,index(bucket,ts))",
     "login_devices(token char(64) primary key,device char(24) unique,started bigint,agent varchar(100))",
+    "password_checks(login_hash char(64) primary key,person char(24),proof char(64),expiry bigint,index(person),index(expiry))",
 ]
 
 
@@ -26,12 +28,36 @@ def throttle(key, limit=10):
         run(c, "insert into auth_failures values(%s,%s)", sha(key), now())
 
 
+def local_hash(c, person):
+    row = check(
+        one(c, "select pw from members where id=%s and active=1 for update", person)
+    )
+    check(row["pw"].startswith("$argon2"), "请在邮箱登录服务中管理密码")
+    return row["pw"]
+
+
 def password(c, u, x):
-    p = one(c, "select pw from members where id=%s", u["id"])["pw"]
+    p = local_hash(c, u["id"])
     try:
-        ph.verify(p, x.get("password", ""))
+        ph.verify(p, x.get("password") or "")
     except Exception:
-        check(False, "请验证当前密码")
+        check(False, "当前密码错误，请重试")
+
+
+def current_login(c, person, req):
+    token = sha(req.cookies["fac4"])
+    check(
+        one(
+            c,
+            "select 1 from logins where owner=%s and token=%s and expiry>%s for update",
+            person,
+            token,
+            now(),
+        ),
+        "请重新登录",
+        401,
+    )
+    return token
 
 
 def enabled(c, o):
@@ -100,6 +126,9 @@ def router(auth):
                 now(),
             )
             return dict(
+                email=(
+                    one(c, "select hint from verified_mail where person=%s", o) or {}
+                ).get("hint"),
                 mfa=enabled(c, o),
                 devices=devices,
                 local=one(c, "select pw from members where id=%s", o)["pw"].startswith(
@@ -118,6 +147,61 @@ def router(auth):
                 sha(req.cookies["fac4"]),
             )
         return {"ok": True}
+
+    @r.post("/password/verify")
+    def verify_password(x: dict, req: Request, u=auth):
+        o = u["id"]
+        throttle("password" + o)
+        with tx() as c:
+            password(c, u, x)
+            login = current_login(c, o, req)
+            factor(c, o, x.get("code"))
+            proof = secrets.token_urlsafe(32)
+            run(c, "delete from password_checks where expiry<=%s", now())
+            run(
+                c,
+                "replace into password_checks values(%s,%s,%s,%s)",
+                login,
+                o,
+                sha(proof),
+                now() + 300000,
+            )
+            return dict(token=proof)
+
+    @r.post("/password/change")
+    def change_password(x: dict, req: Request, u=auth):
+        o = u["id"]
+        token, new = x.get("token"), x.get("password")
+        with tx() as c:
+            old = local_hash(c, o)
+            login = current_login(c, o, req)
+            check(
+                isinstance(token, str)
+                and one(
+                    c,
+                    "select 1 from password_checks where login_hash=%s and person=%s and proof=%s and expiry>%s for update",
+                    login,
+                    o,
+                    sha(token),
+                    now(),
+                ),
+                "验证已失效，请重新验证身份",
+                403,
+            )
+            require(isinstance(new, str) and len(new) >= 12, "新密码不少于 12 位")
+            require(new == x.get("confirm"), "两次输入的新密码不一致")
+            try:
+                ph.verify(old, new)
+            except VerifyMismatchError:
+                pass
+            else:
+                require(False, "新密码不能与当前密码相同")
+            run(c, "update members set pw=%s where id=%s", ph.hash(new), o)
+            run(c, "delete from mail_proofs where person=%s", o)
+            run(c, "delete from password_checks where person=%s", o)
+            run(c, "delete from logins where owner=%s and token<>%s", o, login)
+            trace("password.changed", owner=o)
+            return {"ok": True}
 
     @r.post("/factor/{op}")
     def update(op: str, x: dict, req: Request, u=auth):
@@ -138,6 +222,8 @@ def router(auth):
                 return dict(seed=seed)
             require(op in ("confirm", "disable") and (op == "confirm" or enabled(c, o)))
             factor(c, o, x.get("code"), op == "confirm")
+            run(c, "delete from mail_proofs where person=%s", o)
+            run(c, "delete from password_checks where person=%s", o)
             run(c, "delete from backup_codes where person=%s", o)
             run(
                 c,

@@ -73,7 +73,7 @@ def bundle(c, a, v, agent):
             z.writestr("report.md", report["body"])
             events = rows(
                 c,
-                "select kind,actor,body,ts from timeline where room=%s and ts<=%s and kind in ('dispatch','review','route','cross','question','insertion','reply') order by seq",
+                "select seq,kind,actor,body,ts,json_extract(meta,'$.reply_to') reply_to from timeline where room=%s and ts<=%s and kind in ('dispatch','review','speech','route','cross','question','insertion','reply') order by seq",
                 r,
                 report["ts"],
             )
@@ -188,6 +188,31 @@ def bundle(c, a, v, agent):
                 z.writestr(
                     folder + "files/" + meta["id"] + "-" + meta["name"], b["content"]
                 )
+        # Link an immutable report to the actual artifacts produced for it.
+        index["runs"] = []
+        for item in rows(
+            c, "select id,agent,meta from native_runs where room=%s order by ts", r
+        ):
+            meta = json.loads(item["meta"])
+            if agent and item["agent"] != agent:
+                continue
+            if not agent and meta.get("report_version") != v:
+                continue
+            if meta.get("state") not in ("done", "partial"):
+                continue
+            path = Path("/store/native-runs", item["id"], "all.zip")
+            if not path.is_file():
+                continue
+            name = f"runs/{len(index['runs'])+1:02}.zip"
+            z.write(path, name, compress_type=zipfile.ZIP_STORED)
+            index["runs"].append(
+                dict(
+                    actor=meta["actor"],
+                    skill=meta["skill"],
+                    state=meta["state"],
+                    file=name,
+                )
+            )
         z.writestr("manifest.json", dump(index))
     trace("export", room=r, version=v, experts=len(agents), hash=sha(out.getvalue()))
     name = "expert" if agent else "report-V" + str(v)
@@ -209,6 +234,7 @@ def router(U):
     ):
         with tx() as c:
             room(c, u, r)
+            check(not dl.sealed(c,r),"等待独立审查交齐",409)
             d = check(dl.load(c, r, agent))
         items = dl.details(d)
         if skill:
@@ -240,6 +266,7 @@ def router(U):
     def anchor(r: str, agent: str, item: str, idx: int, u=U):
         with tx() as c:
             a = room(c, u, r)
+            check(not dl.sealed(c,r),"等待独立审查交齐",409)
             d = check(dl.load(c, r, agent))
         ev = check(d["checks"].get(item))["evidence"]
         check(0 <= idx < len(ev))
@@ -258,7 +285,7 @@ def router(U):
         else:
             txt = Path("/store", r + "-" + f["id"] + ".txtdata").read_text()
             parts = re.split(r"【第\d+页/段】\n", txt)
-            snippet = parts[page][:24000]
+            snippet = parts[page][:131072]
         trace("anchor", room=r, agent=agent, page=page, rects=len(rects))
         return dict(
             file=f["id"],
@@ -274,6 +301,7 @@ def router(U):
     def download(r: str, version: int = 0, agent: str = "", u=U):
         with tx() as c:
             a = room(c, u, r)
+            check(not dl.sealed(c,r),"等待独立审查交齐",409)
             return bundle(c, a, version or a["version"], agent)
 
     return api

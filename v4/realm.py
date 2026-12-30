@@ -10,7 +10,7 @@ def build(origin, client_secret, smtp):
         displayName="Factuality",
         enabled=True,
         sslRequired="all",
-        registrationAllowed=True,
+        registrationAllowed=False,
         registrationEmailAsUsername=True,
         loginWithEmailAllowed=True,
         duplicateEmailsAllowed=False,

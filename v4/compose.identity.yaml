@@ -40,11 +40,12 @@ services:
       FAC_APP_ORIGIN: ${FAC_APP_ORIGIN}
       FAC_OIDC_CLIENT: factuality-web
       FAC_BUILTIN_IDENTITY: "1"
-      FAC_SIGNUP: ${FAC_SIGNUP:-0}
-    secrets: [oidc]
+    secrets: [oidc, smtp_config, smtp_password]
 secrets:
   identity_db: {file: ./private/identity-db}
   identity_root: {file: ./private/identity-root}
   oidc: {file: ./private/oidc}
+  smtp_config: {file: ./private/smtp.json}
+  smtp_password: {file: ./private/smtp-password}
 volumes:
   identity-data: {}

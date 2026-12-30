@@ -1,0 +1,13 @@
+[Unit]
+Description=Factuality isolated workspace broker
+After=default.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/factuality/src/tool_broker.py
+Environment=FAC_TOOLS_IMAGE=fac-tools:1
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
