@@ -1,6 +1,14 @@
 # Factuality 5.2
 
+**[在线演示](https://fallrainking.github.io/Facutality/?lang=zh) · [Live demo](https://fallrainking.github.io/Facutality/?lang=en)**
+
 Factuality is a self-hosted workspace for reviewing research papers and supporting data with a panel of AI specialists. Give the panel a question and the source material. A host delegates work, compares independent findings and writes a report. Open the cited passages, ask a specialist to check a detail, or request a new edition while keeping the previous one.
+
+<p align="center">
+  <a href="docs/diagrams/Factuality-flow.vertical.zh.svg">
+    <img src="docs/diagrams/Factuality-flow.vertical.zh.png" width="279" alt="论文审查流程 · Submit materials, assign tasks, review independently, discuss findings and deliver a report">
+  </a>
+</p>
 
 | For | Start here |
 | --- | --- |
