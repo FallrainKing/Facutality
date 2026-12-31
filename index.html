@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Factuality 多智能体论文审查系统 | An evidence-grounded multi-agent system for scientific paper review.">
+<link rel="icon" href="assets/logo.svg">
+<title>Factuality · 多智能体论文审查系统</title>
+<link rel="stylesheet" href="paper.css"><link rel="stylesheet" href="site.css">
+<script defer src="vendor/vue.js"></script><script defer src="vendor/icons.js"></script><script defer src="case.js"></script><script defer src="samples.js"></script><script defer src="content.js"></script><script defer src="cursor.js"></script><script defer src="player.js"></script><script defer src="site.js"></script>
+</head>
+<body>
+<div id="app" v-cloak @keydown.esc="menu=false">
+<a href="#main" class="skip">{{t('跳至正文','Skip to content')}}</a>
+<header class="top">
+<div class="bar wide">
+<a href="#main" class="brand" @click="menu=false"><img src="assets/logo.svg" width="32" height="32" alt="">Factuality</a>
+<nav :class="{open:menu}" id="nav"><a v-for="n in nav" :href="'#'+n[0]" :aria-current="active===n[0]?'location':null" @click="menu=false">{{n[lang+1]}}</a></nav>
+<div class="right"><div class="language" aria-label="Language"><button :aria-pressed="!lang" @click="switchLang(0)">中文</button><button :aria-pressed="!!lang" @click="switchLang(1)">EN</button></div>
+<button class="menu" aria-controls="nav" :aria-expanded="menu" aria-label="Menu" @click="menu=!menu"><ico :name="menu?'x':'menu'"></ico></button></div>
+</div>
+</header>
+<main id="main" @click="menu=false">
+<div class="hero wrap">
+<h1>Factuality</h1>
+<h2><template v-if="!lang"><span>面向科研论文审查的</span><span>多智能体证据核查系统</span></template><template v-else>An Evidence-Grounded Multi-Agent System for Scientific Paper Review</template></h2>
+<p>{{t('An Evidence-Grounded Multi-Agent System for Scientific Paper Review','Independent reviewers check the paper, compare findings and trace claims back to evidence.')}}</p>
+<div class="actions">
+<button class="pill primary" @click="playAt(0)"><ico name="play" class="solid"></ico>{{t('完整演示','Full demo')}}</button>
+<a class="pill" href="#case"><ico name="mouse-pointer-click"></ico>{{t('交互案例','Interactive case')}}</a>
+<a class="pill" :href="repo" target="_blank" rel="noopener"><ico name="github"></ico>GitHub</a>
+<a class="pill" href="#skills"><ico name="boxes"></ico>Skill Kit</a>
+</div>
+</div>
+<div id="demo" class="film wrap">
+<short-film v-show="!started" :active="!started" :lang="lang" @language="switchLang" @watch-full="playAt(0)"></short-film>
+<div v-show="started">
+<div class="screen">
+<video ref="vid" src="assets/Factuality-QuickStart-EN.mp4" playsinline preload="none" controls :aria-label="t('完整演示，内嵌中英字幕','Full demo with Chinese and English subtitles')" @play="stopTimers()" @timeupdate="time=$event.target.currentTime" @ended="backToShort" @error="error=true"></video>
+</div>
+<div class="chapters"><button v-for="(c,k) in chapters" @click="playAt(c[0],false)" :class="{current:time>=c[0] && time<(chapters[k+1]?.[0]??101)}"><time>{{stamp(c[0])}}</time>{{c[1+lang]}}</button></div>
+<div v-if="error" class="error">{{t('无法在当前浏览器播放。','Playback unavailable.')}} <a href="assets/Factuality-QuickStart-EN.mp4" download>{{t('下载视频','Download video')}}</a></div>
+<button class="link back" @click="backToShort"><ico name="arrow-left"></ico>{{t('返回 15 秒短片','Back to 15s preview')}}</button>
+</div>
+<p class="caption">{{t('Factuality 5.2 实际操作录屏，含加速片段。论文、身份信息和审查内容已替换为虚构示例。','Recorded in Factuality 5.2 with some steps sped up. The paper, identities and review text have been replaced with fictional examples.')}}</p>
+</div>
+
+<section id="overview" class="wrap">
+<h2>{{t('系统概述','Overview')}}</h2>
+<p class="intro">{{t('给出一篇论文和一个可核对的问题，主持人根据团队配置分派任务。专家独立审查后，在圆桌上对照证据、回应质疑。主持人把结论、分歧和仍待验证的部分写入同一份报告。','Start with a paper and a question. The chair assigns work to the selected team. Experts review independently, then compare evidence and answer questions. The final report records where they agree, where they differ and what remains unverified.')}}</p>
+<img class="flow" :src="'assets/Factuality-flow.'+ (lang?'en':'zh') +'.svg'" width="1600" height="270" :alt="t('提交审查、主持人分工、N 位专家独立审查、圆桌讨论与按需复核、综合报告','Submit materials, assign tasks, independent review by N experts, discussion and optional cross-checks, final report')">
+<ol class="miniFlow"><li v-for="(a,i) in flow"><ico :name="a[0]"></ico><b>{{a[1+lang]}}</b><span>{{a[3+lang]}}</span></li></ol>
+</section>
+
+<section id="case" class="wide">
+<h2>{{t('交互案例','Interactive case study')}}</h2>
+<p class="intro">{{t('三组成功率分别是 90%、80% 和 60%。摘要里的 72% 是怎么算出来的？','The three batches scored 90%, 80% and 60%. How did the authors arrive at 72%?')}}</p>
+<div class="casebox">
+<div class="source">
+<div class="tools"><b><ico name="file-text"></ico> ParcelSort.pdf</b><div><button @click="zoom=Math.max(1,zoom-.25);focusPaper()" :disabled="zoom<=1" :aria-label="t('缩小','Zoom out')">−</button><button @click="zoom=1;focusPaper()" :aria-label="t('适应页面','Fit width')">{{Math.round(zoom*100)}}%</button><button @click="zoom=Math.min(2.5,zoom+.25);focusPaper()" :disabled="zoom>=2.5" :aria-label="t('放大','Zoom in')">+</button></div><a href="assets/ParcelSort.pdf" target="_blank" rel="noopener">PDF <ico name="arrow-up-right"></ico></a></div>
+<div ref="viewport" class="viewport" tabindex="0" v-html="lang?englishPaper:paper" :lang="lang?'en':'zh-CN'"></div>
+</div>
+<div class="panel">
+<div class="tabrow"><button v-for="(s,i) in steps[lang]" @click="go(i)" :aria-pressed="step===i">{{s[0]}}</button></div>
+<div aria-live="polite">
+<div class="role"><ico :name="['users','chart-column','messages-square','scan-text','file-check'][step]"></ico>{{current[1]}}</div>
+<h3>{{current[2]}}</h3><p>{{current[3]}}</p>
+<div class="math">{{current[4]}}</div>
+<button class="link" @click="focusPaper(true)"><ico name="scan-eye"></ico>{{current[5]}}</button>
+</div>
+<div class="buttons"><button @click="go(step-1)" :disabled="!step" :aria-label="t('上一步','Previous')"><ico name="chevron-left"></ico></button><span>{{step+1}} / 5</span>
+<button class="auto" @click="autoCase"><ico :name="playing?'pause':'play'"></ico>{{playing?t('暂停','Pause'):t('自动播放','Auto-play')}}</button>
+<button class="next" @click="go((step+1)%5)">{{step===4?t('重播','Replay'):t('下一步','Next')}}<ico :name="step===4?'rotate-ccw':'chevron-right'"></ico></button></div>
+</div>
+</div>
+<p class="caption">{{t('示例团队由一名主持人和两名专家组成，人数与分工可配置。此处为教学回放，不调用模型。','This simulated review uses one chair and two experts. Team size and roles are configurable. The PDF opens the Chinese original.')}}</p>
+</section>
+
+<section class="wrap" id="system">
+<h2>{{t('系统架构','System architecture')}}</h2>
+<p class="intro">{{t('一次审查如何从浏览器进入后台，再把报告送回页面？选择组件查看实现，或沿请求路径逐步播放。','Follow a request from the browser to the worker and back. Select a component for implementation details or replay the full path.')}}</p>
+<div class="architecture">
+<div class="diagram">
+<template v-for="(group,j) in layers">
+<div class="nodegroup"><button v-for="id in group" :class="{selected:node===id}" @click="chooseNode(id)" :aria-pressed="node===id"><ico :name="nodes[id][0]"></ico>{{nodes[id][1]}}</button></div>
+<div v-if="j<layers.length-1" class="wires" :class="{fork:j===4,split:j===0||j===1}"><span></span></div>
+</template>
+</div>
+<div class="explain">
+<div class="row"><span>{{t('请求路径','Request path')}}　{{seq+1}} / {{route.length}}</span><button class="link" @click="autoSystem"><ico :name="running?'pause':'play'"></ico>{{running?t('暂停','Pause'):t('播放流程','Replay flow')}}</button></div>
+<div aria-live="polite"><h3>{{nodes[node][1]}}</h3><p>{{nodes[node][2+lang]}}</p><code>{{nodes[node][4]}}</code></div>
+<div class="arrows"><button :disabled="seq===0" @click="jump(seq-1)" :aria-label="t('上一步','Previous')"><ico name="arrow-left"></ico></button><span>{{route[seq][1+lang]}}</span><button @click="jump((seq+1)%route.length)" :aria-label="t('下一步','Next')"><ico :name="seq===route.length-1?'rotate-ccw':'arrow-right'"></ico></button></div>
+</div></div>
+</section>
+
+<section class="wrap" id="mechanisms">
+<h2>{{t('核心机制','Key mechanisms')}}</h2>
+<div class="mechanisms">
+<div class="choices"><div v-for="(m,i) in mechanisms" :class="{chosen:feature===i}"><button :aria-expanded="feature===i" @click="feature=i"><ico :name="m[0]"></ico>{{m[1+lang]}}<ico name="chevron-down"></ico></button><p v-if="feature===i">{{m[3+lang]}}</p></div></div>
+<figure><img :src="'assets/'+mechanisms[feature][5]+'.jpg'" :alt="mechanisms[feature][1+lang]"><figcaption><button class="link" @click="playAt(mechanisms[feature][6])"><ico name="circle-play"></ico>{{t('查看录屏片段','Watch this step')}}　{{stamp(mechanisms[feature][6])}}</button></figcaption></figure>
+</div>
+</section>
+
+<section id="evaluation" class="wrap">
+<h2>{{t('系统验证','System evaluation')}}</h2>
+<p class="intro">{{t('以下结果来自 5.3 版主持人调度与系统集成验证。测试覆盖任务分派、异常恢复和交付流程，未评估模型的论文审查准确率。','These checks cover assignment, recovery and delivery in version 5.3. They do not measure the accuracy of model judgments.')}}</p>
+<table class="results"><thead><tr><th v-for="label in (lang?['Check','Scope','Recorded result']:['验证项目','覆盖范围','记录结果'])">{{label}}</th></tr></thead><tbody>
+<tr v-for="r in results[lang]"><td v-for="v in r">{{v}}</td></tr>
+</tbody></table>
+<details><summary>{{t('异常处理与恢复','Failure handling and recovery')}}<ico name="chevron-down"></ico></summary>
+<div class="fail" v-for="f in failures[lang]"><strong>{{f[0]}}</strong><p>{{f[1]}}</p></div></details>
+</section>
+<section class="wrap" id="skills">
+<h2>{{t('扩展专家能力','Extensible skills')}}</h2>
+<p class="intro">{{t('专家通过 Skill 获得领域检查方法。下面选取 5.3 开发包中的脚本示例，展示如何核对文件、提交检查结果并记录结论。','Skills define the checks each expert can perform. Explore the 5.3 kit to see how a script verifies a file, submits a result and records its limitations.')}}</p>
+<div class="codepanel"><div class="filelist"><button v-for="(file,i) in files" @click="sample=i" :aria-pressed="sample===i"><ico :name="i===2?'square-terminal':'file-text'"></ico>{{file}}</button></div>
+<div class="preview"><div class="description">{{hints[lang][sample]}}</div><pre tabindex="0" :key="sample"><code>{{samples[sample]}}</code></pre></div></div>
+<div class="actions"><a class="pill primary" href="assets/Factuality-5.3-Skill-Kit.zip" download><ico name="download"></ico>{{t('下载 Skill 开发包','Download Skill Kit')}}</a><a class="pill" href="assets/input-integrity.zip" download><ico name="box"></ico>{{t('文件核对示例','File integrity example')}}</a></div>
+</section>
+<section id="resources" class="wrap">
+<h2>{{t('项目资源','Resources')}}</h2>
+<div class="res"><a v-for="item in resources" :href="item[3]+(item[4]==='HTML' && lang?'#en':'')" :download="item[4]==='ZIP'||item[4]==='MP4'||item[4]==='VTT'||item[4]==='MD'?'':null" target="_blank" rel="noopener"><ico :name="item[0]"></ico><b>{{item[1+lang]}}</b><small>{{item[4]}}</small><ico name="arrow-up-right"></ico></a></div>
+</section>
+</main>
+<footer><div class="wrap"><a class="brand" href="#main"><img src="assets/logo.svg" width="26" height="26" alt="">Factuality</a><a href="#main">{{t('回到顶部','Back to top')}}<ico name="arrow-up"></ico></a></div></footer>
+</div>
+<template id="short-film">
+<div ref="shell" class="reel" :class="{expanded}" @keydown.esc="leave">
+  <div class="player">
+    <div class="stage" @click="toggle">
+      <video ref="clip" src="assets/Factuality-15s.mp4" poster="assets/teaser.jpg" playsinline loop preload="auto" :muted="muted" :aria-label="t('从上传论文到生成报告的 15 秒录屏','15-second review walkthrough from upload to report')" @play="paused=false" @pause="paused=true" @seeked="sync(clip.currentTime)" @error="failed=true"></video>
+      <div ref="bubble" class="bubble" :class="{left:cue===1 || cue===6}">
+        <b>{{cue+1}}</b>{{cues[cue][lang]}}
+      </div>
+      <span v-if="failed" class="failed">{{t('短片无法播放，请打开完整演示。','Preview unavailable. Open the full demo below.')}}</span>
+    </div>
+    <div class="controls">
+      <button @click="toggle" :aria-label="paused?t('播放短片','Play preview'):t('暂停短片','Pause preview')" :title="paused?t('播放','Play'):t('暂停','Pause')"><ico class="solid" :name="paused?'play':'pause'"></ico></button>
+      <button @click="audio" :aria-label="muted?t('开启配乐','Enable music'):t('关闭配乐','Mute music')" :title="muted?t('开启配乐','Enable music'):t('关闭配乐','Mute music')"><ico :name="muted?'speakerOff':'speakerOn'"></ico></button>
+      <span class="clock">0:{{String(second).padStart(2,'0')}} <span>/ 0:{{duration}}</span></span>
+      <input ref="track" type="range" min="0" :max="lastFrame" value="0" step="1" :aria-label="t('短片进度','Preview timeline')" @input="seek">
+      <button v-if="!expanded" class="long" @click="$emit('watch-full')">{{t('完整演示','Full demo')}} <span>01:40</span><ico name="circle-play"></ico></button>
+      <button v-else class="long" @click="$emit('language',1-lang)">{{t('EN','中文')}}</button>
+      <button @click="expand" :title="expanded?t('退出全屏','Exit fullscreen'):t('全屏','Fullscreen')" :aria-label="expanded?t('退出全屏','Exit fullscreen'):t('全屏','Fullscreen')"><ico :name="expanded?'minimize':'maximize'"></ico></button>
+    </div>
+  </div>
+</div>
+</template>
+</body></html>

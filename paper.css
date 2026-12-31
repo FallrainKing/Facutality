@@ -1,0 +1,8 @@
+#paper{width:800px;height:1060px;padding:38px 63px;background:#fff;margin:auto}
+#paper small,#paper figcaption,#paper th,#paper .foot,#paper .chart{font:600 15px/1.6 "PingFang SC",sans-serif}
+#paper small,#paper .foot{display:flex;justify-content:space-between;color:#3b557a;padding:0 0 8px;border-bottom:1px solid #89a1bf}
+#paper h1{text-align:center;font-size:34px;margin:26px 0 0;letter-spacing:1px}#paper h2{font-size:21px;margin:18px 0 4px}#paper h4{text-align:center;margin:0 0 25px;font-size:17px;font-weight:400}
+#paper p{margin:4px 0 9px;text-align:justify}#paper table{width:100%;border-collapse:collapse;border-top:2px solid;border-bottom:2px solid;font-variant-numeric:tabular-nums}#paper td,#paper th{text-align:center;width:25%;padding:4px}#paper th{border-bottom:1px solid}
+#paper figcaption{margin:12px 0 6px;text-align:center}.chart{display:grid;grid-template-columns:80px 1fr 62px;gap:6px 12px;margin:8px 55px;align-items:center}.chart div{background:#edf1f6}.chart i{display:block;background:#3967a2;height:16px}
+#paper .foot{margin-top:24px;border-top:1px solid #89a1bf;border-bottom:0;padding-top:10px;font-weight:400}
+#paper{font:18px/1.65 "Songti SC",serif;margin:0;box-shadow:0 2px 10px #152f5a10;color:#172337}#paper .lit{background:#ffe697}#paper #rate.lit{outline:4px solid #ffe697}
