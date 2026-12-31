@@ -9,6 +9,9 @@ import re
 import secrets
 import shutil
 import socketserver
+import select
+import time
+from collections import deque
 import stat
 import subprocess
 import tempfile
@@ -19,8 +22,60 @@ HERE = Path(__file__).resolve().parent
 STORE = HERE.parent / "store"
 SOCK = STORE / "tools.sock"
 IMAGE = os.environ.get("FAC_TOOLS_IMAGE", "fac-tools:1")
-SLOTS = threading.BoundedSemaphore(int(os.getenv("FAC_WORKERS", "3")))
-CHILDREN = threading.BoundedSemaphore(3)
+def capacity():
+    """Leave headroom for the DB, worker and child processes on a shared host."""
+    if os.getenv("FAC_WORKERS"):
+        return max(1, int(os.environ["FAC_WORKERS"]))
+    try:
+        mb = int(next(x.split()[1] for x in Path("/proc/meminfo").read_text().splitlines()
+                      if x.startswith("MemAvailable:"))) // 1024
+        return max(1, min(len(os.sched_getaffinity(0)) // 2, (mb - 4096) // 2304))
+    except (AttributeError, OSError, StopIteration, ValueError):
+        return 3
+
+
+class Admission:
+    def __init__(self, size):
+        self.size, self.active = size, 0
+        self.cv, self.queue = threading.Condition(), deque()
+
+    @contextlib.contextmanager
+    def reserve(self, connection, notify, interval=4):
+        ticket = object()
+        start = time.monotonic()
+        acquired = False
+        with self.cv:
+            self.queue.append(ticket)
+        try:
+            while True:
+                # A dead caller must never start an orphan container.
+                if select.select([connection], [], [], 0)[0]:
+                    raise ConnectionAbortedError()
+                with self.cv:
+                    if self.queue[0] is ticket and self.active < self.size:
+                        self.queue.popleft()
+                        self.active += 1
+                        acquired = True
+                        self.cv.notify_all()
+                        break
+                    position = self.queue.index(ticket) + 1
+                if notify:
+                    notify(dict(queued=position, waited=int(time.monotonic()-start)))
+                with self.cv:
+                    self.cv.wait_for(lambda: self.queue[0] is ticket and self.active < self.size,
+                                     timeout=interval)
+            yield
+        finally:
+            with self.cv:
+                if acquired:
+                    self.active -= 1
+                else:
+                    self.queue.remove(ticket)
+                self.cv.notify_all()
+
+
+SLOTS = Admission(capacity())
+CHILDREN = Admission(3)
 ACTIONS = {"exec", "read", "list", "write", "collect"}
 FRAME = 24 * 1024 * 1024
 
@@ -270,7 +325,16 @@ class Handler(socketserver.StreamRequestHandler):
             return
         if not spec:
             return
-        with CHILDREN if spec.get("child") else SLOTS, tempfile.TemporaryDirectory(
+        pool = CHILDREN if spec.get("child") else SLOTS
+        notify = self.respond if spec.pop("admission_events", False) else None
+        try:
+            with pool.reserve(self.connection, notify):
+                self.serve_workspace(spec, name)
+        except OSError:
+            return
+
+    def serve_workspace(self, spec, name):
+        with tempfile.TemporaryDirectory(
             prefix="fac-tools-"
         ) as tmp:
             started = False

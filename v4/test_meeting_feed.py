@@ -129,7 +129,7 @@ class MeetingTests(unittest.IsolatedAsyncioTestCase):
             if "from calls" in sql:
                 return [dict(id="test",receipt="private",details=json.dumps(dict(input=33,key="secret")))]
             raise AssertionError(sql)
-        with patch.object(feed,"one",one), patch.object(feed,"rows",rows), patch.dict(sys.modules,deliveries=Mock(sealed=lambda *_:False)):
+        with patch.object(feed,"one",one), patch.object(feed,"rows",rows), patch.dict(sys.modules, db=db, deliveries=Mock(sealed=lambda *_:False)):
             snapshot=feed._fields(None,"r",{"id":"reader"},3,1,{"revision":1})
         self.assertNotIn("secret",json.dumps(snapshot))
         self.assertNotIn("private",json.dumps(snapshot))

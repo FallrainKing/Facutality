@@ -5,11 +5,12 @@ import io, re, zipfile
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from review_api import locate
+from trace_projection import visible_run
 
 
 def summaries(c, r):
     return [
-        json.loads(a["meta"])
+        visible_run(a["meta"])
         for a in rows(c, "select meta from native_runs where room=%s order by ts", r)
     ]
 
@@ -48,7 +49,7 @@ def router(U):
                 )
             )
         result = json.loads(t["result"])
-        return a, json.loads(t["meta"]) | result
+        return a, visible_run(t["meta"]) | result
 
     @api.get("")
     def details(r: str, rid: str, u=U):

@@ -2,8 +2,9 @@
 
 from fastapi import APIRouter
 from db import *
+import invitation_codes
 
-SCHEMA = [
+SCHEMA = invitation_codes.SCHEMA + [
     "group_members(gid char(24),person char(24),role_id int,active bool,primary key(gid,person),index(person,active))",
     "group_invites(digest char(64) primary key,gid char(24),issuer char(24),expiry bigint)",
     "grant_groups(grant_id char(24) primary key,gid char(24))",
@@ -136,10 +137,20 @@ def router(auth):
                 if g["level"] <= 1:
                     g["members"] = rows(
                         c,
-                        "select m.person as id,m.role_id as level,u.display,u.name,u.active from group_members m join members u on m.person=u.id where m.active=1 and m.gid=%s order by m.role_id,u.display",
+                        "select m.person as id,m.role_id as level,u.display,u.name,u.active,(select max(a.ts) from group_audit a                         where a.gid=m.gid and a.actor=m.person and a.op='join') joined from group_members m join members u on m.person=u.id where m.active=1 and m.gid=%s order by m.role_id,u.display",
                         g["id"],
                     )
             return result
+
+    @r.get("/accounts")
+    def accounts(u=auth):
+        check(u["lvl"] == 0)
+        with tx() as c:
+            return rows(c, """select m.id,m.display,m.name,m.lvl,m.active,
+                group_concat(d.name order by d.name separator '、') groups_list
+                from members m left join group_members gm on m.id=gm.person and gm.active=1
+                left join domains d on d.id=gm.gid and d.active=1
+                group by m.id order by m.lvl,m.ts""")
 
     @r.post("")
     def create_group(x: dict, u=auth):
@@ -156,51 +167,25 @@ def router(auth):
     @r.post("/join")
     def join(x: dict, u=auth):
         with tx() as c:
-            h = sha(x.get("token", "").strip().split("/")[-1])
-            a = check(
-                one(
-                    c,
-                    "select * from group_invites where digest=%s and expiry>%s for update",
-                    h,
-                    now(),
-                ),
-                "邀请码无效或已使用",
-            )
-            g = a["gid"]
-            issuer = check(
-                one(
-                    c,
-                    "select id,lvl from members where id=%s and active=1",
-                    a["issuer"],
-                )
-            )
-            manage(c, issuer, g)
-            require(not role(c, u["id"], g), "已在此课题组")
+            h = invitation_codes.token_hash(x.get("token"))
+            g = invitation_codes.group_gate(c, h)["gid"]
+            check(not role(c, u["id"], g), "已在此课题组")
+            invitation_codes.consume(c, h, u["id"], g)
             run(
                 c,
                 "insert into group_members values(%s,%s,2,1) on duplicate key update role_id=2,active=1",
                 g,
                 u["id"],
             )
-            run(c, "delete from group_invites where digest=%s", h)
             audit(c, u, g, "join")
             return {"id": g}
 
     @r.post("/{g}/invite")
-    def invite(g: str, u=auth):
+    def invite(g: str, x: dict | None = None, u=auth):
         with tx() as c:
-            manage(c, u, g)
-            token = secrets.token_urlsafe(24)
-            run(
-                c,
-                "insert into group_invites values(%s,%s,%s,%s)",
-                sha(token),
-                g,
-                u["id"],
-                now() + 86400000,
-            )
+            result = invitation_codes.create(c, u, g, x or {})
             audit(c, u, g, "invite")
-            return {"token": token}
+            return result
 
     @r.post("/{g}/member")
     def change(g: str, x: dict, u=auth):
@@ -243,6 +228,14 @@ def router(auth):
                 run(
                     c, "delete from group_invites where gid=%s and issuer=%s", g, person
                 )
+                run(c, """update invitation_codes set revoked=%s,wrapped=null
+                    where issuer=%s and scope_id=%s and revoked is null and wrapped is not null""",
+                    now(), person, g)
+                if g == person:
+                    run(c, "delete from invites where issuer=%s", person)
+                    run(c, """update invitation_codes set revoked=%s,wrapped=null
+                        where issuer=%s and scope_id='' and revoked is null and wrapped is not null""",
+                        now(), person)
                 for table in ["model_grants", "resource_grants"]:
                     run(
                         c,

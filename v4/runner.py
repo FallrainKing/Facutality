@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging, sys, traceback
 from crewai.flow.flow import Flow, start, listen
 from provider5 import Halt, Fault, gate
-import pi_bridge
+import pi_bridge, chair, chair_actions
 
 logging.getLogger("crewai").setLevel(logging.WARNING)
 
@@ -262,39 +262,36 @@ class Round(Flow):
     def plan(self):
         self.stage(self._plan)
 
+    def chair_note(self, step, body, pending=False):
+        if not body:
+            return
+        kind="chair.pending" if pending else "speech"
+        with tx() as c:
+            if not one(c,"select seq from timeline where room=%s and actor=%s and kind=%s and body=%s",
+                       self.r,self.host["name"],kind,body):
+                emit(c,self.r,kind,self.host["name"],body,step=step,speaker=self.host["id"],intent="notice")
+
     def _plan(self):
-        roster = [dict(name=p["name"], role=p["role"]) for p in self.people]
-        raw = self.ask(
-            self.host,
-            "plan",
-            "逐一对团队每个人分派互补、独立的工作。名单 "
-            + dump(roster)
-            + "。只返回 JSON 对象，键为每位专家原名，值为中文任务字符串。不得添加其他人或字段。",
-            True,
-        )
-        try:
-            self.tasks = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
-            if set(self.tasks) != {x["name"] for x in self.people} or not all(
-                isinstance(v, str) and v.strip() for v in self.tasks.values()
-            ):
-                raise ValueError()
-        except Exception:
-            raise Fault("主持人分派格式不符或缺少专家，未自动重试。请核对主持人 Skill")
+        roster = [dict(expert_id=p["id"],name=p["name"],role=p["role"]) for p in self.people]
+        raw = self.ask(self.host, "plan",
+            "逐一对团队每个人分派互补、独立的工作。名单 " + dump(roster)
+            + "。逐位调用 assign_task，按回执只补缺席位。登记完毕后直接简短发言。"
+              "若工具不可用，兼容按每位专家原名到任务字符串的 JSON 对象。", True)
         gate(self.r)
         with tx() as c:
-            if one(
-                c,
-                "select seq from timeline where room=%s and kind='dispatch' limit 1",
-                self.r,
-            ):
+            saved={v["expert_id"]:v["text"] for v in chair_actions.records(c,self.r,"plan")}
+        self.tasks, missing, note, mode = chair.plan(raw,self.people,saved)
+        trace("chair.resolve",room=self.r,step="plan",mode="native" if saved else mode,
+              registered=len(saved),defaults=len(missing))
+        self.chair_note("plan",note)
+        with tx() as c:
+            if one(c,"select seq from timeline where room=%s and kind='dispatch' limit 1",self.r):
                 return
-        self.say(
-            "dispatch",
-            self.host["name"],
-            "\n\n".join("**" + k + "**　" + v for k, v in self.tasks.items()),
-            count=len(self.tasks),
-            phase="plan",
-        )
+            if missing:
+                emit(c,self.r,"chair.default","系统","、".join(missing)+" 未收到单独分工，已按专家职责和原审查目标补齐。")
+            emit(c,self.r,"dispatch",self.host["name"],
+                 "\n\n".join("**"+p["name"]+"**　"+self.tasks[p["id"]] for p in self.people),
+                 count=len(self.tasks),phase="plan",defaults=missing)
 
     @listen(plan)
     def independent(self):
@@ -302,7 +299,7 @@ class Round(Flow):
 
     def _independent(self):
         def do(p):
-            task = self.tasks[p["name"]]
+            task = self.tasks[p["id"]]
             gate(self.r)
             delivery = dl.begin(self.r, p, self.files)
             if delivery["delivered"]:
@@ -331,8 +328,20 @@ class Round(Flow):
             return p["name"], note
 
         workers = min(self.t["parallel"], len(self.people))
+        def assigned(p):
+            try:
+                return do(p)
+            except Halt:
+                raise
+            except Exception:
+                self.say("seat.failed", p["name"], "独审中断，已保留执行记录", agent=p["id"])
+                raise
+
+        for i, person in enumerate(self.people):
+            if i >= workers:
+                self.say("seat.waiting", person["name"], "等待独审席位", agent=person["id"])
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            self.notes = dict(pool.map(do, self.people))
+            self.notes = dict(pool.map(assigned, self.people))
         # A retry resumes after completed interjections, without billing again.
         with tx() as c:
             history = rows(
@@ -357,21 +366,23 @@ class Round(Flow):
         for n in range(1, self.t["rounds"]):
             if len(self.people) < 2:
                 break
-            who = self.ask(
-                self.host,
-                "route" + str(n),
-                '阅读专家记录，选一个需要交叉核对的具体问题。仅输出 JSON {"name":"名单中的一位专家原名","question":"复核问题"}，若无需核查则输出 {} 。名单及记录：'
-                + self.public_notes(),
-            )
-            try:
-                x = json.loads(who[who.index("{") : who.rindex("}") + 1])
-            except Exception:
-                raise Fault("主持人交叉复核指令格式错误")
-            if not x:
+            step = "route"+str(n)
+            roster = [dict(expert_id=p["id"],name=p["name"]) for p in self.people]
+            who = self.ask(self.host,step,
+                "阅读已公开的专家意见，选一个需要交叉核对的具体问题。按名单调用 request_review 指定一位专家，"
+                "已登记则简短发言结束。无需复核时返回 {}。名单："+dump(roster)
+                +"。历史如已压缩请用 read_meeting 或 read_report 查阅原文。")
+            with tx() as c:
+                saved=chair_actions.records(c,self.r,step)
+            choice, note, mode=chair.route(who,self.people,saved[0] if saved else None)
+            trace("chair.resolve",room=self.r,step=step,mode=mode)
+            self.chair_note(step,note,mode=="pending")
+            if mode=="pending":
+                self.unresolved=note or "未获得可确认的交叉复核指令"
+            if not choice:
                 break
-            p = next((a for a in self.people if a["name"] == x.get("name")), None)
-            if not p or not x.get("question"):
-                raise Fault("交叉核查对象不在团队")
+            p=next(a for a in self.people if a["id"]==choice["expert_id"])
+            x=dict(name=p["name"],question=choice["text"])
             route_text = "@" + p["name"] + " " + x["question"]
             with tx() as c:
                 if not one(
@@ -387,9 +398,7 @@ class Round(Flow):
                 p,
                 "cross" + str(n),
                 "根据原文及他人已发布意见，复核以下问题。只说有依据的修正或保留意见，约 180 字。"
-                + dump(x)
-                + "\n"
-                + self.public_notes(),
+                + dump(x) + "。可用 read_meeting 和 read_report 核对原文。",
                 True,
             )
             self.notes["交叉核查" + str(n)] = {
@@ -429,8 +438,7 @@ class Round(Flow):
                 "insert-" + j["id"],
                 "对本轮新增问题直接给出约150字答复，提供证据，供主持人纳入报告。问题："
                 + req["text"]
-                + "\n已发布意见："
-                + self.public_notes(),
+                + "。已发布意见可用 read_meeting 查阅。",
                 req,
             )
             with tx() as c:
@@ -458,13 +466,18 @@ class Round(Flow):
             if run(c,"update review_gates set stage='summary' where room=%s and stage='discussion'",self.r).rowcount:
                 emit(c,self.r,"summary.start","系统","讨论队列已关闭，新增问题将在报告后答复")
         self.consume()
+        pending=getattr(self,"unresolved","")
+        partial=[k for k,v in self.notes.items() if isinstance(v,str) and v.startswith("【部分交付】")]
         report = self.ask(
             self.host,
             "summary",
-            "核对引用的数值、方向和单位，统一正文与摘要口径。基于全部独立意见、交叉核查、用户插话及回复，生成可直接交付的中文 Markdown 报告正文，平台负责标题与版本号，不要自拟版本，保留来源页码、分歧、核查局限、建议。插话须单列回应并保留用户指定标记。复核人严格使用分派记录中的实际复核人，区分复核、复算和口径解释。公开发言顺序只能证明谁先公开，不能据此宣称某人首次发现。不得伪造核验。每个专家的检查数量只对该专家有效，平台会另列统计，不要自行汇总或输出覆盖率。区分事实、推断及限制，按任务所需组织内容。记录："
-            + self.public_notes(),
+            "核对引用的数值、方向和单位，统一正文与摘要口径。基于全部独立意见、交叉核查、用户插话及回复，生成可直接交付的中文 Markdown 报告正文，平台负责标题与版本号，不要自拟版本，保留来源页码、分歧、核查局限、建议。插话须单列回应并保留用户指定标记。复核人严格使用分派记录中的实际复核人，区分复核、复算和口径解释。公开发言顺序只能证明谁先公开，不能据此宣称某人首次发现。不得伪造核验。每个专家的检查数量只对该专家有效，平台会另列统计，不要自行汇总或输出覆盖率。区分事实、推断及限制，按任务所需组织内容。使用当前历史和新增会议记录，缺失时调用 read_meeting、read_report 核实。"
+            + ("部分交付席位："+dump(partial) if partial else "")
+            + ("下列主持人原文没有触发复核，涉及的未核查项必须明确标注，不能视作已验证："+pending if pending else ""),
         )
-        if any(isinstance(v, str) and v.startswith("【部分交付】") for v in self.notes.values()):
+        if pending:
+            report = "> 主持人有一条发言未确认复核对象，未执行额外交叉核查。详见圆桌发言。\n\n"+report
+        if partial:
             report = "> 部分交付。仍有核查项未完成，请结合专家记录和限制阅读。\n\n" + report
         self.finish(report)
 
@@ -716,5 +729,5 @@ if __name__ == "__main__":
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as leader:
         if not one(leader, "select get_lock('factuality:crew', 10) as own")["own"]:
             raise SystemExit("another meeting worker owns the queue")
-        trace("crew.worker", version="5.2")
+        trace("crew.worker", version="5.3")
         runqueue(leader)

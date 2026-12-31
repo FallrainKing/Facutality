@@ -37,7 +37,7 @@ const actionNames = new Map(Object.entries({
   list: "目录", read: "读取", exec: "命令", fetch: "检索", view: "看图",
   write: "写入", entry: "入口脚本", delegate_work_to_coworker: "委派",
   ask_question_to_coworker: "提问", load_skill: "加载技能",
-  speak:"发言",read_meeting:"读取发言",read_report:"读取终答",remember:"保存进度",finish: "交付",
+  speak:"发言",read_meeting:"读取发言",read_report:"读取终答",recall:"检索记录",remember:"保存进度",finish: "交付",
 }));
 const entries = computed(() =>
   props.calls

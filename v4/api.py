@@ -1,5 +1,6 @@
 from resources import *
 import mailauth
+import invitation_codes
 import notices
 import output_api, review_api, deliveries, plaza, identity, spaces, accounts, idproxy
 from fastapi import FastAPI, Request, Response, UploadFile, File, Depends
@@ -69,6 +70,7 @@ app.include_router(identity.router(U))
 app.include_router(accounts.router(U))
 app.include_router(mailauth.router(U))
 app.include_router(spaces.router(U))
+app.include_router(invitation_codes.router(U))
 idproxy.configure(app)
 
 
@@ -76,7 +78,7 @@ idproxy.configure(app)
 def health():
     with tx() as c:
         run(c, "select 1")
-    return {"version": "5.2"}
+    return {"version": "5.3"}
 
 
 failed = collections.defaultdict(list)
@@ -156,20 +158,9 @@ def logout(req: Request, res: Response):
 
 
 @app.post("/api/invite")
-def invite(u=U):
-    check(u["lvl"] < 2)
-    t = secrets.token_urlsafe(24)
+def invite(x: dict | None = None, u=U):
     with tx() as c:
-        check(u["lvl"] == 0 or spaces.role(c, u["id"], u["id"]) == 1)
-        run(
-            c,
-            "insert into invites values(%s,%s,%s,%s)",
-            sha(t),
-            u["id"],
-            u["lvl"] + 1,
-            now() + 86400000,
-        )
-    return {"token": t}
+        return invitation_codes.create(c, u, "", x or {})
 
 
 @app.post("/api/settings")
@@ -222,7 +213,7 @@ def settings(x: dict, u=U):
 def toggle(i: str, u=U):
     with tx() as c:
         check(
-            i != u["id"] and u["lvl"] == 0 and i in scope(c, u),
+            i != u["id"] and u["lvl"] == 0 and one(c, "select id from members where id=%s", i),
             "仅超级管理员可停用整个账号，请使用课题组移出功能",
         )
         check(
@@ -250,7 +241,10 @@ def desk(u=U):
             ids,
         )
         rooms = visible_rooms(c, u)
+        failed_rooms=tuple(x["id"] for x in rooms if x["status"]=="failed")
+        awaiting={x["room"] for x in rows(c,"select room from review_gates where room in %s and stage='blocked' and partial=0",failed_rooms)} if failed_rooms else set()
         for roomrow in rooms:
+            roomrow["awaiting_partial"]=roomrow["id"] in awaiting
             roomrow["filenames"] = [f["name"] for f in json.loads(roomrow.pop("files"))]
         items = rows(
             c,
@@ -806,6 +800,9 @@ def detail(r: str, u=U):
             e["meta"] = json.loads(e["meta"])
             if a["owner"] != u["id"]:
                 e["meta"].pop("request", None)
+        if a["owner"] == u["id"]:
+            from trace_projection import label_views
+            label_views(c, r, a["events"])
         a["calls"] = rows(
             c,
             "select id,actor,step,model,actual,state,tokens,elapsed,receipt,details,ts from calls where room=%s order by ts",
@@ -1021,6 +1018,16 @@ def command(r: str, x: dict, u, files=None):
                 if s == "complete"
                 else "insert"
             )
+            pending = x.get("pending")
+            if pending is not None:
+                require(kind == "supplement" and type(pending) is int and 0 < pending < 2**53)
+                require(x.get("target") in {p["id"] for p in json.loads(a["snap"])["experts"]},
+                        "请选择本场参会专家")
+                require(one(c,"select seq from timeline where room=%s and kind='chair.pending' and seq=%s",
+                            r,pending), "未找到待核查发言")
+                require(not one(c,"select seq from timeline where room=%s and kind='question' "
+                                "and json_extract(meta,'$.pending')=%s",r,pending), "此条发言已转交")
+                require(x.get("version") == a["version"], "请刷新后使用最新报告")
             x = governance.prepare(c, a, x, files or [], kind)
             post = kind=="insert" and one(c,"select room from review_gates where room=%s and stage='summary'",r)
             if post:
@@ -1046,6 +1053,7 @@ def command(r: str, x: dict, u, files=None):
                 cmd=i,
                 target=x["target"],target_name=x["actor"],
                 phase=kind,
+                pending=pending,
                 model=x["model"],
                 skills=x["skills"],
                 attachments=x["attachments"],

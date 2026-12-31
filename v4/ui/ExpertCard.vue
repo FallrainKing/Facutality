@@ -8,7 +8,7 @@ import {
   MessageCircle,
 } from "lucide-vue-next";
 const props = defineProps([
-  "card",
+  "card","trace","dt",
   "agent",
   "room",
   "name",
@@ -16,7 +16,7 @@ const props = defineProps([
   "api",
   "state",
 ]);
-const emit = defineEmits(["ask", "locate", "notify"]);
+const emit = defineEmits(["ask", "locate", "notify","trace"]);
 const filter = ref(""),
   skill = ref(""),
   offset = ref(0),
@@ -42,7 +42,9 @@ const judges = {
 const stop = computed(() => ["stopped", "failed"].includes(props.state));
 const progress = computed(() => {
   const c = props.card;
+  if (props.trace?.partial) return "部分交付";
   if (c.sealed && c.ready) return "初稿已封存";
+  if (!c.delivered && props.trace?.label) return props.trace.label;
   if (!c.delivered)
     return stop.value
       ? "未交付"
@@ -116,17 +118,21 @@ async function locate(x, index) {
 <template>
   <section class="expert-card">
     <header>
-      <span :class="{ amber: card.gaps && card.delivered }">{{
+      <span :class="{ amber: trace?.partial || (card.gaps && card.delivered) }">{{
         progress
       }}</span>
       <b v-if="card.expert">{{ judges[card.expert.judgment] }}</b>
       <small v-if="card.planned">{{ card.planned }} 项检查</small>
-      <small v-else>覆盖范围未统计</small>
+      <button v-if="trace" class="text trail-link" @click="emit('trace')">执行轨迹 <ArrowUpRight /></button>
     </header>
     <small v-if="card.delivered && card.planned">已接收 {{card.received ?? (card.planned-card.missing)}} / {{card.planned}} · {{card.warnings.length||card.missing?'待修正':card.corrected?'修正后通过':'校验通过'}} · 待核实 {{card.uncertain}}</small>
     <p v-if="card.expert || card.legacy">
       {{ card.expert?.summary || card.legacy }}
     </p>
+    <div v-else-if="trace && !card.delivered" class="seat-activity" role="status">
+      <div :class="{risk:trace.failure && !card.ready}">{{card.ready?(stop?"初稿已封存":trace.partial?"初稿已封存，包含未核实项":"等待其他专家交齐"):trace.detail || card.live.join(" · ") || "正在准备独审"}}</div>
+      <small><template v-if="trace.step && !card.ready">第 {{trace.step}} 步 · </template>{{trace.count}} 次响应<template v-if="trace.compacts"> · 压缩 {{trace.compacts}} 次</template><template v-if="trace.at"> · {{dt(trace.at)}}</template></small>
+    </div>
     <p v-else-if="!card.delivered && !stop">
       {{ card.ready ? "等待全部专家交齐" : card.live.join(" · ") || "等待专家意见" }}
     </p>
@@ -296,6 +302,10 @@ async function locate(x, index) {
   </Teleport>
 </template>
 <style scoped>
+.seat-activity{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 16px;margin:5px 0;font-size:14px}
+.seat-activity small{font-variant-numeric:tabular-nums}
+.trail-link{font-size:13px}
+
 .expert-card {
   border-bottom: 1px solid var(--line);
   margin: 9px 0;

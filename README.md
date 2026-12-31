@@ -1,4 +1,4 @@
-# Factuality 5.2
+# Factuality 5.3
 
 **[在线演示](https://fallrainking.github.io/Facutality/?lang=zh) · [Live demo](https://fallrainking.github.io/Facutality/?lang=en)**
 
@@ -12,19 +12,27 @@ Factuality is a self-hosted workspace for reviewing research papers and supporti
 
 | For | Start here |
 | --- | --- |
-| Reviewers and group leads | [Start a review](#start-a-review) · 4.4 Chinese user guide [PDF](docs/user-guide.zh-CN.pdf) and [PowerPoint](docs/user-guide.zh-CN.pptx) |
-| Skill and expert authors | [4.6 output bindings](docs/system-contract-4.6/bindings/README.md) · [5.2 integration contract](v4/README.md#integration-contract) · [4.3 development kit](docs/Factuality-4.3-DevKit.zip) |
+| Reviewers and group leads | [Start a review](#start-a-review) · 5.3 Chinese user guide [PDF](docs/user-guide.zh-CN.pdf) and [PowerPoint](docs/user-guide.zh-CN.pptx) |
+| Skill and expert authors | [4.6 output bindings](docs/system-contract-4.6/bindings/README.md) · [5.3 integration contract](v4/README.md#integration-contract) · [4.3 development kit](docs/Factuality-4.3-DevKit.zip) |
 | Operators | [Installation and upgrades](v4/README.md) · [Workspaces and identity](v4/README.md#43-workspaces-and-identity) |
 
-The 4.4 guide uses an illustrative study and a training workspace. The 4.3 kit uses fictional examples and includes offline exercises. For the current deployment and execution model, see [Architecture](#architecture). The project now uses the spelling **Factuality**. The source directory `v4/`, Compose project name and storage volumes keep their historical names for compatibility.
+The 5.3 guide follows a fictional study from a group invitation to a versioned report. It uses illustrative workspaces and documents. The 4.3 kit uses fictional examples and includes offline exercises. For the current deployment and execution model, see [Architecture](#architecture). The project now uses the spelling **Factuality**. The source directory `v4/`, Compose project name and storage volumes keep their historical names for compatibility.
 
 ## Choose a workspace
 
-**Sign in or register.** Choose **登录** with your username or verified email and password. Choose **注册** with a single-use registration invitation and a reachable email address. Verify the six-digit code within ten minutes, set your username, real name and password, then sign in. Invitations expire after 24 hours. An existing provider-managed account still completes authentication with its original provider.
+A group invitation takes new and returning users to the same destination. Check the group name and sender before joining.
+
+| If you… | What to do |
+| --- | --- |
+| Have an account | Open the link and choose **登录并加入**. Sign in with your username or verified email, complete any second factor, check the account and choose **确认加入**. Existing members can enter the group directly. |
+| Need an account | Choose **注册并加入**. Verify your email, set your username, real name and password, then choose **确认注册并加入**. Use an address where you can receive verification messages promptly. |
+| Have a code instead of a link | Signed-in users can paste either form under **组织与成员 → 加入课题组 → 查看邀请**. New users can paste it on the registration page. |
+
+**Invite members.** Under **组织与成员**, select the destination group before choosing **邀请成员**. The form defaults to a reusable invitation valid for 30 days. Choose single use for one recipient. Available lifetimes are 24 hours, 7 days, 30 days or until disabled. Add a label, choose **生成邀请链接**, and send the invitation privately.
+
+**Manage access.** In **邀请管理**, filter by status and open an invitation to see who joined. Choose **停用邀请** to stop future use. To remove an existing member, use **成员**. Administrator registration uses a separate single-use invitation valid for 24 hours. Older links retain their original scope and expiry.
 
 **Password recovery.** Bind an address under **设置 → 账户与安全 → 绑定邮箱** if the account predates email verification. Choose **忘记密码** to request a reset code. Supply the authenticator or recovery code if two-factor authentication is enabled. A successful reset ends existing sessions. The resource catalog and its downloads require sign-in.
-
-**Joining a group?** A group administrator generates a single-use code under **组织与成员**. Enter it within 24 hours and choose **加入课题组**. A group code adds a membership to an existing account. A registration invitation creates a local account. The two codes serve different purposes.
 
 | Workspace | Who can read your sessions | Available resources |
 | --- | --- | --- |
@@ -60,7 +68,7 @@ A team defines **who reviews what**. A model connection determines **which provi
 | --- | --- | --- |
 | Use a group resource | Open **资源广场 → 广场 → 本组** or filter the resource library by source. Choose **使用团队**. | You use the shared version and its dependencies. Select an authorized model separately. |
 | Share a resource | In the group workspace, open the resource's **… → 分享** menu and select an available audience. | Recipients get a versioned dependency set. Share again to distribute later edits. Use **撤销分享** to end the grant. |
-| Share a model | As an administrator, open **模型连接 → … → 分享** and choose a group or member. | The connection owner pays. Recipients cannot read the key or forward the grant. There is no application-level spending cap on new grants. |
+| Share a model | As an administrator, open **模型连接 → 共享 API** and choose a group or member. | The connection owner pays. Recipients cannot read the key or forward the grant. There is no application-level spending cap on new grants. |
 | Add a public release | Open **资源广场 → 广场 → 公共 → 查看内容**. Signed-in members can download JSON or choose **添加到我的库**. | Installation creates local copies of the selected version and its dependencies. It does not start a review. |
 | Publish publicly | Open **… → 公开发布**, examine the full preview, confirm rights to release all content under CC0 and submit. | Members submit to their group administrators. Administrators of the selected group can publish directly. Publication excludes models, session data, scripts and additional files. |
 
@@ -83,6 +91,10 @@ Recipients can select **分享给我** in the same workspace. They can read the 
 A link to a report version or PDF page preserves navigation state and still requires permission. The PDF reader can reuse up to three documents in memory during a browser session. Signing out clears the cache.
 
 ## Read progress and results
+
+**Follow one specialist.** The expert card distinguishes a queued workspace, a model response in progress and a sealed draft. A sealed draft waits for the other independent reviews. Select a participant under **执行记录** to search that participant’s [activity history](v4/ui/SeatHistory.vue), inspect context compactions and check individual requests. A completed tool action confirms execution only. Use the expert’s submitted evidence to evaluate the finding.
+
+**Resolve an unassigned request.** When the host cannot identify a unique specialist, the meeting can retain the original text with **未自动分派，已保留原文**. Once the report is ready, the session owner can choose **指定专家补查**, select the intended reviewer, edit the question and choose **补查并更新报告**. Check for an existing handoff before requesting another review.
 
 The [dashboard](v4/ui/Dashboard.vue) combines recent sessions with 7-day and 30-day trends, expert participation, model responses, reported token use and review gaps. Open a session's execution record for individual calls and script status. Provider usage receipts may differ from billing records.
 
@@ -112,7 +124,7 @@ flowchart LR
 | [Vue workspace](v4/ui/App.vue), [composer](v4/ui/Composer.vue) and [PDF.js reader](v4/ui/Reader.vue) | Session routes, attachments, expert and Skill selection, source annotations and version navigation. |
 | [CopilotKit Vue](v4/ui/Feed.vue), [CopilotKit Runtime](v4/ui/runtime/README.md) and [AG-UI](v4/meeting_feed.py) | A composer sends meeting messages. A separate observer streams committed events, model steps, tool receipts, speaker text, state changes and report notices. The API checks the caller's permissions. |
 | [FastAPI](v4/api.py), [access rules](v4/governance.py) and [MySQL](v4/db.py) | Authentication, domains, resource versions, grants, queued commands, evidence, receipts and reports. Uploaded originals and text layers live in separate file storage. |
-| [Workspace membership](v4/spaces.py) and [resource releases](v4/plaza.py) | Group-specific roles, joining codes, release previews, group review, direct publication, installations and safety bans. |
+| [Workspace membership](v4/spaces.py) and [resource releases](v4/plaza.py) | Group-specific roles, [managed invitations](v4/invitation_codes.py), release previews, group review, direct publication, installations and safety bans. |
 | [Accounts](v4/accounts.py) and [optional Keycloak integration](v4/identity.py) | Local TOTP and recovery codes, sessions, verified email signup and explicit identity linking. The bundled identity service has its own database. |
 | [Meeting worker](v4/runner.py) and [Pi sessions](v4/pi/seat.mjs) | The worker schedules jobs and limits concurrent meetings. CrewAI Flow sequences planning, independent work, cross-checks and synthesis. Pi manages model turns, tool results, image history and context compaction for each participant. Each Skill defines the subject-specific work. |
 | [Model gateway](v4/provider5.py) | The [Pi bridge](v4/pi_bridge.py) passes requests to the gateway, which checks permissions, translates individual requests through the OpenAI or Anthropic SDK, and records responses and reported usage. Supported protocols are OpenAI Responses, Chat Completions and Anthropic Messages. |
@@ -153,14 +165,15 @@ Follow the [deployment guide](v4/README.md). Use [base Compose](v4/compose.yaml)
 
 ```sh
 cd v4
+python -m unittest test_chair test_chair_invariants test_admission test_trace_projection
 python -m unittest test_round_agents test_agent_tools test_execution_loop test_provider5 test_workspace_resume test_meeting_feed test_contracts
 cd ui
 npm ci --legacy-peer-deps
-node --test meetingState.test.mjs meetingView.test.mjs
+node --test *.test.mjs ../pi/recall.test.mjs
 npm run build
 ```
 
-The frontend build needs the bundled `web/vendor/pdfjs` directory. The offline Python tests above use the application dependencies, the real CrewAI framework and simulated provider responses. For database-backed permissions checks, run both `python test_access.py` and `python test_43.py` inside the API container of an **isolated deployment**. Initialization can apply migrations before the access tests roll back their fixtures.
+The frontend build needs the bundled `web/vendor/pdfjs` directory. The offline Python tests above use the application dependencies, the real CrewAI framework and simulated provider responses. For database-backed permissions checks, run both `python test_access.py` and `python test_43.py` inside the API container of an **isolated deployment**. Run the invitation suite there with `FAC_TEST_ROLLBACK=1 python -m unittest test_invitation_codes`. It exercises registration and membership with an in-memory mail outbox. Initialization can apply migrations before the access tests roll back their fixtures.
 
 ### Material and privacy limits
 

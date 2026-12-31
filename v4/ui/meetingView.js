@@ -61,3 +61,48 @@ export function highlight(md) {
     return html + escape(text.slice(pos));
   };
 }
+
+// Per-seat timeline survives reconnects and repeated expert.started events.
+// Only committed activity is displayed. No draft text is needed while sealed.
+export function seatTrace(room, name) {
+  const calls = room.calls.filter(c=>c.actor===name);
+  const raw = room.events.filter(e=>e.actor===name &&
+    ["seat.failed","seat.waiting","expert.started","native.progress","pi.activity","pi.compact","review.ready","review","skill.load"].includes(e.kind));
+  const starts = new Map();
+  const events=[];
+  for(const e of raw) {
+    const id=e.meta?.action_id;
+    if(id && e.meta.status==="started") starts.set(id,e);
+    const prior=id && starts.get(id);
+    if(prior && prior!==e) {
+      starts.delete(id);
+      events.push({...e,duration:Math.max(0,e.ts-prior.ts),body:e.meta.source_name?e.body+" · "+e.meta.source_name:e.body});
+    } else if(!prior) events.push(e);
+  }
+  events.push(...starts.values());
+  events.sort((a,b)=>a.seq-b.seq);
+  const call = calls.at(-1);
+  const last = events.at(-1);
+  const action = events.findLast(e=>e.kind==="native.progress" || e.kind==="pi.activity");
+  const step = call?.details?.turn || (call?.step?.startsWith("tool-") && Number(call.step.split("-").at(-1)));
+  const active = ["running","answering"].includes(room.status);
+  const failure = last?.kind==="seat.failed" || last?.meta?.workspace==="failed" ||
+    ["工作区创建失败","执行中断","工作区恢复失败"].includes(last?.body);
+  const waiting = last?.kind==="seat.waiting" || last?.meta?.workspace==="queued";
+  const busy = active && !failure && !waiting && call?.state==="sending";
+  const label = failure ? "已中断" : room.status==="paused" ? "已暂停" :
+    !active ? "" : waiting ? "排队中" :
+    last?.meta?.workspace==="starting" ? "申请工作区" :
+    last?.meta?.workspace==="restoring" ? "恢复中" :
+    busy ? call.details?.context_summary ? "压缩上下文" : "模型响应中" :
+    last?.kind==="pi.compact" ? "已压缩上下文" :
+    last?.meta?.status==="started" ? "执行工具" : "独立审查中";
+  const ready = events.find(e=>e.kind==="review.ready" || e.kind==="review");
+  const partial = !!ready && (ready.meta?.partial || events.some(e=>e.seq<ready.seq && e.kind==="native.progress" && e.meta?.status==="partial"));
+  return {calls, events, label, failure, waiting, busy, step, partial,
+    detail: waiting || failure ? last?.body : action?.body,
+    at:(waiting || failure ? last : action)?.ts,
+    count:calls.filter(c=>c.state==="ok").length,
+    tokens:calls.reduce((sum,c)=>sum+(c.tokens||0),0),
+    compacts:events.filter(e=>e.kind==="pi.compact").length};
+}

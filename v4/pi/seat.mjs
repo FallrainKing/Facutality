@@ -1,5 +1,7 @@
 // One Pi session per seat. The parent is an authenticated transport for SDK requests,
 // sandbox capabilities and the meeting feed. It does not schedule agent turns.
+// Production mounts the SDK entrypoint beside its dependencies and the source tree separately.
+const {recall}=await import(import.meta.url==='file:///opt/pi/seat.mjs'?'/srv/pi/recall.mjs':'./recall.mjs')
 import {createInterface} from 'node:readline'
 import {mkdtempSync, mkdirSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -63,7 +65,25 @@ async function main(cfg){
   if(!model)throw Error("Missing seat model")
   mkdirSync(cfg.dir,{recursive:true,mode:0o700})
   const manager=SessionManager.continueRecent(cfg.dir,cfg.dir)
-  const before=manager.getBranch().length
+  const branch=manager.getBranch()
+  const before=branch.length
+  // A stopped process may persist an assistant batch before all tool replies.
+  // Close only unpaired calls in that tail. Never execute side effects on recovery.
+  const answered=new Set()
+  for(let i=before-1;i>=0;i--){
+    const m=branch[i].message
+    if(!m)continue
+    if(m.role==='toolResult'){answered.add(m.toolCallId);continue}
+    if(m.role==='assistant' && m.stopReason==='toolUse'){
+      for(const item of m.content){
+        if(item.type!=='toolCall'||answered.has(item.id))continue
+        manager.appendMessage({role:'toolResult',toolName:item.name,toolCallId:item.id,isError:true,
+          content:[{type:'text',text:'中断时未收到回执，请先查已有文件确认执行情况，不要盲目重放。'}],
+          timestamp:Date.now()})
+      }
+    }
+    break
+  }
   const resourceLoader={
     getExtensions:()=>({extensions:[],errors:[],runtime:createExtensionRuntime()}),
     getSkills:()=>({skills:[],diagnostics:[]}),getPrompts:()=>({prompts:[],diagnostics:[]}),
@@ -74,9 +94,11 @@ async function main(cfg){
   const customTools=cfg.tools.map(t=>({...t,label:t.name,executionMode:"sequential",
     execute:async(id,args,signal)=>{
       signal?.throwIfAborted()
-      const result=await rpc("tool",{name:t.name,args,call:id})
+      const prior=t.name==="recall"?recall(manager.getBranch(),cfg.run,args,
+        Math.max(512,Math.min(6000,Math.floor(cfg.context/16)))):undefined
+      const result=await rpc("tool",{name:t.name,args,call:id,prior})
       if(result.steer)await session.steer(result.steer)
-      return {content:[{type:"text",text:result.text},...(result.images||[])],details:{}}
+      return {content:[{type:"text",text:result.text},...(result.images||[])],details:result.indexed?{run:cfg.run,stage:result.stage}:{}}
     }}))
   const settingsManager=SettingsManager.inMemory({cacheWarming:'off',retry:{enabled:false,provider:{maxRetries:0}},
     compaction:{enabled:true,reserveTokens:Math.min(16384,Math.floor(cfg.context/4)),keepRecentTokens:cfg.keep||Math.min(20000,Math.floor(cfg.context/4))}})

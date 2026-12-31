@@ -81,7 +81,7 @@ def index_asset(c, i):
 
 
 def migrate():
-    import plaza, identity, accounts, mailauth
+    import plaza, identity, accounts, mailauth, invitation_codes
 
     with tx() as c:
         for q in (
@@ -95,6 +95,7 @@ def migrate():
         ):
             run(c, "create table if not exists " + q)
     with tx() as c:
+        invitation_codes.adopt_pending(c)
         spaces.seed(c)
         plaza.migrate(c)
         if one(c, "select * from upgrade_log where version='4.2'"):

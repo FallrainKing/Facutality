@@ -12,7 +12,10 @@ const props = defineProps({
   api: Function,
   complete: Function,
   external: Boolean,
+  invite: Object,
 });
+const emit = defineEmits(["clear-invite", "joined"]);
+const target = ref();
 const mode = ref("login"),
   stage = ref("start"),
   busy = ref(false),
@@ -111,6 +114,14 @@ async function legacy() {
   location.assign(result.url);
 }
 async function sendCode() {
+  if (enrolling.value) {
+    form.token = props.invite?.token || form.token;
+    target.value = await props.api("invitations/preview", {
+      token: form.token,
+    });
+    if (target.value.kind === "join")
+      throw Error("此旧邀请仅供已有账号使用，请登录后加入。");
+  }
   await props.api(enrolling.value ? "register/code" : "recovery/code", {
     email: form.email,
     token: form.token,
@@ -147,7 +158,7 @@ async function submit() {
   }
   if (stage.value === "start") return sendCode();
   if (form.password !== form.confirm) throw Error("两次输入的密码不一致");
-  await props.api(
+  const result = await props.api(
     enrolling.value ? "register" : "recovery/reset",
     enrolling.value
       ? { ...form }
@@ -159,6 +170,24 @@ async function submit() {
           code: form.code,
         },
   );
+  if (enrolling.value) {
+    emit("clear-invite");
+    if (result.group) {
+      try {
+        const login = await props.api("login", {
+          name: form.name,
+          password: form.password,
+        });
+        if (login.ok) {
+          clear();
+          emit("joined", result.group);
+          return;
+        }
+      } catch {
+        /* Registration succeeded even if the separate login request failed. */
+      }
+    }
+  }
   form.name = enrolling.value ? form.name : form.email;
   clear();
   form.token = "";
@@ -170,6 +199,25 @@ async function submit() {
     <form ref="root" class="entry" @submit.prevent="run(submit)" data-sensitive>
       <div class="wordmark"><Feather />Factuality</div>
       <h1><CheckCircle2 v-if="stage === 'done'" />{{ title }}</h1>
+      <p v-if="invite || (enrolling && stage === 'verify' && target)">
+        {{
+          (invite || target).group
+            ? "加入课题组 · " + (invite || target).group
+            : "注册管理员账号"
+        }}
+        <button
+          v-if="invite && stage === 'start'"
+          type="button"
+          class="text"
+          @click="
+            form.token = '';
+            target = null;
+            emit('clear-invite');
+          "
+        >
+          不使用此邀请
+        </button>
+      </p>
       <template v-if="stage === 'done'">
         <p>
           {{
@@ -211,8 +259,8 @@ async function submit() {
           />
         </template>
         <template v-else-if="stage === 'start'">
-          <template v-if="enrolling">
-            <label for="invite-token">注册邀请码</label>
+          <template v-if="enrolling && !invite">
+            <label for="invite-token">邀请码</label>
             <input
               id="invite-token"
               v-model.trim="form.token"
@@ -220,12 +268,14 @@ async function submit() {
               placeholder="输入邀请码或粘贴邀请链接"
               required
             />
-            <small>由管理员提供，24 小时内有效。入组码仅用于已有账号。</small>
           </template>
-          <p v-else>输入账号已绑定的邮箱，获取重置密码的验证码。</p>
+          <p v-else-if="!enrolling">
+            输入账号已绑定的邮箱，获取重置密码的验证码。
+          </p>
           <label for="email">邮箱</label>
           <input
             id="email"
+            :aria-describedby="enrolling ? 'email-advice' : undefined"
             type="email"
             v-model.trim="form.email"
             placeholder="name@example.com"
@@ -233,6 +283,10 @@ async function submit() {
             maxlength="254"
             required
           />
+          <small id="email-advice" v-if="enrolling"
+            >建议使用国内邮箱（如 QQ、163）或学校邮箱。Gmail
+            可能延迟收到或收不到验证码。</small
+          >
         </template>
         <template v-else>
           <p>
@@ -353,7 +407,9 @@ async function submit() {
                 : stage === "start"
                   ? "获取验证码"
                   : enrolling
-                    ? "完成注册"
+                    ? target?.group
+                      ? "确认注册并加入"
+                      : "完成注册"
                     : "确认重置"
           }}
         </button>
@@ -375,7 +431,7 @@ async function submit() {
         >
           <ArrowLeft />{{
             stage === "verify"
-              ? "修改邮箱" + (enrolling ? "或邀请码" : "")
+              ? "修改邮箱" + (enrolling && !invite ? "或邀请码" : "")
               : "返回登录"
           }}
         </button>

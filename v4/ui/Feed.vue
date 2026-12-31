@@ -157,7 +157,7 @@ defineExpose({send});
 <template>
   <div v-if="connection && (active || connection.includes('中断'))" class="live-status" role="status">
     <span :class="{ connected: connection === '实时同步' }">{{ connection }}</span>
-    <small v-if="activity && active">{{ activity }}</small>
+    <small v-if="activity && active && !Object.values(room.cards || {}).some(c=>c.sealed)">{{ activity }}</small>
   </div>
 </template>
 <style scoped>

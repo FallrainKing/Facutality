@@ -37,6 +37,7 @@ import {
   Download,
 } from "lucide-vue-next";
 import Inbox from "./Inbox.vue";
+import InviteLanding from "./InviteLanding.vue";
 import Groups from "./Groups.vue";
 import Security from "./Security.vue";
 import Actions from "./Actions.vue";
@@ -44,6 +45,7 @@ import Plaza from "./Plaza.vue";
 import AccountEntry from "./AccountEntry.vue";
 import RoomSharing from "./RoomSharing.vue";
 import NewQuestion from "./NewQuestion.vue";
+import ReviewRequest from "./ReviewRequest.vue";
 import Composer from "./Composer.vue";
 import PaneDivider from "./PaneDivider.vue";
 import Dashboard from "./Dashboard.vue";
@@ -54,7 +56,8 @@ import ModelCalls from "./ModelCalls.vue";
 import NativeReport from "./NativeReport.vue";
 import SkillPicker from "./SkillPicker.vue";
 import MarkdownIt from "markdown-it";
-import { activityFor, reportRun, speakerPattern, highlight } from "./meetingView.js";
+import SeatHistory from "./SeatHistory.vue";
+import { seatTrace, activityFor, reportRun, speakerPattern, highlight } from "./meetingView.js";
 import { mergeMeeting } from "./meetingState.js";
 const live = ref();
 const Reader = defineAsyncComponent(() => import("./Reader.vue"));
@@ -89,8 +92,7 @@ const desk = ref(),
   goal = ref(""),
   files = ref([]),
   team = ref(""),
-  invite = ref(""),
-  origin = location.origin,
+  selectShareSpace = ref(false),
   feed = ref(),
   paper = ref(0),
   pg = ref(1),
@@ -249,7 +251,10 @@ const captions = {
   note: "原文批注",
   goal: "审查目标",
   dispatch: "主持人分派",
+  "chair.default": "补充分工",
+  "chair.pending": "待核实",
   "expert.started": "独立审查",
+  "seat.waiting": "独立审查",
   review: "独立审查",
   route: "主持人转交",
   cross: "交叉核查",
@@ -260,7 +265,7 @@ const captions = {
   "summary.start": "汇总开始",
   "review.blocked": "交付不完整",
   "compact.request": "压缩请求",
-  "pi.compact": "上下文压缩",
+
   insertion: "插话答复",
   reply: "事后答复",
   report: "完整报告",
@@ -316,8 +321,27 @@ const pendingSpeech = computed(() => {
   const answered = new Set(items.filter(e=>e.kind==="speech" && e.meta.reply_to).map(e=>e.meta.reply_to));
   return new Set(items.filter(e=>e.kind==="speech" && e.meta.intent==="question" && !answered.has(e.seq)).map(e=>e.seq));
 });
+const awaitingPartial=computed(()=>room.value.status==="failed" &&
+  room.value.events.findLast(e=>["review.blocked","discussion.open","control"].includes(e.kind))?.kind==="review.blocked");
+const independent = computed(()=>room.value.events.some(e=>e.kind==="dispatch") &&
+  !room.value.events.some(e=>e.kind==="discussion.open") && !room.value.version);
+const seats = computed(()=>new Map(room.value.actors.map(a=>[a.name,seatTrace(room.value,a.name)])));
+const traceName = ref("");
+const traceNames = computed(()=>[...new Set([...room.value.actors.map(a=>a.name),
+  ...room.value.calls.map(c=>c.actor),...nativeRuns.value.map(r=>r.actor)])]);
+const selectedName = computed(()=>traceNames.value.includes(traceName.value) ? traceName.value :
+  room.value.calls.findLast(c=>c.state==="sending")?.actor || traceNames.value[0]);
+const traceView = computed(()=>seats.value.get(selectedName.value) || seatTrace(room.value,selectedName.value));
+function showTrace(name) {
+  traceName.value=name;
+  tab.value="logs";
+  route();
+}
 const msgs = computed(() =>
   room.value.events.filter((e, i, all) => {
+    if (e.kind==="error" && e.body.startsWith("独审存在必要交付缺口") && all.some(t=>t.kind==="review.blocked")) return false;
+    if (e.kind==="seat.waiting") return independent.value && active.value && !room.value.cards?.[e.meta.agent] &&
+      all.findLast(t=>t.actor===e.actor && t.kind==="seat.waiting")===e;
     if (!captions[e.kind]) return false;
     if (e.kind === "review" && room.value.cards?.[e.meta.agent]) return false;
     return (
@@ -326,6 +350,10 @@ const msgs = computed(() =>
         (t) => t.kind === e.kind && t.meta.agent === e.meta.agent,
       ) === i
     );
+  }).sort((a,b)=>{
+    if(!active.value || !independent.value) return 0;
+    const card=e=>Number(["expert.started","seat.waiting"].includes(e.kind));
+    return card(a)-card(b);
   }),
 );
 const revision = (r) =>
@@ -380,6 +408,9 @@ function showFinal() {
 function participantLabel(actor, index) {
   const r = room.value,
     name = actor.name;
+  const trace=seats.value.get(name);
+  if(index && independent.value && !r.cards?.[actor.id]?.ready && (r.cards?.[actor.id] || trace?.waiting) && trace?.label)
+    return trace.label;
   if (runningNative.value.some((x) => x.actor === name))
     return r.status === "paused" ? "已暂停" : index ? "核验中" : "进行中";
   if (r.calls.some((c) => c.actor === name && c.state === "sending"))
@@ -389,6 +420,7 @@ function participantLabel(actor, index) {
   if (run?.state === "failed") return "已中断";
   if (run?.state === "partial") return "部分交付";
   const card = r.cards?.[actor.id];
+  if (trace?.partial) return "部分交付";
   if (card?.sealed && card.ready) return "已封存";
   if (!index && !r.version && !reviews.value.size && r.events.some(e=>e.kind==="dispatch")) return "已分派";
   const event = r.events.findLast(e=>e.actor===name && e.kind==="native.progress");
@@ -607,7 +639,47 @@ const defaultModel = computed(
     preferredModel.value ||
     (availableModels.value.length === 1 ? availableModels.value[0].id : ""),
 );
+const pendingKey = "factuality.invite"
+function incoming(){
+ const match=location.hash.match(/^#(?:\/invite\/)?([A-Za-z0-9_-]{32})$/)
+ return match?.[1] || (location.hash.startsWith("#/invite/") ? "invalid" : "")
+}
+const landing=ref(incoming())
+const pending=ref(null)
+try {
+ const saved=JSON.parse(sessionStorage.getItem(pendingKey))
+ if(!landing.value && saved?.until>Date.now() && ["#/register","#/login","#/forgot","#/dashboard",""].includes(location.hash))pending.value=saved
+ else sessionStorage.removeItem(pendingKey)
+}catch{sessionStorage.removeItem(pendingKey)}
+function forgetInvite(){sessionStorage.removeItem(pendingKey);pending.value=null}
+function openInvitation(input){
+ const t=input.trim().split("#").pop().replace(/^\/invite\//,"")
+ location.hash="/invite/"+(/^[A-Za-z0-9_-]{32}$/.test(t)?t:"invalid")
+}
+function authInvite(mode,info){
+ const state={...info,token:landing.value,until:Date.now()+1800000}
+ sessionStorage.setItem(pendingKey,JSON.stringify(state));pending.value=state
+ history.replaceState(null,"","#/"+mode)
+ landing.value=""
+}
+function cancelInvitation(){
+ forgetInvite()
+ history.replaceState(null,"",desk.value?"#/organization":"#/login")
+ landing.value=""
+ if(desk.value) go("org")
+}
+async function switchInviteAccount(){
+ await api("logout",{})
+ sessionStorage.removeItem("workspace")
+ clearPapers()
+ location.reload()
+}
+function enterGroup(id){
+ forgetInvite()
+ changeSpace(id,"#/organization")
+}
 function route(save = false) {
+  if (landing.value) return;
   if (!desk.value || restoring) return;
   let path = paths[page.value];
   if (room.value) {
@@ -616,6 +688,10 @@ function route(save = false) {
       room.value.id +
       "/" +
       (tab.value === "room" ? "chat" : tab.value);
+    if (tab.value === "logs" && selectedName.value) {
+      traceName.value=selectedName.value;
+      path += "?seat="+encodeURIComponent(selectedName.value);
+    }
     if (tab.value === "reader" && room.value.files[paper.value])
       path += "/" + room.value.files[paper.value].id + "?page=" + pg.value;
     if (tab.value === "report") {
@@ -628,7 +704,16 @@ function route(save = false) {
     history[save ? "replaceState" : "pushState"](null, "", "#/" + path);
 }
 async function restore() {
+  landing.value=incoming()
+  if(landing.value){forgetInvite();return}
   if (!desk.value) return;
+  if(pending.value){
+    const t=pending.value.token
+    forgetInvite()
+    history.replaceState(null,"","#/invite/"+t)
+    landing.value=t
+    return
+  }
   const n = ++routeSeq;
   restoring = true;
   try {
@@ -641,6 +726,7 @@ async function restore() {
         setRoom(a);
       }
       tab.value = Object.hasOwn(tabs, key) ? key : "room";
+      if(tab.value==="logs") traceName.value=new URLSearchParams(query).get("seat")||"";
       if (tab.value === "report") {
         version.value = Number(v) || 0;
         nativeId.value = new URLSearchParams(query).get("skill") || "";
@@ -781,6 +867,7 @@ function setRoom(a, t = "room") {
   go("meeting");
   membersOpen.value = false;
   room.value = a;
+  traceName.value="";
   tab.value = t;
   paper.value = 0;
   pg.value = 1;
@@ -966,6 +1053,14 @@ async function annotate(v) {
     (m) => m.manual && m.id === room.value.events.at(-1)?.seq,
   );
 }
+async function reassign(request) {
+  const current = room.value;
+  await api("rooms/" + current.id, {
+    ...request, op:"supplement", version:current.version, cmd:crypto.randomUUID(),
+  });
+  if (current.id === room.value?.id) await sync();
+  await refresh();
+}
 async function command(op, t, id = room.value.id) {
   if (
     ["delete", "stop"].includes(op) &&
@@ -998,6 +1093,14 @@ async function command(op, t, id = room.value.id) {
 const owned = (x) => !x.shared && !x.data.grant;
 const canShare = (x) =>
   owned(x) && !personal.value && (x.kind !== "model" || me.value.level < 2);
+const modelGroups = computed(() => desk.value?.workspaces?.filter(g => g.level < 2) || []);
+function shareModel(x) {
+  if (canShare(x) && desk.value.domain) {
+    share.value = { id: x.id, audience: "domain", target: desk.value.domain };
+  } else {
+    selectShareSpace.value = true;
+  }
+}
 const canSetDefault = (x) => ["model", "team"].includes(x.kind) && !x.invalid;
 const endpointChanged = computed(() => {
   const e = edit.value;
@@ -1182,15 +1285,6 @@ const source = (x) =>
   x.data.grant || (x.kind === "model" && x.shared)
     ? "上级共享"
     : { 本域: "本组", 跨域: "跨组" }[x.source] || x.source || "个人";
-const domainName = (m) =>
-  desk.value.domains.find((d) => d.id === m.domain)?.name || "";
-async function renameDomain(m) {
-  const name = prompt("课题组名称", domainName(m))?.trim();
-  if (name) {
-    await api("domain/" + m.domain, { name });
-    await refresh();
-  }
-}
 const outgoing = computed(() =>
   (desk.value?.grants || [])
     .filter((g) => g.kind)
@@ -1239,11 +1333,14 @@ async function useDefault(x) {
 </script>
 <template>
   <div v-if="toast" id="toast" role="status">{{ toast }}</div>
-  <template v-if="!desk"
+  <InviteLanding v-if="landing && authReady" :key="landing" :api="api" :desk="desk" :token="landing"
+   @auth="authInvite" @cancel="cancelInvitation" @switch="switchInviteAccount" @enter="enterGroup"/>
+  <template v-else-if="!desk"
     ><AccountEntry
       v-if="authReady"
       :api="api"
       :complete="signedIn"
+      :invite="pending" @clear-invite="forgetInvite" @joined="enterGroup"
       :external="identity.enabled"
   /></template>
   <template v-else>
@@ -1258,7 +1355,7 @@ async function useDefault(x) {
     />
     <aside id="navigation" :class="{ open: navOpen }">
       <div class="brand">
-        <i><Feather /></i>Factuality<small>5.2</small>
+        <i><Feather /></i>Factuality<small>5.3</small>
       </div>
       <select
         class="workspace"
@@ -1340,10 +1437,10 @@ async function useDefault(x) {
           v-if="room"
           class="tag"
           :class="{
-            amber: room.status === 'paused',
-            red: room.status === 'failed',
+            amber: room.status === 'paused' || awaitingPartial,
+            red: room.status === 'failed' && !awaitingPartial,
           }"
-          >{{ states[room.status] }}</span
+          >{{ awaitingPartial?"待确认":states[room.status] }}</span
         >
         <div class="push" />
         <small v-if="room" class="truncate">{{
@@ -1383,9 +1480,8 @@ async function useDefault(x) {
         </div>
         <div class="mainroom" v-show="tab === 'room'">
           <div class="chat">
-            <div v-if="active" class="meeting-pulse" role="status" :class="{paused: room.status==='paused'}">
+            <div v-if="active && !independent" class="meeting-pulse" role="status" :class="{paused: room.status==='paused'}">
               <i aria-hidden="true"></i>
-              <b v-if="room.events.some(e=>e.kind==='dispatch') && !room.events.some(e=>e.kind==='discussion.open') && !room.version" style="white-space:nowrap">独审已交 {{submitted}}/{{room.actors.length-1}} · 待讨论 {{room.events.filter(e=>e.kind==='held').length}}</b>
               <span :title="activity.join('　')">{{ activity.join("　 /　") || "等待下一步调度…" }}</span>
             </div>
             <div class="feed" ref="feed">
@@ -1411,13 +1507,15 @@ async function useDefault(x) {
                       [...e.meta.skills, ...e.meta.attachments].join(" · ")
                     }}</small
                   >
+                  <div v-if="e.kind==='seat.waiting'" class="hint">等待独审席位</div>
                   <ExpertCard
                     v-if="
                       e.kind === 'expert.started' &&
-                      room.cards?.[e.meta.agent] &&
-                      (room.cards[e.meta.agent].planned ||
-                        !nativeRuns.some((r) => r.actor === e.actor))
+                      room.cards?.[e.meta.agent]
                     "
+                    :trace="seats.get(e.actor)"
+                    :dt="dt"
+                    @trace="showTrace(e.actor)"
                     :card="room.cards[e.meta.agent]"
                     :room="room.id"
                     :agent="e.meta.agent"
@@ -1447,6 +1545,8 @@ async function useDefault(x) {
                     }"
                     v-html="fmt(e.body)"
                   />
+                  <ReviewRequest v-if="e.kind==='chair.pending'" :entry="e" :room="room"
+                    :own="own" :busy="busy" @dispatch="request => act(() => reassign(request))" />
                   <button
                     v-if="e.kind === 'report'"
                     class="text"
@@ -1482,12 +1582,12 @@ async function useDefault(x) {
                 </div>
               </div>
               <button
-                v-if="own && room.status === 'failed'"
+                v-if="own && room.status === 'failed' && !awaitingPartial"
                 @click="act(() => command('retry'))"
               >
                 从已完成步骤恢复
               </button>
-              <button v-if="own && room.status==='failed' && room.events.some(e=>e.kind==='review.blocked') && !room.events.some(e=>e.kind==='discussion.open')" @click="act(() => command('retry',{partial:true}))">按部分交付继续</button>
+              <button v-if="own && awaitingPartial" @click="act(() => command('retry',{partial:true}))">按部分交付继续</button>
             </div>
             <Composer
               v-if="own && !['stopped', 'failed'].includes(room.status)"
@@ -1657,37 +1757,22 @@ async function useDefault(x) {
           </div>
         </div>
         <div v-if="tab === 'logs'" class="page">
-          <h2>模型调用与 Skill 记录</h2>
+          <h2>执行记录</h2>
+          <nav class="trace-nav" aria-label="按成员查看执行记录">
+            <button v-for="name in traceNames" :key="name" :aria-pressed="name===selectedName" @click="showTrace(name)">
+              {{name}}<small>{{seats.get(name)?.calls.length ?? room.calls.filter(c=>c.actor===name).length}}</small>
+            </button>
+          </nav>
+          <SeatHistory :trace="traceView" :dt="dt" :key="selectedName" />
           <NativeRun
-            v-for="run in nativeRuns"
+            v-for="run in nativeRuns.filter(x=>x.actor===selectedName)"
             :key="run.id"
             :run="run"
             @open="openNative"
           />
 
-          <div
-            v-for="a of room.actors.filter(
-              (a) =>
-                room.cards?.[a.id] &&
-                (room.cards[a.id].planned ||
-                  !nativeRuns.some((r) => r.actor === a.name)),
-            )"
-            class="hint"
-          >
-            {{ a.name }} ·
-            {{
-              room.cards[a.id].planned
-                ? "已评估 " +
-                  room.cards[a.id].assessed +
-                  " / " +
-                  room.cards[a.id].applicable
-                : "覆盖范围未统计"
-            }}
-            · {{ room.cards[a.id].delivered ? "已交付" : "未交付" }} ·
-            {{ dt(room.cards[a.id].updated) }}
-          </div>
-          <ModelCalls :calls="room.calls" :dt="dt" :step-label="stepLabel" />
-          <p v-for="e in room.events.filter((e) => e.kind === 'skill.script')">
+          <ModelCalls :key="selectedName" :calls="traceView.calls" :dt="dt" :step-label="stepLabel" />
+          <p v-for="e in room.events.filter((e) => e.kind === 'skill.script' && e.actor===selectedName)">
             {{ e.body }} · {{ e.meta.status === 0 ? "已执行" : "失败" }}
           </p>
         </div>
@@ -1996,10 +2081,11 @@ async function useDefault(x) {
                     <span
                       class="tag"
                       :class="{
-                        red: s.status === 'failed',
+                        red: s.status === 'failed' && !s.awaiting_partial,
+                        amber: s.awaiting_partial,
                         gray: s.status === 'complete',
                       }"
-                      >{{ states[s.status] }}</span
+                      >{{ s.awaiting_partial ? "待确认" : states[s.status] }}</span
                     >
                   </td>
                   <td>
@@ -2370,6 +2456,10 @@ async function useDefault(x) {
                   >
                     {{ modelTests[x.id]?.pending ? "测试中…" : "测试连接" }}
                   </button>
+                  <button
+                    v-if="page === 'model' && owned(x) && (modelGroups.length || (canShare(x) && desk.domain))"
+                    @click="shareModel(x)"
+                  ><Share2 />共享 API</button>
                   <template v-if="page !== 'team' && owned(x)">
                     <button @click="change(page, x)">编辑</button>
                     <button
@@ -2384,7 +2474,6 @@ async function useDefault(x) {
                   <Actions
                     v-if="
                       canSetDefault(x) ||
-                      canShare(x) ||
                       (page !== 'model' && owned(x))
                     "
                     :name="x.name"
@@ -2421,7 +2510,7 @@ async function useDefault(x) {
                         >
                       </template>
                       <button
-                        v-if="canShare(x)"
+                        v-if="page !== 'model' && canShare(x)"
                         @click="
                           share = {
                             id: x.id,
@@ -2537,117 +2626,21 @@ async function useDefault(x) {
             </button>
           </div>
         </div>
-        <Groups
-          v-if="page === 'org'"
-          :me="me"
-          :api="api"
-          @switch="(g) => changeSpace(g)"
-          @notify="show"
-          @refresh="refresh"
-        />
-        <details
-          class="section"
-          v-if="
-            page === 'org' &&
-            me.lvl < 2 &&
-            !personal &&
-            (!me.space || me.space === me.id)
-          "
-        >
-          <summary>组织账号与注册邀请</summary>
-          <div class="bar">
-            <input
-              class="compact"
-              v-model="search"
-              placeholder="搜索课题组、姓名或账号"
-            />
-            <button
-              v-if="me.lvl < 2"
-              class="primary"
-              @click="
-                act(async () => (invite = (await api('invite', {})).token))
-              "
-            >
-              邀请{{ roles[me.lvl + 1] }}
-            </button>
-          </div>
-          <div v-if="invite" class="hint">
-            注册邀请码 · 24 小时内有效，仅可使用一次<input
-              aria-label="注册邀请码"
-              readonly
-              :value="invite"
-              @click="$event.target.select()"
-            /><label
-              >注册链接<input
-                aria-label="注册链接"
-                readonly
-                :value="origin + '/#' + invite"
-                @click="$event.target.select()"
-            /></label>
-          </div>
-          <div
-            class="box card"
-            v-for="parent of members.filter(
-              (m) =>
-                (m.lvl === 1 || m.id === me.id) &&
-                (!search ||
-                  [
-                    m.display,
-                    m.name,
-                    domainName(m),
-                    ...members
-                      .filter((x) => x.parent === m.id)
-                      .map((x) => x.display + x.name),
-                  ]
-                    .join(' ')
-                    .includes(search)),
-            )"
-          >
-            <div class="bar">
-              <button
-                class="text"
-                v-if="parent.lvl === 1"
-                @click="act(() => renameDomain(parent))"
-              >
-                {{ domainName(parent) }} <Pencil />
-              </button>
-              <b>{{ parent.display }} · {{ parent.name }}</b
-              ><small>{{ roles[parent.lvl] }}</small
-              ><button
-                v-if="parent.id !== me.id && me.lvl === 0"
-                @click="
-                  act(async () => {
-                    await api('member/' + parent.id, {});
-                    await refresh();
-                  })
-                "
-              >
-                {{ parent.active ? "停用" : "启用" }}
-              </button>
-            </div>
-            <div
-              class="field bar indent"
-              v-for="m of members.filter(
-                (m) => m.parent === parent.id && m.lvl === 2,
-              )"
-            >
-              {{ m.display }} · {{ m.name }} <small>普通用户</small
-              ><button
-                v-if="me.lvl === 0"
-                @click="
-                  act(async () => {
-                    await api('member/' + m.id, {});
-                    await refresh();
-                  })
-                "
-              >
-                {{ m.active ? "停用" : "启用" }}
-              </button>
-            </div>
-          </div>
-        </details>
+        <Groups v-if="page === 'org'" :me="me" :api="api"
+          @switch="g=>changeSpace(g, '#/organization')" @notify="show" @refresh="refresh"
+          @invite="openInvitation" />
       </div>
     </main>
+    <div class="overlay" v-if="selectShareSpace" @click.self="selectShareSpace = false">
+      <div class="box" role="dialog" aria-label="选择共享空间">
+        <h2>切换课题组</h2>
+        <p>请进入你管理的课题组，再选择要共享的 API。</p>
+        <div class="row wrap">
+          <button v-for="g in modelGroups" :key="g.id" @click="changeSpace(g.id, '#/models')">{{ g.name }}</button>
+        </div>
+        <button class="text section" @click="selectShareSpace = false">取消</button>
+      </div>
+    </div>
     <div class="overlay" v-if="share">
       <form
         class="box"
@@ -2699,7 +2692,7 @@ async function useDefault(x) {
           </option>
         </select>
         <p v-if="item(share.id).kind === 'model'">
-          你承担调用费用，授权不限量，直到撤销。
+          成员可使用此连接，无法查看密钥。调用费用由你承担，可随时撤销共享。
         </p>
         <template v-else>
           <label
@@ -2858,6 +2851,10 @@ async function useDefault(x) {
 </template>
 
 <style>
+.trace-nav{display:flex;gap:4px 18px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+.trace-nav button{min-width:0;max-width:100%;overflow-wrap:anywhere;white-space:normal;padding:9px 0;border:none;border-radius:0;border-bottom:2px solid transparent;background:none;font-size:14px}
+.trace-nav button[aria-pressed=true]{color:var(--ac);border-color:var(--ac);font-weight:600}
+.trace-nav small{font-variant-numeric:tabular-nums;margin-left:4px}
 .meeting-pulse {
   display: flex;
   align-items: center;

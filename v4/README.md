@@ -1,4 +1,4 @@
-# Factuality 5.2 • Roundtable workspaces
+# Factuality 5.3 • Roundtable workspaces
 
 The `v4/` path and existing Compose project name remain in use so upgrades can reuse the same storage. The API, meeting worker, private runtime and host tool broker have separate responsibilities.
 
@@ -10,7 +10,7 @@ The `v4/` path and existing Compose project name remain in use so upgrades can r
 | [Model adapter](provider5.py) | The [Pi bridge](pi_bridge.py) inside the worker uses the OpenAI and Anthropic SDKs, checks access and stores call receipts. The API also uses the provider transport for connection tests. |
 | [Workspace tools](agent_tools.py) and [host broker](tool_broker.py) | Pi tools expose task-scoped operations. The broker manages isolated Docker workspaces and controlled network access. Only the broker needs access to Docker. |
 
-Run **one Uvicorn process, one worker process and one runtime replica** with a single host broker. The worker holds a MySQL advisory lock. A second worker cannot claim the same queue. The default worker capacity is four active meetings (`FAC_ACTIVE_MEETINGS`), and the broker defaults to three concurrent workspaces (`FAC_WORKERS`). Set these separately on the relevant services. A larger team can queue behind that capacity.
+Run **one Uvicorn process, one worker process and one runtime replica** with a single host broker. The worker holds a MySQL advisory lock. A second worker cannot claim the same queue. The default worker capacity is four active meetings (`FAC_ACTIVE_MEETINGS`), and the broker estimates workspace capacity from CPU availability and free memory. It falls back to three slots when it cannot read these limits. Set `FAC_WORKERS` on the broker to override the estimate. Waiting participants queue for a slot and report their status separately from model requests.
 
 ## First installation
 
@@ -28,7 +28,7 @@ Use [compose.yaml](compose.yaml), [compose.crew.yaml](compose.crew.yaml) and [ui
     mkdir -p "$DEPLOY/src/ui" "$DEPLOY/private" "$DEPLOY/store"
     cp *.py "$DEPLOY/src/"
     mkdir -p "$DEPLOY/src/pi"
-    cp pi/seat.mjs "$DEPLOY/src/pi/"
+    cp pi/seat.mjs pi/recall.mjs "$DEPLOY/src/pi/"
     cp -R ui/dist "$DEPLOY/src/ui/"
     cp compose.yaml compose.crew.yaml ui/runtime/compose.runtime.yaml compose.identity.yaml compose.oidc.yaml "$DEPLOY/"
     cd "$DEPLOY"
@@ -43,7 +43,7 @@ Start `src/tool_broker.py` under the deployment account using [fac-tools.service
     docker compose up -d --wait api runtime
     docker compose exec -T api python -c 'import urllib.request as u; print(u.urlopen("http://127.0.0.1:8080/api/health").read().decode())'
 
-Wait for the API health check to return version `5.2` before starting the worker. Repeat the check if startup migrations are still running. It verifies database access only.
+Wait for the API health check to return version `5.3` before starting the worker. Repeat the check if startup migrations are still running. It verifies database access only.
 
     test -S store/tools.sock
     docker compose up -d worker
@@ -54,19 +54,19 @@ Confirm the worker startup event `crew.worker` and runtime health. Route the pub
 
 Authenticated members can configure model endpoints, including private hosts and custom ports, without separate approval. Restrict both the API and worker to trusted network destinations. Prefer HTTPS. HTTP sends credentials and requests in clear text. The gateway does not follow redirects. Isolated Skills have a separate network policy.
 
-## Upgrade from 4.x
+## Upgrade an existing installation
 
 1. Rehearse on an isolated copy with provider calls disabled. Stop new submissions and drain existing jobs. If work must remain paused, [verify each archive and call state](#agent-workspace-and-optional-output-bindings) before stopping the worker or broker.
 2. Freeze writes. Back up the application and any identity database, the entire file store including pause archives, private configuration, source, compiled UI, image versions and service definitions together. Keep the old release and its backup through acceptance.
-3. Deploy all Python modules, the Pi worker image and its mounted `src/pi/seat.mjs`, UI, runtime and host broker as one release. Retain the project name, volumes, credentials and encryption key. Merge the two new overlays into the existing Compose file list, retaining any identity overlay. Skip secret generation and account bootstrap.
+3. Deploy all Python modules, the Pi worker image and the matching `src/pi/seat.mjs` and `src/pi/recall.mjs` files, UI, runtime and host broker as one release. Retain the project name, volumes, credentials and encryption key. Merge the two new overlays into the existing Compose file list, retaining any identity overlay. Skip secret generation and account bootstrap.
 4. Start the API and private runtime before the worker. Initialization creates missing tables and seeds group roles for older memberships. For installations predating 4.2 it also assigns sessions to domains, indexes asset versions and dependencies, and registers uploads. Check preferred models and grants before enabling new work.
 5. Verify login, a historical report, a new review, an authorized reader and a user without access. Check model grants separately from team sharing. A rollback must restore the matching code, configuration, databases and files together.
 
-Factuality 5.2 does not migrate accounts or reports from version 3.
+Factuality 5.3 does not migrate accounts or reports from version 3.
 
 ## Legacy checklist delivery
 
-See the [4.4 user guide](../docs/user-guide.zh-CN.pdf) and [4.3 Skill and expert development kit](../docs/Factuality-4.3-DevKit.zip). Plain-text Skills remain supported. A version `"1.0"` manifest describes a model or script checklist. The agent may use the entry tool for existing 1.0 scripts. It relays the event file at script exit. The live view shows agent steps as they start and finish. Model results arrive together when the independent response is validated. Download a report ZIP for the selected version, expert records and available attachments.
+See the [5.3 user guide](../docs/user-guide.zh-CN.pdf) and [4.3 Skill and expert development kit](../docs/Factuality-4.3-DevKit.zip). Plain-text Skills remain supported. A version `"1.0"` manifest describes a model or script checklist. The agent may use the entry tool for existing 1.0 scripts. It relays the event file at script exit. The live view shows agent steps as they start and finish. Model results arrive together when the independent response is validated. Download a report ZIP for the selected version, expert records and available attachments.
 
 ## Integration contract
 
@@ -84,7 +84,15 @@ See the [4.4 user guide](../docs/user-guide.zh-CN.pdf) and [4.3 Skill and expert
 
 Test migrations on an isolated copy first. Preserve the 4.2 application, matching database, file store and secrets together. Never point a 4.2 process at a database that has accepted 4.3 personal rooms. The earlier supervisor policy does not recognize their privacy boundary. A rollback must restore the matching pre-upgrade snapshot.
 
-**Workspace boundary.** The existing group remains the default. A personal room is identified by its owner and the reserved non-hexadecimal value `personal` in `room_domains.domain_id`. API clients select that view with `X-Workspace: personal` on creation, settings, desk and metrics requests. The stored room scope controls subsequent access. The owner can reuse their own library in either view. A shared connection, team, expert or Skill cannot be used for personal work. Defaults live in separate preference keys. Existing membership and model grants are preserved. Additional group roles are independent. Select a group ID from the user's workspace list. An invitation expires after 24 hours and is consumed on joining. Removing a member removes access to group rooms. The worker checks authorization before each new model request.
+**Workspace boundary.** The existing group remains the default. A personal room is identified by its owner and the reserved non-hexadecimal value `personal` in `room_domains.domain_id`. API clients select that view with `X-Workspace: personal` on creation, settings, desk and metrics requests. The stored room scope controls subsequent access. The owner can reuse their own library in either view. A shared connection, team, expert or Skill cannot be used for personal work. Defaults live in separate preference keys. Existing membership and model grants are preserved. Additional group roles are independent. Select a group ID from the user's workspace list. Removing a member removes access to group rooms. The worker checks authorization before each new model request.
+
+### 5.3 group invitations
+
+Startup adds `invitation_codes`, `invitation_joins`, `member_links` and `invitation_receipts`. Keep the previous invitation tables and the application encryption key. [Invitation management](invitation_codes.py) preserves outstanding legacy invitations with their original restrictions. Digest-only legacy values cannot be copied back out. New member links support both email-verified registration and joining with an existing account.
+
+Check the selected group and account at confirmation. Previewing a link does not reserve a place. Admission checks expiry, revocation and remaining uses again. Joining a second time does not consume another place. Disabling a link leaves existing membership intact. Administrator registration remains single-use with a 24-hour lifetime.
+
+Verify the upgrade in an isolated environment with a reusable link, one new account and one existing account. Check both receipts, repeat the join and disable the link. Confirm a third account cannot join and that membership alone does not grant access to another member’s private sessions.
 
 ### 4.4 resource sharing and notifications
 

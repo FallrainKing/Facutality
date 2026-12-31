@@ -21,7 +21,7 @@ from db import check, dump, one, require, room, rows, trace, tx, user
 
 RUNTIME = os.getenv("FAC_COPILOT_ORIGIN", "http://runtime:3900").rstrip("/")
 ONGOING = {"running", "paused", "answering"}
-TEXT = {"speech", "dispatch", "review", "route", "cross", "insertion", "reply", "report"}
+TEXT = {"chair.pending", "chair.default", "speech", "dispatch", "review", "route", "cross", "insertion", "reply", "report"}
 ENCODER = EventEncoder()
 SSE = {"X-Accel-Buffering": "no", "Cache-Control": "no-store"}
 MAX_BATCH = 128
@@ -56,6 +56,9 @@ def _fields(c, r, viewer, cursor, version, prior):
         item["meta"] = json.loads(item["meta"])
         if not owner:
             item["meta"].pop("request", None)
+    from trace_projection import label_views, visible_run
+    if owner:
+        label_views(c,r,items)
     head.update(room=r, seq=items[-1]["seq"] if items else cursor, more=more)
     revision = one(c, "select coalesce(sum(rev),0) n from deliveries where room=%s",r)
     head["revision"] = int(revision["n"])
@@ -94,11 +97,11 @@ def _fields(c, r, viewer, cursor, version, prior):
     if head["version"] > version:
         delta["reports"] = rows(c, "select version,ts,body from outputs where room=%s "
                                 "and version>%s order by version desc", r, version)
-    if initial or head["status"] not in ONGOING or any(
-            e["kind"] in ("native.progress", "report") for e in items):
+    if not sealed and (initial or head["status"] not in ONGOING or any(
+            e["kind"] in ("native.progress", "report","discussion.open") for e in items)):
         # The append-only progress history is already in the browser. Only the
         # suffix for each changed expert crosses the wire after reconnect.
-        delta["native"] = [json.loads(a["meta"]) for a in rows(
+        delta["native"] = [visible_run(a["meta"]) for a in rows(
             c, "select meta from native_runs where room=%s order by ts", r)]
     if "cards" in delta:
         delta["cards"]=deliveries.project(delta["cards"],sealed)

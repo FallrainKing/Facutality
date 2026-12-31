@@ -25,3 +25,32 @@ test("roster recognition escapes text and leaves code intact",()=>{
   assert.equal(html.match(/<mark/g).length,4);
   assert.ok(!html.includes("<img>") && html.includes("<code>审阅员甲</code>") && html.includes("abc@A+B.example"));
 });
+
+import {seatTrace} from "./meetingView.js";
+test("separate seat recovery, queue, failure and compression",()=>{
+  const room={status:"running",calls:[{actor:"A",state:"sending",details:{context_summary:true}}],events:[
+    {actor:"A",kind:"native.progress",body:"A study",meta:{}},
+    {actor:"B",kind:"native.progress",body:"工作区创建失败",meta:{}}
+  ]};
+  assert.equal(seatTrace(room,"B").label,"已中断");
+  assert.equal(seatTrace(room,"B").calls.length,0);
+  room.events.push({actor:"B",kind:"native.progress",body:"waiting",meta:{workspace:"queued"}});
+  assert.equal(seatTrace(room,"B").label,"排队中");
+  assert.equal(seatTrace(room,"A").label,"压缩上下文");
+  assert.equal(seatTrace(room,"A").detail,"A study");
+  room.status="paused";
+  assert.equal(seatTrace(room,"A").label,"已暂停");
+});
+test("pair start and finish by action, leave another in-flight operation untouched",()=>{
+  const events=["started","started","done"].map((status,i)=>({seq:i+1,actor:"A",ts:10+i,body:"看图",
+    kind:"native.progress",meta:{action_id:i===1?"y":"x",status,source_name:"fig.png"}}))
+  const trace=seatTrace({events,calls:[],status:"running"},"A");
+  assert.equal(trace.events.length,2);
+  assert.equal(trace.events[1].duration,2);
+  assert.match(trace.detail,/fig.png/);
+})
+test("a later successful cross-check leaves the independent gap visible",()=>{
+  const events=[["native.progress","partial"],["review.ready"],["native.progress","done"]]
+    .map(([kind,status],seq)=>({seq,kind,actor:"A",meta:{status}}))
+  assert.equal(seatTrace({events,calls:[],status:"complete"},"A").partial,true)
+})

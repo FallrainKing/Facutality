@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 import accounts
 import governance
 import spaces
+import invitation_codes
 from db import check, now, one, ph, require, run, secret, sha, trace, tx, uid
 
 SCHEMA = [
@@ -142,14 +143,14 @@ def verify(c, purpose, key, person, address, x):
 
 
 def invitation(c, x):
-    token = str(x.get("token", "")).strip().split("#")[-1]
-    require(
-        re.fullmatch(r"[A-Za-z0-9_-]{32}", token), "请输入有效的注册邀请码或邀请链接"
-    )
+    h = invitation_codes.token_hash(x.get("token"))
+    scoped = invitation_codes.group_gate(c, h, signup=True)
+    if scoped:
+        return scoped
     a = one(
         c,
         "select * from invites where token=%s and expiry>%s for update",
-        sha(token),
+        h,
         now(),
     )
     msg = "邀请码无效、已使用或已过期，请联系邀请人重新获取"
@@ -163,7 +164,13 @@ def invitation(c, x):
         and (issuer["lvl"] == 0 or spaces.role(c, issuer["id"], issuer["id"]) == 1),
         msg,
     )
+    a["managed"] = bool(one(c, "select id from invitation_codes where digest=%s and wrapped is not null", a["token"]))
     return a
+
+
+def signup_key(a, address):
+    # Keep in-flight proofs from before the migration valid.
+    return a["token"] + ":" + digest(address) if a["managed"] else a["token"]
 
 
 def new_password(x, address):
@@ -206,7 +213,7 @@ def router(auth):
             a = invitation(c, x)
             available(c, address)
             accounts.throttle("send:" + address, 4)
-            message = issue(c, "signup", a["token"], a["issuer"], address)
+            message = issue(c, "signup", signup_key(a, address), a["issuer"], address)
         deliver(*message)
         return {"ok": True}
 
@@ -224,7 +231,7 @@ def router(auth):
         require(password.lower() != name.lower(), "密码不能与用户名相同")
         with tx() as c:
             a = invitation(c, x)
-            verify(c, "signup", a["token"], a["issuer"], address, x)
+            verify(c, "signup", signup_key(a, address), a["issuer"], address, x)
             available(c, address)
             person = uid()
             try:
@@ -236,15 +243,22 @@ def router(auth):
                     display,
                     ph.hash(password),
                     a["lvl"],
-                    a["issuer"],
+                    a["issuer"] if not a.get("gid") or a["gid"] == a["issuer"] else None,
                     now(),
                 )
             except IntegrityError:
                 check(False, "用户名已使用，请换一个", 409)
             remember(c, person, address)
-            governance.membership(c)
-            run(c, "delete from invites where token=%s", a["token"])
-        return {"ok": True}
+            g = a.get("gid", "")
+            if g:
+                # Never infer a secondary group's membership from the issuer's home group.
+                run(c, "insert into membership values(%s,%s)", person, g)
+                run(c, "insert into group_members values(%s,%s,2,1)", g, person)
+                spaces.audit(c, {"id": person}, g, "join")
+            else:
+                governance.membership(c)
+            invitation_codes.consume(c, a["token"], person, g, via="register")
+        return {"ok": True, "group": g}
 
     @r.post("/recovery/code")
     def reset_code(x: dict, bg: BackgroundTasks):

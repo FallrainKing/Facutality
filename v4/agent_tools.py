@@ -21,6 +21,7 @@ from crewai.tools.base_tool import _never_cache_function
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 import workspace_resume
+import seat_memory
 from db import dump, emit, now, one, rows, run, sha, trace, tx, uid
 from output_api import directory
 from output_records import ingest
@@ -179,8 +180,13 @@ def _store_bytes(w, path, raw):
     return path
 
 
+class Dequeue(Exception):
+    """Close the pending socket when paused and rejoin only after resume."""
+
+
 class Workspace:
-    def __init__(self, spec):
+    def __init__(self, spec, on_wait=None):
+        self.on_wait = on_wait
         self.spec = spec
         self.lock = threading.Lock()
 
@@ -198,7 +204,13 @@ class Workspace:
             self.s.settimeout(1800)
             self.s.connect("/store/tools.sock")
             self.f = self.s.makefile("rb")
-            d = self.exchange(self.spec)
+            self.s.settimeout(120)  # liveness of a single frame, never total queue time
+            d = self.exchange(dict(self.spec, admission_events=True))
+            while "queued" in d:
+                if self.on_wait:
+                    self.on_wait(d["queued"])
+                d = json.loads(self.f.readline())
+            self.s.settimeout(1800)
             if not d["ok"]:
                 raise ValueError(d["error"])
             return self
@@ -439,6 +451,8 @@ class Toolbox:
                 stage = self.scope + " · " + stage
             stage = stage[:160]
             action_id = uid()
+            fingerprint = sha(dump([tool, self.scope, args]))
+            prior = seat_memory.match(self.meta["progress"], stage, fingerprint)
             event = dict(tool=tool, action_id=action_id)
             self.record(stage, **event)
             try:
@@ -448,7 +462,8 @@ class Toolbox:
                     self._views.append(image)
                 success = bool(result.get("ok") and not result.get("code"))
                 result["ok"] = success
-                reply = _tool_result(self.workspace, result, getattr(self,"receipt_budget",24000))
+                budget = getattr(self,"receipt_budget",24000)
+                reply = _tool_result(self.workspace, result, budget)
                 if observation:
                     # Keep the agent's short evidence note in CrewAI's text
                     # history, separate from workspace output and tool logs.
@@ -460,6 +475,16 @@ class Toolbox:
                 stage = "复用已查看的图像 · 第 " + str(result["page"]) + " 页"
             if tool == "fetch":
                 stage = "已获取公开资料" if success else "获取公开资料失败"
+            if success:
+                value = json.loads(reply)
+                event["fingerprint"] = fingerprint
+                if value.get("output_path"):
+                    event["output_path"] = value["output_path"]
+                if prior:
+                    event["similar"] = True
+                    value["prior_action"] = dict(stage=prior["stage"], output_path=prior.get("output_path"),
+                        hint="本席有相同请求或同名操作。此次照常执行。请沿用有效证据，只补新差异或未解决项，及时保存进度。")
+                    reply = dump(value)
             self.record(stage, "done" if success else "failed", **event)
             return reply
 
@@ -522,7 +547,7 @@ class Toolbox:
                     stage[:180],
                     run_id=self.rid,
                     status=status,
-                    **event,
+                    **{k:v for k,v in event.items() if k not in ("output_path","fingerprint")},
                 )
 
     def receipt(self, tool, ok, **kw):
@@ -685,7 +710,7 @@ class Toolbox:
             return self
 
         resuming = prior == "running"
-        if prior in ("running", "failed"):
+        if prior in ("waiting", "running", "failed"):
             with tx() as c:
                 previous = rows(
                     c,
@@ -725,24 +750,40 @@ class Toolbox:
                     "没有可用的最新工作文件存档，已保留旧记录，禁止自动重试"
                 )
         self.gate()
-        if not resuming:
-            self.record("装载原始 Skill 与本次材料", state="running")
+        position = None
+        def waiting(n):
+            nonlocal position
+            with tx() as c:
+                if one(c, "select status from rooms where id=%s", self.r)["status"] not in ("running", "answering"):
+                    raise Dequeue()
+            if n != position:
+                position = n
+                self.record(f"工作区排队 · 第 {n} 位", workspace="queued", position=n)
         try:
-            self.workspace = self._resources.enter_context(Workspace(self.spec))
+            while True:
+                self.record("申请工作区", state="running" if resuming else "waiting", workspace="starting")
+                try:
+                    self.workspace = self._resources.enter_context(Workspace(self.spec, waiting))
+                    break
+                except Dequeue:
+                    position = None
+                    self.gate()
             if resuming:
+                self.record("恢复已有工作文件", workspace="restoring")
                 restored = workspace_resume.restore(self.workspace, self.rid)
                 self.restored = restored["paths"]
                 self.record(
                     f"恢复工作文件 {restored['files']} 个", "done", state="running"
                 )
+            self.record("工作区已就绪", "done", state="running", workspace="ready")
             with _registry:
                 _live.add(self)
             return self
         except BaseException:
             self._resources.close()
             self.workspace = None
-            if not resuming:
-                self.record("工作区创建失败", "failed", state="failed")
+            self.record("工作区恢复失败" if resuming else "工作区创建失败",
+                        "failed", state="failed", workspace="failed")
             raise
 
     def finish(self, answer, state="done"):
